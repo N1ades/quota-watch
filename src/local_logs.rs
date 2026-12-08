@@ -203,6 +203,8 @@ pub struct LocalLogTracker {
     hourly: Vec<HourRollup>,
     /// Per-conversation compact telemetry (titles, context, cache misses, images) over 8 days.
     chats: HashMap<String, ChatLog>,
+    /// Real Antigravity sidebar conversation titles fetched from `ConversationService`.
+    api_titles: HashMap<String, String>,
     last_wal_mtime: i64,
     initialized: bool,
 }
@@ -227,6 +229,7 @@ impl LocalLogTracker {
             recent_turns: Vec::new(),
             hourly: Vec::new(),
             chats: HashMap::new(),
+            api_titles: HashMap::new(),
             last_wal_mtime: 0,
             initialized: false,
         }
@@ -434,6 +437,19 @@ impl LocalLogTracker {
         }
     }
 
+    /// Merges real sidebar conversation titles fetched from Antigravity's local API.
+    pub fn merge_titles(&mut self, titles: &HashMap<String, String>) {
+        for (id, title) in titles {
+            if title.is_empty() {
+                continue;
+            }
+            self.api_titles.insert(id.clone(), title.clone());
+            if let Some(chat) = self.chats.get_mut(id) {
+                chat.title = title.clone();
+            }
+        }
+    }
+
     /// Returns `(turn_count, total_tokens)` logged on this PC for `group` since `since_ts`.
     pub fn window_stats(&self, group: ModelGroup, since_ts: i64) -> (u32, u64) {
         let g = group as u8;
@@ -574,9 +590,15 @@ impl LocalLogTracker {
             } else {
                 0.0
             };
+            let title = self
+                .api_titles
+                .get(a.id)
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .unwrap_or_else(|| display_chat_title(a.id, &a.chat.title));
             out.chats.push(ChatSummary {
                 id: a.id.chars().take(8).collect(),
-                title: display_chat_title(a.id, &a.chat.title),
+                title,
                 first_ts: a.first_ts,
                 last_ts: a.last_ts,
                 turns: a.turns,

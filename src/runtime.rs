@@ -115,6 +115,8 @@ fn run_loop(shared: Arc<(Mutex<Shared>, Condvar)>, notify_tip: impl Fn()) {
     let mut local_logs = LocalLogTracker::new();
     let mut cached_hub: Option<antigravity::HubInfo> = None;
     let mut http_buf = Vec::with_capacity(4096);
+    let mut title_buf = Vec::with_capacity(8192);
+    let mut last_title_fetch: Option<Instant> = None;
     let mut trimmed_once = false;
 
     // Initial scan of local transcripts (fast zero-alloc streaming pass).
@@ -183,6 +185,15 @@ fn run_loop(shared: Arc<(Mutex<Shared>, Condvar)>, notify_tip: impl Fn()) {
         let wal_active = match &poll_result {
             Ok(res) => {
                 let scan2 = local_logs.poll(res.fetched_at);
+                let refresh_titles = last_title_fetch
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
+                if refresh_titles
+                    && let Some(hub) = &cached_hub
+                    && let Ok(titles) = antigravity::fetch_conversation_titles(hub, &mut title_buf)
+                {
+                    local_logs.merge_titles(&titles);
+                    last_title_fetch = Some(Instant::now());
+                }
                 scan.wal_active_recently || scan2.wal_active_recently
             }
             Err(_) => false,

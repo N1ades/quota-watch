@@ -2,6 +2,7 @@ use crate::config::ModelGroup;
 use crate::json::Json;
 use crate::startup;
 use crate::time_util;
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -237,6 +238,105 @@ pub fn fetch_quota(hub: &HubInfo) -> Result<PollResult, String> {
     fetch_quota_into(hub, &mut buf)
 }
 
+/// Fetches real Antigravity sidebar titles (`annotations.title`, falling back to `state.summary`)
+/// from the local `ConversationService/ListConversations` endpoint.
+pub fn fetch_conversation_titles(
+    hub: &HubInfo,
+    scratch: &mut Vec<u8>,
+) -> Result<HashMap<String, String>, String> {
+    let body = http_post_localhost(
+        hub.http_port,
+        "/product.v1.ConversationService/ListConversations",
+        &hub.csrf_token,
+        "{\"pageSize\":100,\"includeArchived\":true}",
+        scratch,
+    )?;
+    let titles = parse_conversation_titles(&body);
+    if !titles.is_empty() {
+        return Ok(titles);
+    }
+    // Fallback for older servers that only expose `GetAllCascadeTrajectories`.
+    let body2 = http_post_localhost(
+        hub.http_port,
+        "/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories",
+        &hub.csrf_token,
+        "{}",
+        scratch,
+    )?;
+    Ok(parse_trajectory_titles(&body2))
+}
+
+fn clean_title(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_ws = true;
+    for ch in raw.chars() {
+        let c = if ch.is_control() { ' ' } else { ch };
+        if c.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+            continue;
+        }
+        prev_ws = false;
+        out.push(c);
+        if out.chars().count() >= 56 {
+            break;
+        }
+    }
+    out.trim().to_owned()
+}
+
+pub fn parse_conversation_titles(raw_json: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let Ok(root) = Json::parse(raw_json) else {
+        return out;
+    };
+    let Some(list) = root.get("conversations").and_then(Json::as_array) else {
+        return out;
+    };
+    for conv in list {
+        let Some(id) = conv.get("id").and_then(Json::as_str).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let ann_title = conv
+            .get("annotations")
+            .and_then(|a| a.get("title"))
+            .and_then(Json::as_str)
+            .map(clean_title)
+            .filter(|s| !s.is_empty());
+        let summary = conv
+            .get("state")
+            .and_then(|s| s.get("summary"))
+            .and_then(Json::as_str)
+            .map(clean_title)
+            .filter(|s| !s.is_empty());
+        if let Some(title) = ann_title.or(summary) {
+            out.insert(id.to_owned(), title);
+        }
+    }
+    out
+}
+
+fn parse_trajectory_titles(raw_json: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let Ok(Json::Object(root)) = Json::parse(raw_json) else {
+        return out;
+    };
+    let Some((_, Json::Object(map))) = root.iter().find(|(k, _)| k == "trajectorySummaries") else {
+        return out;
+    };
+    for (id, val) in map {
+        if let Some(s) = val.get("summary").and_then(Json::as_str) {
+            let cleaned = clean_title(s);
+            if !cleaned.is_empty() {
+                out.insert(id.clone(), cleaned);
+            }
+        }
+    }
+    out
+}
+
 fn http_post_localhost(
     port: u16,
     path: &str,
@@ -443,5 +543,26 @@ mod tests {
     fn decodes_chunked_http_response() {
         let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{\"a\":\r\n2\r\n1}\r\n0\r\n\r\n";
         assert_eq!(parse_http_response(raw).unwrap(), "{\"a\":1}");
+    }
+
+    #[test]
+    fn parses_real_conversation_titles_with_summary_fallback() {
+        let payload = r#"{
+          "conversations": [
+            {"id":"2c88379e-745f","annotations":{"title":"NewYear Ball"},"state":{"summary":""}},
+            {"id":"a0b46dd2-bd1b","annotations":{"title":"Интеграция Т-Банка в VRCat"},"state":{"summary":"fallback"}},
+            {"id":"11112222-3333","annotations":{},"state":{"summary":"Auto summary title"}}
+          ]
+        }"#;
+        let map = parse_conversation_titles(payload);
+        assert_eq!(map.get("2c88379e-745f").map(String::as_str), Some("NewYear Ball"));
+        assert_eq!(
+            map.get("a0b46dd2-bd1b").map(String::as_str),
+            Some("Интеграция Т-Банка в VRCat")
+        );
+        assert_eq!(
+            map.get("11112222-3333").map(String::as_str),
+            Some("Auto summary title")
+        );
     }
 }
