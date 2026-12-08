@@ -1,9 +1,11 @@
 # Quota Watch
 
-[![Platform: Windows 11](https://img.shields.io/badge/platform-Windows%2011-000000?style=flat-square)](#)
-[![Rust: 2024](https://img.shields.io/badge/Rust-2024-000000?style=flat-square)](#)
-[![Binary Size: ~885 KB](https://img.shields.io/badge/binary-~885%20KB-000000?style=flat-square)](#)
-[![Idle Tray RAM: ~1–2 MiB](https://img.shields.io/badge/tray%20RAM-~1%E2%80%932%20MiB-000000?style=flat-square)](#)
+<p>
+  <img src="docs/badge-platform.svg" alt="Platform: Windows 11" />
+  <img src="docs/badge-rust.svg" alt="Rust: 2024" />
+  <img src="docs/badge-binary.svg" alt="Binary: ~885 KB" />
+  <img src="docs/badge-ram.svg" alt="Tray RAM: ~1-2 MiB" />
+</p>
 
 Lightweight native Windows desktop utility and system-tray monitor for shared **Google Antigravity** family quotas (5-hour and weekly pools across **Gemini** and **Claude/GPT**). Automatically separates your local PC spend from shared family spend, slices weekly usage by 5-hour sessions, and forecasts whether each pool will last until its next reset.
 
