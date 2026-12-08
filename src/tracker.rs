@@ -1376,8 +1376,8 @@ impl QuotaTracker {
         if cw.available && cw.family_pct >= 0.5 {
             parts.push(format!("3P Fam {:.0}%", cw.family_pct));
         }
-        if self.chat_telemetry.recent_misses_15m >= 3 {
-            parts.push(format!("!{} cache misses", self.chat_telemetry.recent_misses_15m));
+        if self.chat_telemetry.active_misses_now >= 2 {
+            parts.push(format!("!{} cache misses", self.chat_telemetry.active_misses_now));
         }
         if parts.is_empty() {
             "Quota Watch — Connected".into()
@@ -1556,6 +1556,8 @@ pub fn demo_snapshot(now: i64) -> DashboardSnapshot {
                 output_tokens: 655_000,
                 images: 118,
                 cache_misses: 159,
+                active_misses: 4,
+                color_idx: 0,
                 share_pct: 54.5,
             },
             crate::local_logs::ChatSummary {
@@ -1571,6 +1573,8 @@ pub fn demo_snapshot(now: i64) -> DashboardSnapshot {
                 output_tokens: 797_000,
                 images: 89,
                 cache_misses: 15,
+                active_misses: 0,
+                color_idx: 1,
                 share_pct: 24.4,
             },
             crate::local_logs::ChatSummary {
@@ -1586,6 +1590,8 @@ pub fn demo_snapshot(now: i64) -> DashboardSnapshot {
                 output_tokens: 244_000,
                 images: 21,
                 cache_misses: 4,
+                active_misses: 0,
+                color_idx: 2,
                 share_pct: 13.3,
             },
             crate::local_logs::ChatSummary {
@@ -1601,6 +1607,8 @@ pub fn demo_snapshot(now: i64) -> DashboardSnapshot {
                 output_tokens: 30_000,
                 images: 7,
                 cache_misses: 0,
+                active_misses: 0,
+                color_idx: 3,
                 share_pct: 7.8,
             },
         ],
@@ -1625,7 +1633,7 @@ pub fn demo_snapshot(now: i64) -> DashboardSnapshot {
         total_cache: 246_200_000,
         total_output: 1_726_000,
         total_misses: 178,
-        recent_misses_15m: 9,
+        active_misses_now: 4,
     };
     DashboardSnapshot {
         connected: true,

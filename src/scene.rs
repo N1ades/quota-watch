@@ -1,6 +1,6 @@
 use crate::antigravity::BucketId;
 use crate::canvas::{Canvas, Font};
-use crate::config::{ChartMode, ChartRange, ModelGroup, UI_SCALE_MAX, UI_SCALE_MIN};
+use crate::config::{ChartMode, ChartRange, ChatSort, ModelGroup, UI_SCALE_MAX, UI_SCALE_MIN};
 use crate::ids::*;
 use crate::layout::{BoxRect, Layout};
 use crate::theme::Theme;
@@ -150,6 +150,16 @@ fn swatches(c: &mut Canvas, x: f32, cy: f32, colors: [u32; 4], p: Paint) {
 fn chevron(c: &mut Canvas, x: f32, cy: f32, color: u32) {
     c.line(x - 4., cy - 2., x, cy + 2., 1.4, color);
     c.line(x, cy + 2., x + 4., cy - 2., 1.4, color);
+}
+
+fn sort_caret(c: &mut Canvas, x: f32, cy: f32, asc: bool, color: u32) {
+    if asc {
+        c.line(x - 3., cy + 1.5, x, cy - 1.5, 1.3, color);
+        c.line(x, cy - 1.5, x + 3., cy + 1.5, 1.3, color);
+    } else {
+        c.line(x - 3., cy - 1.5, x, cy + 1.5, 1.3, color);
+        c.line(x, cy + 1.5, x + 3., cy - 1.5, 1.3, color);
+    }
 }
 
 fn border(w: &Widgets, id: u16, p: Paint) -> u32 {
@@ -1384,12 +1394,8 @@ fn chats_header(
     };
 
     let mut left_end = x + tw + 10.;
-    if ct.total_misses > 0 {
-        let badge = if ct.recent_misses_15m > 0 {
-            format!("{} MISSES ({} NOW)", ct.total_misses, ct.recent_misses_15m)
-        } else {
-            format!("{} MISSES", ct.total_misses)
-        };
+    if ct.active_misses_now > 0 {
+        let badge = format!("{} ACTIVE MISSES", ct.active_misses_now);
         let bw = (c.text_width(&badge, 10., Font::Semibold) + 12.).round();
         let by = y + (h - 17.) * 0.5;
         c.fill_rect(left_end, by, bw, 17., p.danger);
@@ -1424,7 +1430,13 @@ fn chats_header(
             p.accent,
             true,
         );
-        left_end += bw + 10.;
+        left_end += bw + 8.;
+        if ct.total_misses > 0 {
+            let hs = format!("{} past misses", ct.total_misses);
+            let hw = c.text_width(&hs, 11., Font::Regular);
+            c.text(left_end, y + (h - 11.) * 0.5, &hs, 11., Font::Regular, p.muted);
+            left_end += hw + 10.;
+        }
     }
 
     // Right-aligned live empirical token pricing readout.
@@ -1459,9 +1471,44 @@ fn chats_header(
     }
 }
 
+fn sorted_chats<'a>(
+    chats: &'a [crate::local_logs::ChatSummary],
+    sort: ChatSort,
+    asc: bool,
+) -> Vec<&'a crate::local_logs::ChatSummary> {
+    let mut rows: Vec<&crate::local_logs::ChatSummary> = chats.iter().collect();
+    rows.sort_by(|a, b| {
+        let ord = match sort {
+            ChatSort::Chat => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
+            ChatSort::Ctx => a.current_ctx.cmp(&b.current_ctx),
+            ChatSort::Time => a.last_ts.cmp(&b.last_ts),
+            ChatSort::Steps => a.turns.cmp(&b.turns),
+            ChatSort::Fresh => a.fresh_tokens.cmp(&b.fresh_tokens),
+            ChatSort::Cache => a.cache_tokens.cmp(&b.cache_tokens),
+            ChatSort::Out => a.output_tokens.cmp(&b.output_tokens),
+            ChatSort::Img => a.images.cmp(&b.images),
+            ChatSort::Miss => a.cache_misses.cmp(&b.cache_misses),
+            ChatSort::Share => a
+                .share_pct
+                .partial_cmp(&b.share_pct)
+                .unwrap_or(std::cmp::Ordering::Equal),
+        };
+        let ord = if ord == std::cmp::Ordering::Equal {
+            a.share_pct
+                .partial_cmp(&b.share_pct)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        } else {
+            ord
+        };
+        if asc { ord } else { ord.reverse() }
+    });
+    rows
+}
+
 fn chats_table(
     c: &mut Canvas,
     r: BoxRect,
+    w_state: &Widgets,
     snap: &DashboardSnapshot,
     offset_secs: i64,
     p: Paint,
@@ -1469,9 +1516,14 @@ fn chats_table(
     let [x, y, w, h] = dims(r);
     surface(c, r, p.bg, p.line);
     let wide = w >= 680.;
+    let sort = w_state.settings.chat_sort;
+    let asc = w_state.settings.chat_sort_asc;
+    let hovered_col = w_state.chat_sort_hover;
 
     c.fill_rect(x + 1., y + 1., w - 2., 21., p.raised);
     c.line(x + 1., y + 22., x + w - 1., y + 22., 1., p.line);
+
+    let sorted = sorted_chats(&snap.chat_telemetry.chats, sort, asc);
 
     if wide {
         let cols = [
@@ -1486,19 +1538,44 @@ fn chats_table(
             x + w * 0.86,
             x + w - 10.,
         ];
-        for (i, head) in [
-            "CHAT", "CTX", "TIME", "STEPS", "FRESH", "CACHE", "OUT", "IMG", "MISS", "SHARE",
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        let headers = [
+            ("CHAT", ChatSort::Chat),
+            ("CTX", ChatSort::Ctx),
+            ("TIME", ChatSort::Time),
+            ("STEPS", ChatSort::Steps),
+            ("FRESH", ChatSort::Fresh),
+            ("CACHE", ChatSort::Cache),
+            ("OUT", ChatSort::Out),
+            ("IMG", ChatSort::Img),
+            ("MISS", ChatSort::Miss),
+            ("SHARE", ChatSort::Share),
+        ];
+        for (i, (head, kind)) in headers.into_iter().enumerate() {
+            let active = sort == kind;
+            let hov = hovered_col == Some(kind);
+            let hcol = if active {
+                p.accent
+            } else if hov {
+                p.fg
+            } else {
+                p.muted
+            };
             let tw = c.text_width(head, 10., Font::Semibold);
-            let tx = if i == 9 { cols[9] - tw } else { cols[i] };
-            c.text(tx, y + 6., head, 10., Font::Semibold, p.muted);
+            if i == 9 {
+                let tx = cols[9] - tw - if active { 9. } else { 0. };
+                c.text(tx, y + 6., head, 10., Font::Semibold, hcol);
+                if active {
+                    sort_caret(c, cols[9] - 3.5, y + 11., asc, p.accent);
+                }
+            } else {
+                c.text(cols[i], y + 6., head, 10., Font::Semibold, hcol);
+                if active {
+                    sort_caret(c, cols[i] + tw + 6., y + 11., asc, p.accent);
+                }
+            }
         }
 
-        let chats = &snap.chat_telemetry.chats;
-        if chats.is_empty() {
+        if sorted.is_empty() {
             line_text(
                 c,
                 BoxRect::new(r.x + 12, r.y + r.h / 2 - 4, r.w - 24, 20),
@@ -1511,17 +1588,18 @@ fn chats_table(
             return;
         }
         let row_h = ((h - 23.) / 6.).floor().max(19.);
-        for (i, ch) in chats.iter().take(6).enumerate() {
+        for (i, ch) in sorted.iter().take(6).enumerate() {
             let ry = y + 23. + i as f32 * row_h;
             if i > 0 {
                 c.line(x + 1., ry, x + w - 1., ry, 1., p.line);
             }
             let ty = ry + (row_h - 11.5) * 0.5;
-            if i < 4 {
-                c.fill_rect(cols[0], ry + (row_h - 7.) * 0.5, 7., 7., p.chat_colors[i]);
+            let dot_col = if ch.color_idx >= 0 && (ch.color_idx as usize) < 4 {
+                p.chat_colors[ch.color_idx as usize]
             } else {
-                c.fill_rect(cols[0], ry + (row_h - 7.) * 0.5, 7., 7., p.edge);
-            }
+                p.edge
+            };
+            c.fill_rect(cols[0], ry + (row_h - 7.) * 0.5, 7., 7., dot_col);
             let title_x = cols[0] + 12.;
             let title_max = (cols[1] - title_x - 8.).max(20.);
             let title_s = clipped(c, &ch.title, title_max, 11.5, Font::Regular);
@@ -1602,7 +1680,13 @@ fn chats_table(
                 &miss_s,
                 11.5,
                 if ch.cache_misses > 0 { Font::Semibold } else { Font::Regular },
-                if ch.cache_misses > 0 { p.danger } else { p.muted },
+                if ch.active_misses > 0 {
+                    p.danger
+                } else if ch.cache_misses > 0 {
+                    p.family
+                } else {
+                    p.muted
+                },
             );
 
             let share_s = format!("{:.0}%", ch.share_pct);
@@ -1619,16 +1703,39 @@ fn chats_table(
             x + w * 0.79,
             x + w - 10.,
         ];
-        for (i, head) in ["CHAT", "CTX", "FRESH", "OUT", "MISS", "SHARE"]
-            .into_iter()
-            .enumerate()
-        {
+        let headers = [
+            ("CHAT", ChatSort::Chat),
+            ("CTX", ChatSort::Ctx),
+            ("FRESH", ChatSort::Fresh),
+            ("OUT", ChatSort::Out),
+            ("MISS", ChatSort::Miss),
+            ("SHARE", ChatSort::Share),
+        ];
+        for (i, (head, kind)) in headers.into_iter().enumerate() {
+            let active = sort == kind;
+            let hov = hovered_col == Some(kind);
+            let hcol = if active {
+                p.accent
+            } else if hov {
+                p.fg
+            } else {
+                p.muted
+            };
             let tw = c.text_width(head, 10., Font::Semibold);
-            let tx = if i == 5 { cols[5] - tw } else { cols[i] };
-            c.text(tx, y + 6., head, 10., Font::Semibold, p.muted);
+            if i == 5 {
+                let tx = cols[5] - tw - if active { 9. } else { 0. };
+                c.text(tx, y + 6., head, 10., Font::Semibold, hcol);
+                if active {
+                    sort_caret(c, cols[5] - 3.5, y + 11., asc, p.accent);
+                }
+            } else {
+                c.text(cols[i], y + 6., head, 10., Font::Semibold, hcol);
+                if active {
+                    sort_caret(c, cols[i] + tw + 6., y + 11., asc, p.accent);
+                }
+            }
         }
-        let chats = &snap.chat_telemetry.chats;
-        if chats.is_empty() {
+        if sorted.is_empty() {
             line_text(
                 c,
                 BoxRect::new(r.x + 12, r.y + r.h / 2 - 4, r.w - 24, 20),
@@ -1641,19 +1748,18 @@ fn chats_table(
             return;
         }
         let row_h = ((h - 23.) / 6.).floor().max(19.);
-        for (i, ch) in chats.iter().take(6).enumerate() {
+        for (i, ch) in sorted.iter().take(6).enumerate() {
             let ry = y + 23. + i as f32 * row_h;
             if i > 0 {
                 c.line(x + 1., ry, x + w - 1., ry, 1., p.line);
             }
             let ty = ry + (row_h - 11.5) * 0.5;
-            c.fill_rect(
-                cols[0],
-                ry + (row_h - 7.) * 0.5,
-                7.,
-                7.,
-                if i < 4 { p.chat_colors[i] } else { p.edge },
-            );
+            let dot_col = if ch.color_idx >= 0 && (ch.color_idx as usize) < 4 {
+                p.chat_colors[ch.color_idx as usize]
+            } else {
+                p.edge
+            };
+            c.fill_rect(cols[0], ry + (row_h - 7.) * 0.5, 7., 7., dot_col);
             let title_x = cols[0] + 11.;
             let title_s = clipped(c, &ch.title, (cols[1] - title_x - 6.).max(20.), 11.5, Font::Regular);
             c.text(title_x, ty, &title_s, 11.5, Font::Regular, p.fg);
@@ -1685,7 +1791,7 @@ fn chats_table(
                 &miss_s,
                 11.,
                 if ch.cache_misses > 0 { Font::Semibold } else { Font::Regular },
-                if ch.cache_misses > 0 { p.danger } else { p.muted },
+                if ch.active_misses > 0 { p.danger } else if ch.cache_misses > 0 { p.family } else { p.muted },
             );
             let share_s = format!("{:.0}%", ch.share_pct);
             let sw = c.text_width(&share_s, 11., Font::Semibold);
@@ -2155,33 +2261,32 @@ pub fn render(
                 false,
             ),
             CHATS_HEAD => chats_header(c, r, snap, w.settings.group, p),
-            CHATS_TABLE => chats_table(c, r, snap, offset_secs, p),
+            CHATS_TABLE => chats_table(c, r, w, snap, offset_secs, p),
             CHATS_NOTE => {
-                let worst = snap
+                let active_worst = snap
                     .chat_telemetry
                     .chats
                     .iter()
-                    .filter(|ch| ch.cache_misses > 0)
-                    .max_by_key(|ch| ch.cache_misses);
-                if let Some(ch) = worst {
+                    .filter(|ch| ch.active_misses > 0)
+                    .max_by_key(|ch| ch.active_misses);
+                if let Some(ch) = active_worst {
                     let alert = format!(
-                        "Cache alert: \"{}\" — {} misses ({} fresh, ctx {}) · run /compact or batch image reads",
+                        "Active cache misses: \"{}\" — {} recent (ctx {}) · run /compact or batch image reads",
                         ch.title,
-                        ch.cache_misses,
-                        time_util::format_tokens(ch.fresh_tokens),
+                        ch.active_misses,
                         time_util::format_tokens(ch.current_ctx)
                     );
                     line_text(c, r, &alert, 11., Font::Semibold, p.danger, false);
                 } else {
-                    line_text(
-                        c,
-                        r,
-                        "Per-chat live context, fresh/cache tokens, images & cache-miss monitor · Switch Timeline to Context for curves",
-                        11.,
-                        Font::Regular,
-                        p.muted,
-                        false,
-                    );
+                    let note = if snap.chat_telemetry.total_misses > 0 {
+                        format!(
+                            "Cache healthy right now ({} past misses in range) · Click any column header to sort",
+                            snap.chat_telemetry.total_misses
+                        )
+                    } else {
+                        "Cache healthy · Click any column header to sort · Switch Timeline to Context for curves".into()
+                    };
+                    line_text(c, r, &note, 11., Font::Regular, p.muted, false);
                 }
             }
             EVENTS_HEAD => line_text(c, r, "Recent drops", 18., Font::Semibold, p.fg, false),

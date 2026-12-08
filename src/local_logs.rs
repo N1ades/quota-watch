@@ -116,6 +116,10 @@ pub struct ChatSummary {
     pub output_tokens: u64,
     pub images: u32,
     pub cache_misses: u32,
+    /// Post-compact recent misses (within last 10 min) while chat has not yet recovered.
+    pub active_misses: u32,
+    /// Index (`0..3`) matching the Context chart line color, or `-1` if outside top 4.
+    pub color_idx: i8,
     pub share_pct: f32,
 }
 
@@ -145,7 +149,8 @@ pub struct ChatTelemetry {
     pub total_cache: u64,
     pub total_output: u64,
     pub total_misses: u32,
-    pub recent_misses_15m: u32,
+    /// Ongoing unrecovered post-compact misses within the last 10 minutes across all chats.
+    pub active_misses_now: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -163,6 +168,7 @@ struct ChatTurn {
 struct ChatLog {
     title: String,
     last_ctx: u64,
+    last_compact_ts: i64,
     pending_imgs: u16,
     turns: Vec<ChatTurn>,
 }
@@ -250,10 +256,16 @@ impl LocalLogTracker {
 
         let chat = self.chats.entry(conv_id.to_owned()).or_default();
         let ctx = turn.input_tokens.saturating_add(turn.cache_read_tokens);
-        // Flag a prefix cache miss when >= 30k fresh tokens hit on an established chat
-        // with < 75% cache hit rate (prevents turn-0 brand-new chats from false-firing).
+        // Detect an unannounced context compaction (>40% drop from >=100k context).
+        let compacted_now = chat.last_ctx >= 100_000 && ctx.saturating_mul(10) < chat.last_ctx.saturating_mul(6);
+        if compacted_now {
+            chat.last_compact_ts = chat.last_compact_ts.max(turn.created_ts);
+            chat.last_ctx = 0;
+        }
+        // Flag a prefix cache miss when >= 30k fresh tokens hit on an established (non-freshly-compacted)
+        // chat with < 75% cache hit rate.
         let is_miss = turn.input_tokens >= CACHE_MISS_MIN_FRESH
-            && (chat.last_ctx >= CACHE_MISS_MIN_FRESH || turn.cache_read_tokens > 0)
+            && chat.last_ctx >= CACHE_MISS_MIN_FRESH
             && turn.cache_read_tokens.saturating_mul(4) < ctx.saturating_mul(3);
         chat.last_ctx = ctx;
         let imgs = std::mem::take(&mut chat.pending_imgs);
@@ -377,6 +389,11 @@ impl LocalLogTracker {
                                 let chat = self.chats.entry(conv_id.clone()).or_default();
                                 chat.pending_imgs = chat.pending_imgs.saturating_add(1);
                             }
+                            TranscriptEvent::Checkpoint(ts) => {
+                                let chat = self.chats.entry(conv_id.clone()).or_default();
+                                chat.last_compact_ts = chat.last_compact_ts.max(ts);
+                                chat.last_ctx = 0;
+                            }
                             TranscriptEvent::Turn(turn) => {
                                 self.record_turn(&conv_id, turn, now);
                             }
@@ -468,12 +485,13 @@ impl LocalLogTracker {
             output: u64,
             imgs: u32,
             misses: u32,
+            active_misses: u32,
             weighted: f64,
         }
 
         let mut list: Vec<Acc<'_>> = Vec::new();
         let mut out = ChatTelemetry::default();
-        let recent_15m = now - 900;
+        let active_cut = now - 600; // last 10 minutes
 
         for (id, chat) in &self.chats {
             let mut acc = Acc {
@@ -489,8 +507,13 @@ impl LocalLogTracker {
                 output: 0,
                 imgs: 0,
                 misses: 0,
+                active_misses: 0,
                 weighted: 0.0,
             };
+            // Check whether the chat has already recovered (last 3 turns post-compact all clean hits).
+            let post_compact_since = active_cut.max(chat.last_compact_ts);
+            let mut recent_post_misses = 0u32;
+            let mut tail_clean = 0u32;
             for t in &chat.turns {
                 if t.ts < since_ts {
                     continue;
@@ -510,8 +533,9 @@ impl LocalLogTracker {
                 if t.miss {
                     acc.misses += 1;
                     out.total_misses += 1;
-                    if t.ts >= recent_15m {
-                        out.recent_misses_15m += 1;
+                    if t.ts > post_compact_since {
+                        recent_post_misses += 1;
+                        tail_clean = 0;
                     }
                     out.miss_events.push(CacheMissEvent {
                         ts: t.ts,
@@ -519,8 +543,15 @@ impl LocalLogTracker {
                         fresh_tokens: t.fresh,
                         cache_tokens: t.cache,
                     });
+                } else if t.ts > chat.last_compact_ts {
+                    tail_clean += 1;
                 }
                 acc.weighted += t.fresh as f64 + 0.1 * t.cache as f64 + 5.0 * t.output as f64;
+            }
+            // Clear the live alert automatically after /compact or once 3 consecutive clean turns land.
+            if recent_post_misses > 0 && tail_clean < 3 {
+                acc.active_misses = recent_post_misses;
+                out.active_misses_now += recent_post_misses;
             }
             if acc.turns > 0 {
                 out.total_fresh += acc.fresh;
@@ -537,7 +568,7 @@ impl LocalLogTracker {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
 
-        for (idx, a) in list.iter().take(8).enumerate() {
+        for (idx, a) in list.iter().take(16).enumerate() {
             let share_pct = if total_weighted > 0.0 {
                 (a.weighted / total_weighted * 100.0) as f32
             } else {
@@ -556,6 +587,8 @@ impl LocalLogTracker {
                 output_tokens: a.output,
                 images: a.imgs,
                 cache_misses: a.misses,
+                active_misses: a.active_misses,
+                color_idx: if idx < 4 { idx as i8 } else { -1 },
                 share_pct,
             });
 
@@ -652,7 +685,24 @@ pub fn classify_model(model: &str) -> ModelGroup {
 enum TranscriptEvent {
     Title(String),
     Image,
+    Checkpoint(i64),
     Turn(LocalTurn),
+}
+
+fn extract_checkpoint_ts(line: &[u8], fallback_now: i64) -> Option<i64> {
+    if !contains_subslice(line, b"\"CHECKPOINT\"") {
+        return None;
+    }
+    let text = std::str::from_utf8(line).ok()?;
+    if let Some(pos) = text.find("\"created_at\":\"") {
+        let rest = &text[pos + "\"created_at\":\"".len()..];
+        if let Some(end) = rest.find('"')
+            && let Some(ts) = time_util::parse_iso_utc(&rest[..end])
+        {
+            return Some(ts);
+        }
+    }
+    Some(fallback_now)
 }
 
 fn display_chat_title(id: &str, raw: &str) -> String {
@@ -742,6 +792,10 @@ fn scan_transcript_file(
         if need_title && let Some(title) = extract_user_title(buf) {
             need_title = false;
             on_event(TranscriptEvent::Title(title));
+            continue;
+        }
+        if let Some(cp_ts) = extract_checkpoint_ts(buf, now) {
+            on_event(TranscriptEvent::Checkpoint(cp_ts));
             continue;
         }
         if let Some(turn) = parse_transcript_line_bytes(buf, initial, now) {

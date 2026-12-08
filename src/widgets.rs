@@ -1,5 +1,6 @@
 use crate::config::{
-    ChartMode, ChartRange, ModelGroup, Settings, UI_SCALE_MAX, UI_SCALE_MIN, UI_SCALE_STOPS,
+    ChartMode, ChartRange, ChatSort, ModelGroup, Settings, UI_SCALE_MAX, UI_SCALE_MIN,
+    UI_SCALE_STOPS,
 };
 use crate::ids::*;
 use crate::layout::{BoxRect, Layout};
@@ -91,6 +92,7 @@ pub struct Widgets {
     pub edit: Option<Edit>,
     pub chart_hover_x: Option<f32>,
     pub weekly_hover_x: Option<f32>,
+    pub chat_sort_hover: Option<ChatSort>,
     pub confirm_reset_until: Option<Instant>,
     down: bool,
     view_top: f32,
@@ -122,9 +124,54 @@ fn interactive(id: u16) -> bool {
             | COPY
             | FAMILY_ONLY
             | POOLS_TABLE
+            | CHATS_TABLE
     ) || GROUP_TAB.contains(&id)
         || RANGE_TAB.contains(&id)
         || CHART_MODE.contains(&id)
+}
+
+pub fn chat_column_at(r: BoxRect, x: f32, y: f32) -> Option<ChatSort> {
+    if y < r.y as f32 || y > (r.y + 23) as f32 || x < r.x as f32 || x > (r.x + r.w) as f32 {
+        return None;
+    }
+    let u = (x - r.x as f32) / (r.w as f32).max(1.);
+    if r.w >= 680 {
+        Some(if u < 0.27 {
+            ChatSort::Chat
+        } else if u < 0.35 {
+            ChatSort::Ctx
+        } else if u < 0.48 {
+            ChatSort::Time
+        } else if u < 0.55 {
+            ChatSort::Steps
+        } else if u < 0.64 {
+            ChatSort::Fresh
+        } else if u < 0.72 {
+            ChatSort::Cache
+        } else if u < 0.79 {
+            ChatSort::Out
+        } else if u < 0.85 {
+            ChatSort::Img
+        } else if u < 0.92 {
+            ChatSort::Miss
+        } else {
+            ChatSort::Share
+        })
+    } else {
+        Some(if u < 0.39 {
+            ChatSort::Chat
+        } else if u < 0.52 {
+            ChatSort::Ctx
+        } else if u < 0.66 {
+            ChatSort::Fresh
+        } else if u < 0.78 {
+            ChatSort::Out
+        } else if u < 0.89 {
+            ChatSort::Miss
+        } else {
+            ChatSort::Share
+        })
+    }
 }
 
 fn rect(layout: &Layout, id: u16) -> Option<BoxRect> {
@@ -158,6 +205,7 @@ impl Widgets {
             edit: None,
             chart_hover_x: None,
             weekly_hover_x: None,
+            chat_sort_hover: None,
             confirm_reset_until: None,
             down: false,
             view_top: 0.,
@@ -542,6 +590,7 @@ impl Widgets {
         self.hover = None;
         self.chart_hover_x = None;
         self.weekly_hover_x = None;
+        self.chat_sort_hover = None;
     }
 
     pub fn pointer(&mut self, layout: &Layout, x: f32, y: f32, down: bool, now: Instant) -> Action {
@@ -606,6 +655,7 @@ impl Widgets {
                     && y <= (r.y + 48) as f32
             })
             .map(|_| x);
+        self.chat_sort_hover = rect(layout, CHATS_TABLE).and_then(|r| chat_column_at(r, x, y));
 
         let hit = layout
             .controls
@@ -631,6 +681,15 @@ impl Widgets {
                             ModelGroup::ThirdParty
                         };
                     }
+                } else if id == CHATS_TABLE
+                    && let Some(col) = chat_column_at(r, x, y)
+                {
+                    if self.settings.chat_sort == col {
+                        self.settings.chat_sort_asc = !self.settings.chat_sort_asc;
+                    } else {
+                        self.settings.chat_sort = col;
+                        self.settings.chat_sort_asc = col.default_asc();
+                    }
                 }
             }
             return Action::None;
@@ -652,6 +711,7 @@ impl Widgets {
                 && hit.is_some_and(|(id, _)| id == pid)
                 && !is_slider(pid)
                 && pid != POOLS_TABLE
+                && pid != CHATS_TABLE
             {
                 return self.activate(pid, now);
             }
@@ -807,7 +867,7 @@ impl Widgets {
                 let order: Vec<u16> = layout
                     .controls
                     .iter()
-                    .filter(|&&(id, _)| interactive(id) && id != POOLS_TABLE)
+                    .filter(|&&(id, _)| interactive(id) && id != POOLS_TABLE && id != CHATS_TABLE)
                     .map(|&(id, _)| id)
                     .collect();
                 if !order.is_empty() {

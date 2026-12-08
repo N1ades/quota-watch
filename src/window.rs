@@ -362,7 +362,12 @@ pub fn run(settings: Settings, bridge: &mut WindowClient<impl Read, impl Write>)
                 .round()
                 .clamp(0., max_scroll as f32) as i32;
         } else if previous_point != pointer || left != previous_left {
-            let prev_hover = (model.hover, model.chart_hover_x, model.weekly_hover_x);
+            let prev_hover = (
+                model.hover,
+                model.chart_hover_x,
+                model.weekly_hover_x,
+                model.chat_sort_hover,
+            );
             if let Some((x, y)) = pointer {
                 action = model.pointer(&layout, x, y, left, now);
             } else {
@@ -370,7 +375,13 @@ pub fn run(settings: Settings, bridge: &mut WindowClient<impl Read, impl Write>)
             }
             dirty |= left
                 || previous_left
-                || prev_hover != (model.hover, model.chart_hover_x, model.weekly_hover_x);
+                || prev_hover
+                    != (
+                        model.hover,
+                        model.chart_hover_x,
+                        model.weekly_hover_x,
+                        model.chat_sort_hover,
+                    );
         }
         previous_point = pointer;
         previous_left = left;

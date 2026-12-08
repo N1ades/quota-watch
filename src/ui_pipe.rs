@@ -88,12 +88,12 @@ fn encode_snapshot(snap: &DashboardSnapshot, startup_changed: bool) -> String {
     let ct = &snap.chat_telemetry;
     s.push_str(&format!(
         "G\t{}\t{}\t{}\t{}\t{}\n",
-        ct.total_fresh, ct.total_cache, ct.total_output, ct.total_misses, ct.recent_misses_15m
+        ct.total_fresh, ct.total_cache, ct.total_output, ct.total_misses, ct.active_misses_now
     ));
     for c in &ct.chats {
         let safe_title = c.title.replace(['\t', '\n', '\r'], " ");
         s.push_str(&format!(
-            "C\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.2}\t{}\n",
+            "C\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.2}\t{}\t{}\t{}\n",
             c.id,
             c.first_ts,
             c.last_ts,
@@ -106,6 +106,8 @@ fn encode_snapshot(snap: &DashboardSnapshot, startup_changed: bool) -> String {
             c.images,
             c.cache_misses,
             c.share_pct,
+            c.active_misses,
+            c.color_idx,
             safe_title
         ));
     }
@@ -226,9 +228,9 @@ fn decode_snapshot(raw: &str) -> io::Result<(DashboardSnapshot, bool)> {
                 snap.chat_telemetry.total_cache = p[2].parse().unwrap_or(0);
                 snap.chat_telemetry.total_output = p[3].parse().unwrap_or(0);
                 snap.chat_telemetry.total_misses = p[4].parse().unwrap_or(0);
-                snap.chat_telemetry.recent_misses_15m = p[5].parse().unwrap_or(0);
+                snap.chat_telemetry.active_misses_now = p[5].parse().unwrap_or(0);
             }
-            Some("C") if p.len() >= 14 => {
+            Some("C") if p.len() >= 16 => {
                 if let (
                     Ok(first_ts),
                     Ok(last_ts),
@@ -241,6 +243,8 @@ fn decode_snapshot(raw: &str) -> io::Result<(DashboardSnapshot, bool)> {
                     Ok(images),
                     Ok(cache_misses),
                     Ok(share_pct),
+                    Ok(active_misses),
+                    Ok(color_idx),
                 ) = (
                     p[2].parse::<i64>(),
                     p[3].parse::<i64>(),
@@ -253,10 +257,12 @@ fn decode_snapshot(raw: &str) -> io::Result<(DashboardSnapshot, bool)> {
                     p[10].parse::<u32>(),
                     p[11].parse::<u32>(),
                     p[12].parse::<f32>(),
+                    p[13].parse::<u32>(),
+                    p[14].parse::<i8>(),
                 ) {
                     snap.chat_telemetry.chats.push(ChatSummary {
                         id: p[1].to_owned(),
-                        title: p[13].to_owned(),
+                        title: p[15].to_owned(),
                         first_ts,
                         last_ts,
                         turns,
@@ -267,6 +273,8 @@ fn decode_snapshot(raw: &str) -> io::Result<(DashboardSnapshot, bool)> {
                         output_tokens,
                         images,
                         cache_misses,
+                        active_misses,
+                        color_idx,
                         share_pct,
                     });
                 }
