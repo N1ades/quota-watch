@@ -1,0 +1,1671 @@
+use crate::antigravity::BucketId;
+use crate::canvas::{Canvas, Font};
+use crate::config::{ChartRange, ModelGroup, UI_SCALE_MAX, UI_SCALE_MIN};
+use crate::ids::*;
+use crate::layout::{BoxRect, Layout};
+use crate::theme::Theme;
+use crate::time_util;
+use crate::tracker::{
+    Actor, BucketSnapshot, DashboardSnapshot, DropEvent, ForecastVerdict, WeeklySlice,
+};
+use crate::widgets::{Menu, Startup, Widgets};
+use std::time::Instant;
+
+fn mix(a: u32, b: u32, weight: f32) -> u32 {
+    let channel = |shift: u32| {
+        let x = ((a >> shift) & 255) as f32;
+        let y = ((b >> shift) & 255) as f32;
+        ((x + (y - x) * weight).round() as u32) << shift
+    };
+    channel(16) | channel(8) | channel(0)
+}
+
+fn ink(bg: u32) -> u32 {
+    let linear = |s: u32| {
+        let v = ((bg >> s) & 255) as f32 / 255.;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    if 0.2126 * linear(16) + 0.7152 * linear(8) + 0.0722 * linear(0) > 0.179 {
+        0
+    } else {
+        0xffffff
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Paint {
+    bg: u32,
+    panel: u32,
+    fg: u32,
+    accent: u32,
+    family: u32,
+    danger: u32,
+    prior: u32,
+    prior_stripe: u32,
+    raised: u32,
+    line: u32,
+    edge: u32,
+    muted: u32,
+    on_accent: u32,
+    on_family: u32,
+}
+
+impl From<Theme> for Paint {
+    fn from(theme: Theme) -> Self {
+        let [bg, panel, fg, accent] = theme.palette();
+        let family = theme.family_accent();
+        let light_panel = ink(panel) == 0;
+        Self {
+            bg,
+            panel,
+            fg,
+            accent,
+            family,
+            danger: if light_panel { 0xc9363b } else { 0xe5484d },
+            prior: mix(panel, fg, 0.24),
+            prior_stripe: mix(panel, fg, 0.42),
+            raised: mix(panel, fg, 0.06),
+            line: mix(panel, fg, 0.16),
+            edge: mix(panel, fg, 0.35),
+            muted: mix(panel, fg, 0.68),
+            on_accent: ink(accent),
+            on_family: ink(family),
+        }
+    }
+}
+
+fn dims(r: BoxRect) -> [f32; 4] {
+    [r.x as f32, r.y as f32, r.w as f32, r.h as f32]
+}
+
+fn surface(c: &mut Canvas, r: BoxRect, fill: u32, stroke: u32) {
+    let [x, y, w, h] = dims(r);
+    c.fill_rect(x, y, w, h, fill);
+    c.stroke_rect(x + 0.5, y + 0.5, w - 1., h - 1., 1., stroke);
+}
+
+fn clipped<'a>(
+    c: &Canvas,
+    text: &'a str,
+    width: f32,
+    size: f32,
+    font: Font,
+) -> std::borrow::Cow<'a, str> {
+    if c.text_width(text, size, font) <= width {
+        return text.into();
+    }
+    let mut end = text.len();
+    let dots = c.text_width("…", size, font);
+    while end != 0 && c.text_width(&text[..end], size, font) + dots > width {
+        end = text[..end].char_indices().next_back().map_or(0, |(i, _)| i);
+    }
+    format!("{}…", &text[..end]).into()
+}
+
+fn line_text(
+    c: &mut Canvas,
+    r: BoxRect,
+    text: &str,
+    size: f32,
+    font: Font,
+    color: u32,
+    centered: bool,
+) {
+    let [x, y, w, h] = dims(r);
+    let text = clipped(c, text, w, size, font);
+    let dx = if centered {
+        ((w - c.text_width(&text, size, font)) / 2.).max(0.)
+    } else {
+        0.
+    };
+    c.text(x + dx, y + (h - size) / 2., &text, size, font, color);
+}
+
+fn inset(r: BoxRect, x: i32) -> BoxRect {
+    BoxRect {
+        x: r.x + x,
+        w: (r.w - 2 * x).max(1),
+        ..r
+    }
+}
+
+fn swatches(c: &mut Canvas, x: f32, cy: f32, colors: [u32; 4], p: Paint) {
+    c.fill_rect(x - 1., cy - 8., 30., 16., p.edge);
+    for (i, color) in colors.into_iter().enumerate() {
+        c.fill_rect(x + i as f32 * 7., cy - 7., 7., 14., color);
+    }
+}
+
+fn chevron(c: &mut Canvas, x: f32, cy: f32, color: u32) {
+    c.line(x - 4., cy - 2., x, cy + 2., 1.4, color);
+    c.line(x, cy + 2., x + 4., cy - 2., 1.4, color);
+}
+
+fn border(w: &Widgets, id: u16, p: Paint) -> u32 {
+    if w.focus == Some(id) {
+        p.accent
+    } else if w.hover == Some(id) || w.pressed == Some(id) {
+        p.muted
+    } else {
+        p.edge
+    }
+}
+
+fn button(c: &mut Canvas, w: &Widgets, p: Paint, id: u16, r: BoxRect, text: &str, danger: bool) {
+    let down = w.pressed == Some(id);
+    let active = w.hover == Some(id);
+    let primary = id == SAVE;
+    let fill = if primary {
+        if down {
+            mix(p.accent, p.panel, 0.19)
+        } else {
+            p.accent
+        }
+    } else if danger {
+        if down {
+            mix(p.family, p.panel, 0.25)
+        } else {
+            p.family
+        }
+    } else if down {
+        mix(p.raised, p.fg, 0.14)
+    } else if active {
+        mix(p.raised, p.fg, 0.07)
+    } else {
+        p.raised
+    };
+    let stroke = if primary {
+        p.accent
+    } else if danger {
+        p.family
+    } else {
+        border(w, id, p)
+    };
+    surface(c, r, fill, stroke);
+    if (primary || danger) && w.focus == Some(id) {
+        let [x, y, width, h] = dims(r);
+        let ring_col = if primary { p.on_accent } else { p.on_family };
+        c.stroke_rect(x + 3.5, y + 3.5, width - 7., h - 7., 1., ring_col);
+    }
+    line_text(
+        c,
+        inset(r, 6),
+        text,
+        14.,
+        if primary || danger {
+            Font::Semibold
+        } else {
+            Font::Regular
+        },
+        if primary {
+            p.on_accent
+        } else if danger {
+            p.on_family
+        } else {
+            p.fg
+        },
+        true,
+    );
+}
+
+fn toggle(
+    c: &mut Canvas,
+    w: &Widgets,
+    p: Paint,
+    id: u16,
+    r: BoxRect,
+    label: &str,
+    selected: Option<bool>,
+) {
+    let [x, y, width, h] = dims(r);
+    let enabled = selected == Some(true);
+    let active = selected.is_some() && (w.pressed == Some(id) || w.hover == Some(id));
+    surface(
+        c,
+        r,
+        if enabled { p.accent } else { p.panel },
+        if enabled || active { p.accent } else { p.line },
+    );
+    if w.focus == Some(id) {
+        c.stroke_rect(x - 2.5, y - 2.5, width + 5., h + 5., 1., p.accent);
+    }
+    line_text(
+        c,
+        inset(r, 6),
+        label,
+        13.,
+        if enabled {
+            Font::Semibold
+        } else {
+            Font::Regular
+        },
+        match selected {
+            None => p.muted,
+            Some(true) => p.on_accent,
+            Some(false) => p.fg,
+        },
+        true,
+    );
+}
+
+fn slider(
+    c: &mut Canvas,
+    w: &Widgets,
+    p: Paint,
+    id: u16,
+    r: BoxRect,
+    label: &str,
+    value: &str,
+    pct: f32,
+) {
+    let [x, y, width, h] = dims(r);
+    surface(
+        c,
+        r,
+        p.panel,
+        if w.hover == Some(id) || w.focus == Some(id) {
+            p.accent
+        } else {
+            p.line
+        },
+    );
+    let filled = (width - 2.) * pct.clamp(0., 1.);
+    c.fill_rect(x + 1., y + 1., filled, h - 2., mix(p.panel, p.accent, 0.35));
+    let right = c.text_width(value, 13., Font::Semibold);
+    c.text(x + 10., y + (h - 13.) / 2., label, 13., Font::Regular, p.fg);
+    c.text(
+        x + width - 10. - right,
+        y + (h - 13.) / 2.,
+        value,
+        13.,
+        Font::Semibold,
+        p.fg,
+    );
+}
+
+fn dropdown(c: &mut Canvas, w: &Widgets, p: Paint, id: u16, r: BoxRect, label: &str) {
+    let [x, y, width, h] = dims(r);
+    let active = w.hover == Some(id) || matches!(w.popup, Some(Menu::Theme | Menu::Color(_)));
+    surface(
+        c,
+        r,
+        if active {
+            mix(p.raised, p.fg, 0.07)
+        } else {
+            p.raised
+        },
+        border(w, id, p),
+    );
+    swatches(c, x + 10., y + h / 2., w.settings.theme.palette(), p);
+    line_text(
+        c,
+        BoxRect {
+            x: r.x + 46,
+            w: (r.w - 72).max(1),
+            ..r
+        },
+        label,
+        14.,
+        Font::Regular,
+        p.fg,
+        false,
+    );
+    chevron(c, x + width - 14., y + h / 2., p.muted);
+}
+
+fn scale_segment(c: &mut Canvas, w: &Widgets, p: Paint, id: u16, r: BoxRect) {
+    let [x, y, width, h] = dims(r);
+    let disabled = (id == SCALE_DOWN && w.settings.ui_scale <= UI_SCALE_MIN)
+        || (id == SCALE_UP && w.settings.ui_scale >= UI_SCALE_MAX);
+    let open = id == SCALE_VALUE && w.popup == Some(Menu::Scale);
+    let down = !disabled && w.pressed == Some(id);
+    let hover = !disabled && w.hover == Some(id);
+    let fill = if down {
+        mix(p.raised, p.fg, 0.14)
+    } else if hover || open {
+        mix(p.raised, p.fg, 0.07)
+    } else {
+        p.raised
+    };
+    c.fill_rect(x, y, width, h, fill);
+
+    // Unified 3-part studio-instrument outer border + hairline inner separators.
+    c.fill_rect(x, y, width, 1., p.edge);
+    c.fill_rect(x, y + h - 1., width, 1., p.edge);
+    if id == SCALE_DOWN {
+        c.fill_rect(x, y, 1., h, p.edge);
+        c.fill_rect(x + width - 1., y + 1., 1., h - 2., p.line);
+    } else if id == SCALE_UP {
+        c.fill_rect(x, y + 1., 1., h - 2., p.line);
+        c.fill_rect(x + width - 1., y, 1., h, p.edge);
+    }
+
+    if w.focus == Some(id) || open {
+        c.stroke_rect(x + 0.5, y + 0.5, width - 1., h - 1., 1., p.accent);
+    } else if hover || down {
+        c.stroke_rect(x + 0.5, y + 0.5, width - 1., h - 1., 1., p.muted);
+    }
+
+    match id {
+        SCALE_DOWN => line_text(
+            c,
+            r,
+            "−",
+            15.,
+            Font::Semibold,
+            if disabled { p.muted } else { p.fg },
+            true,
+        ),
+        SCALE_UP => line_text(
+            c,
+            r,
+            "+",
+            15.,
+            Font::Semibold,
+            if disabled { p.muted } else { p.fg },
+            true,
+        ),
+        _ => {
+            let scaled = w.settings.ui_scale != 100;
+            let label = format!("{}%", w.settings.ui_scale);
+            line_text(
+                c,
+                inset(r, 2),
+                &label,
+                13.,
+                if scaled || open {
+                    Font::Semibold
+                } else {
+                    Font::Regular
+                },
+                if scaled || open { p.accent } else { p.fg },
+                true,
+            );
+        }
+    }
+}
+
+fn text_field(c: &mut Canvas, w: &Widgets, p: Paint, id: u16, r: BoxRect, value: &str) {
+    surface(c, r, p.bg, border(w, id, p));
+    let [x, y, width, h] = dims(r);
+    let edit = w.edit.as_ref().filter(|e| e.id == id);
+    let shown = edit.map_or(value, |e| e.text.as_str());
+    let size = 14.;
+    let available = (width - 20.).max(1.);
+    let displayed = clipped(c, shown, available, size, Font::Regular);
+    if let Some(edit) = edit {
+        if edit.select_all {
+            let selected = c.text_width(&displayed, size, Font::Regular);
+            c.fill_rect(
+                x + 9.,
+                y + (h - size) / 2. - 1.,
+                selected + 2.,
+                size + 2.,
+                mix(p.bg, p.accent, 0.36),
+            );
+        } else {
+            let prefix = shown.get(..edit.cursor.min(shown.len())).unwrap_or(shown);
+            let dx = c.text_width(prefix, size, Font::Regular);
+            c.fill_rect(
+                x + 10. + dx,
+                y + (h - size) / 2. - 1.,
+                1.,
+                size + 3.,
+                p.accent,
+            );
+        }
+    }
+    c.text(x + 10., y + (h - size) / 2., &displayed, size, Font::Regular, p.fg);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gauge_card(
+    c: &mut Canvas,
+    r: BoxRect,
+    title: &str,
+    b: &BucketSnapshot,
+    slices: &[WeeklySlice],
+    hover_x: Option<f32>,
+    now: i64,
+    offset_secs: i64,
+    p: Paint,
+) {
+    let [x, y, w, h] = dims(r);
+    surface(c, r, p.bg, p.line);
+
+    // Top row: title on left (+ 5h window count badge on weekly), remaining % + reset on right.
+    let weekly = b.bucket.is_weekly();
+    c.text(x + 10., y + 9., title, 12., Font::Semibold, p.fg);
+    if weekly && b.available && !slices.is_empty() {
+        let tw = c.text_width(title, 12., Font::Semibold);
+        let tag = format!("· {}×5h", slices.len());
+        c.text(x + 10. + tw + 6., y + 10., &tag, 10.5, Font::Regular, p.muted);
+    }
+    let right_text = if !b.available {
+        "NO DATA".to_owned()
+    } else {
+        let reset = b
+            .reset_ts
+            .map_or_else(|| "FULL".into(), |rt| format!("RESET {}", time_util::format_countdown(rt, now).to_uppercase()));
+        format!("{:.1}% LEFT · {reset}", b.remaining_pct)
+    };
+    let rw = c.text_width(&right_text, 11., Font::Semibold);
+    c.text(
+        x + w - 10. - rw,
+        y + 10.,
+        &right_text,
+        11.,
+        Font::Semibold,
+        if !b.available {
+            p.muted
+        } else if b.remaining_pct <= 15.0 {
+            p.family
+        } else {
+            p.accent
+        },
+    );
+
+    // Progress rail:
+    // - Weekly: live spend divided chronologically by 5-hour windows (with crisp cutout gaps) +
+    //   hatched Prior + 7-day scale ruler (D1..D7) + live cycle pace marker + interactive hover pill.
+    // - 5-Hour: continuous segmented rail + 25/50/75% graduation marks.
+    let bar_x = x + 10.;
+    let bar_y = y + 28.;
+    let bar_w = (w - 20.).max(10.);
+    let bar_h = if weekly { 14. } else { 13. };
+
+    let mut hover_pill: Option<(f32, String)> = None;
+
+    if weekly {
+        c.fill_rect(bar_x, bar_y, bar_w, bar_h, p.raised);
+        c.stroke_rect(bar_x + 0.5, bar_y + 0.5, bar_w - 1., bar_h - 1., 1., p.line);
+
+        let inner_x = bar_x + 1.;
+        let inner_w = (bar_w - 2.).max(1.);
+        let inner_y = bar_y + 1.;
+        let inner_h = bar_h - 2.;
+        let px_at = |pct: f64| -> f32 {
+            inner_x + ((pct.clamp(0.0, 100.0) as f32 / 100.) * inner_w)
+        };
+
+        if b.available {
+            if !slices.is_empty() {
+                let gap = if slices.len() > 14 { 1. } else { 2. };
+                let mut cum = 0.0_f64;
+                let has_prior = b.prior_pct >= 0.05;
+                for (idx, sl) in slices.iter().enumerate() {
+                    let tot = sl.total();
+                    if tot < 0.005 {
+                        continue;
+                    }
+                    let next_cum = (cum + tot).min(100.0);
+                    let raw_x0 = px_at(cum).round();
+                    let raw_x1 = px_at(next_cum).round();
+                    let is_last_chunk = idx + 1 == slices.len() && !has_prior;
+                    let draw_x1 = if is_last_chunk {
+                        raw_x1
+                    } else {
+                        (raw_x1 - gap).max(raw_x0 + 2.).min(inner_x + inner_w)
+                    };
+                    let seg_w = (draw_x1 - raw_x0).max(0.);
+                    if seg_w >= 1. {
+                        let you_frac = (sl.you_pct / tot).clamp(0.0, 1.0) as f32;
+                        let you_w = (seg_w * you_frac).round();
+                        if you_w >= 1. {
+                            c.fill_rect(raw_x0, inner_y, you_w.min(seg_w), inner_h, p.accent);
+                        }
+                        let fam_x = raw_x0 + you_w;
+                        let fam_w = (draw_x1 - fam_x).max(0.);
+                        if fam_w >= 1. {
+                            c.fill_rect(fam_x, inner_y, fam_w, inner_h, p.family);
+                        }
+                        if !is_last_chunk && draw_x1 < inner_x + inner_w {
+                            let sep_w = (raw_x1 - draw_x1).max(gap).min(inner_x + inner_w - draw_x1);
+                            c.fill_rect(draw_x1, inner_y, sep_w, inner_h, p.bg);
+                        }
+                        // Highlight hovered 5h block & build readout pill.
+                        if let Some(hx) = hover_x
+                            && hx >= raw_x0
+                            && hx <= raw_x1.max(draw_x1)
+                        {
+                            c.stroke_rect(
+                                raw_x0 + 0.5,
+                                inner_y + 0.5,
+                                (seg_w - 1.).max(1.),
+                                inner_h - 1.,
+                                1.,
+                                p.fg,
+                            );
+                            let is_current = idx + 1 == slices.len() && now - sl.end_ts < 5 * 3600;
+                            let span = if is_current {
+                                format!("5h #{} ({}–now)", idx + 1, time_util::format_local_hm(sl.start_ts, offset_secs))
+                            } else {
+                                format!(
+                                    "{}–{}",
+                                    time_util::format_local_short(sl.start_ts, now, offset_secs),
+                                    time_util::format_local_hm(sl.end_ts, offset_secs)
+                                )
+                            };
+                            let detail = if sl.family_pct >= 0.05 && sl.you_pct >= 0.05 {
+                                format!(
+                                    "{span} · {:.1}% (You {:.1}% · Fam {:.1}%)",
+                                    tot, sl.you_pct, sl.family_pct
+                                )
+                            } else if sl.family_pct >= 0.05 {
+                                format!("{span} · Family {:.1}%", sl.family_pct)
+                            } else {
+                                format!("{span} · You {:.1}%", sl.you_pct)
+                            };
+                            hover_pill = Some(((raw_x0 + draw_x1) * 0.5, detail));
+                        }
+                    }
+                    cum = next_cum;
+                }
+                if has_prior && cum < 100.0 {
+                    let px0 = px_at(cum).round();
+                    let px1 = px_at((cum + b.prior_pct).min(100.0)).round().min(inner_x + inner_w);
+                    let pw = px1 - px0;
+                    if pw >= 1. {
+                        c.fill_hatched_rect(px0, inner_y, pw, inner_h, p.prior, p.prior_stripe);
+                        if let Some(hx) = hover_x
+                            && hx >= px0
+                            && hx <= px1
+                        {
+                            c.stroke_rect(px0 + 0.5, inner_y + 0.5, (pw - 1.).max(1.), inner_h - 1., 1., p.fg);
+                            hover_pill = Some((
+                                (px0 + px1) * 0.5,
+                                format!("Prior (before tracking) · {:.1}%", b.prior_pct),
+                            ));
+                        }
+                    }
+                }
+            } else {
+                // Fallback when no live 5h slices exist yet (e.g. 100% Prior).
+                let you_w = (b.you_pct.clamp(0., 100.) as f32 / 100.) * inner_w;
+                let fam_w = (b.family_pct.clamp(0., 100.) as f32 / 100.) * inner_w;
+                let prior_w = (b.prior_pct.clamp(0., 100.) as f32 / 100.) * inner_w;
+                let mut cursor = inner_x;
+                if you_w >= 0.5 {
+                    c.fill_rect(cursor, inner_y, you_w.min(inner_x + inner_w - cursor), inner_h, p.accent);
+                    cursor += you_w;
+                }
+                if fam_w >= 0.5 && cursor < inner_x + inner_w {
+                    let draw_w = fam_w.min(inner_x + inner_w - cursor);
+                    c.fill_rect(cursor, inner_y, draw_w, inner_h, p.family);
+                    cursor += draw_w;
+                }
+                if prior_w >= 0.5 && cursor < inner_x + inner_w {
+                    let draw_w = prior_w.min(inner_x + inner_w - cursor);
+                    c.fill_hatched_rect(cursor, inner_y, draw_w, inner_h, p.prior, p.prior_stripe);
+                }
+            }
+        }
+
+        // 7-day weekly scale ruler (D1..D7, each = 14.3% daily budget) + live elapsed pace caret.
+        let elapsed_frac = if b.available
+            && let Some(rt) = b.reset_ts
+        {
+            let window = b.bucket.window_secs();
+            let cycle_start = rt - window;
+            Some(((now - cycle_start) as f64 / window as f64).clamp(0.0, 1.0))
+        } else {
+            None
+        };
+        let active_day = elapsed_frac.map(|f| ((f * 7.0).floor() as usize).min(6));
+        let dim_label = mix(p.panel, p.fg, 0.42);
+        let day_w = bar_w / 7.;
+
+        for day in 1..7usize {
+            let tx = (bar_x + day as f32 * day_w).round() + 0.5;
+            c.line(tx, bar_y + bar_h, tx, bar_y + bar_h + 3., 1., p.edge);
+        }
+        for day in 0..7usize {
+            let cx0 = bar_x + day as f32 * day_w;
+            let label = format!("D{}", day + 1);
+            let (lfont, lcol) = match active_day {
+                Some(cur) if day == cur => (Font::Semibold, p.fg),
+                Some(cur) if day < cur => (Font::Regular, p.muted),
+                _ => (Font::Regular, dim_label),
+            };
+            let lw = c.text_width(&label, 9.5, lfont);
+            c.text(cx0 + (day_w - lw) * 0.5, bar_y + bar_h + 3.5, &label, 9.5, lfont, lcol);
+        }
+        if let Some(ef) = elapsed_frac {
+            let px = (bar_x + ef as f32 * bar_w)
+                .round()
+                .clamp(bar_x, bar_x + bar_w - 2.);
+            c.fill_rect(px, bar_y - 4., 2., 4., p.accent);
+        }
+    } else {
+        c.fill_rect(bar_x, bar_y, bar_w, bar_h, p.raised);
+        c.stroke_rect(bar_x + 0.5, bar_y + 0.5, bar_w - 1., bar_h - 1., 1., p.line);
+
+        if b.available {
+            let inner_x = bar_x + 1.;
+            let inner_w = (bar_w - 2.).max(1.);
+            let inner_h = bar_h - 2.;
+            let you_w = (b.you_pct.clamp(0., 100.) as f32 / 100.) * inner_w;
+            let fam_w = (b.family_pct.clamp(0., 100.) as f32 / 100.) * inner_w;
+            let prior_w = (b.prior_pct.clamp(0., 100.) as f32 / 100.) * inner_w;
+            let mut cursor = inner_x;
+            if you_w >= 0.5 {
+                c.fill_rect(
+                    cursor,
+                    bar_y + 1.,
+                    you_w.min(inner_x + inner_w - cursor),
+                    inner_h,
+                    p.accent,
+                );
+                cursor += you_w;
+            }
+            if fam_w >= 0.5 && cursor < inner_x + inner_w {
+                let draw_w = fam_w.min(inner_x + inner_w - cursor);
+                c.fill_rect(cursor, bar_y + 1., draw_w, inner_h, p.family);
+                cursor += draw_w;
+            }
+            if prior_w >= 0.5 && cursor < inner_x + inner_w {
+                let draw_w = prior_w.min(inner_x + inner_w - cursor);
+                c.fill_hatched_rect(cursor, bar_y + 1., draw_w, inner_h, p.prior, p.prior_stripe);
+            }
+        }
+
+        // Subtle 25/50/75% graduation marks right below the rail.
+        for tick in 1..4 {
+            let tx = (bar_x + bar_w * (tick as f32 / 4.)).round() + 0.5;
+            c.line(tx, bar_y + bar_h, tx, bar_y + bar_h + 3., 1., p.edge);
+        }
+    }
+
+    // Middle breakdown row: You / Family / Prior / Used.
+    let row1_y = if weekly { y + 59. } else { y + 48. };
+    if b.available {
+        let mut cx = x + 10.;
+        let you_str = format!("You {:.1}%", b.you_pct);
+        c.fill_rect(cx, row1_y + 3., 7., 7., p.accent);
+        c.text(cx + 11., row1_y, &you_str, 12., Font::Semibold, p.fg);
+        cx += 11. + c.text_width(&you_str, 12., Font::Semibold) + 14.;
+
+        let fam_str = format!("Family {:.1}%", b.family_pct);
+        c.fill_rect(cx, row1_y + 3., 7., 7., p.family);
+        c.text(cx + 11., row1_y, &fam_str, 12., Font::Semibold, p.family);
+        cx += 11. + c.text_width(&fam_str, 12., Font::Semibold) + 14.;
+
+        if b.prior_pct >= 0.05 {
+            let pre_str = format!("Prior {:.1}%", b.prior_pct);
+            c.fill_hatched_rect(cx, row1_y + 3., 7., 7., p.prior, p.prior_stripe);
+            c.text(cx + 11., row1_y, &pre_str, 12., Font::Regular, p.muted);
+        }
+
+        let used_str = format!("Used {:.1}%", b.total_used());
+        let uw = c.text_width(&used_str, 12., Font::Regular);
+        c.text(x + w - 10. - uw, row1_y, &used_str, 12., Font::Regular, p.muted);
+    } else {
+        c.text(
+            x + 10.,
+            row1_y,
+            "Waiting for Antigravity quota summary…",
+            12.,
+            Font::Regular,
+            p.muted,
+        );
+    }
+
+    // Forecast row: will remaining quota last until the next reset?
+    let fc_y = if weekly { y + 78. } else { y + 67. };
+    if b.available {
+        let fc = b.forecast(now);
+        let (badge_bg, badge_fg, badge_stroke, msg_col, msg_font, msg, pace) = match fc.verdict {
+            ForecastVerdict::Idle => (
+                p.raised,
+                p.muted,
+                Some(p.line),
+                p.muted,
+                Font::Regular,
+                "Full · no active burn".to_owned(),
+                String::new(),
+            ),
+            ForecastVerdict::Exhausted => (
+                p.danger,
+                0xffffff,
+                None,
+                p.danger,
+                Font::Semibold,
+                "Exhausted until reset".to_owned(),
+                String::new(),
+            ),
+            ForecastVerdict::Safe => (
+                p.accent,
+                p.on_accent,
+                None,
+                p.fg,
+                Font::Regular,
+                format!("Lasts to reset · ~{:.0}% left", fc.projected_at_reset_pct),
+                format!("{:.1}%/h", fc.burn_pct_per_hr),
+            ),
+            ForecastVerdict::Tight => (
+                p.family,
+                p.on_family,
+                None,
+                p.family,
+                Font::Semibold,
+                format!("Tight · ~{:.0}% left at reset", fc.projected_at_reset_pct),
+                format!("{:.1}%/h", fc.burn_pct_per_hr),
+            ),
+            ForecastVerdict::Short => {
+                let runway = time_util::format_countdown(now + fc.runway_secs.unwrap_or(0), now);
+                let early = time_util::format_countdown(now + fc.short_by_secs, now);
+                (
+                    p.danger,
+                    0xffffff,
+                    None,
+                    p.danger,
+                    Font::Semibold,
+                    format!("Out in {runway} · {early} early"),
+                    format!("{:.1}/h (max {:.1})", fc.burn_pct_per_hr, fc.budget_pct_per_hr),
+                )
+            }
+        };
+
+        let bw = 42.;
+        let bh = 16.;
+        c.fill_rect(x + 10., fc_y, bw, bh, badge_bg);
+        if let Some(st) = badge_stroke {
+            c.stroke_rect(x + 10.5, fc_y + 0.5, bw - 1., bh - 1., 1., st);
+        }
+        line_text(
+            c,
+            BoxRect::new(r.x + 10, fc_y as i32, bw as i32, bh as i32),
+            fc.verdict.badge(),
+            10.,
+            Font::Semibold,
+            badge_fg,
+            true,
+        );
+
+        let pace_w = if pace.is_empty() {
+            0.
+        } else {
+            let pw = c.text_width(&pace, 11., Font::Regular);
+            c.text(x + w - 10. - pw, fc_y + 2.5, &pace, 11., Font::Regular, p.muted);
+            pw + 8.
+        };
+        let msg_x = r.x + 58;
+        let msg_w = (w - 68. - pace_w).max(20.) as i32;
+        line_text(
+            c,
+            BoxRect::new(msg_x, fc_y as i32, msg_w, bh as i32),
+            &msg,
+            11.,
+            msg_font,
+            msg_col,
+            false,
+        );
+    }
+
+    // Bottom footer row: local PC evidence for this window.
+    let row2_y = y + h - 20.;
+    c.line(x + 1., row2_y - 4., x + w - 1., row2_y - 4., 1., p.line);
+    let local_note = if !b.available {
+        String::from("Local PC activity will appear once connected.")
+    } else if b.local_turns == 0 && b.total_used() >= 0.1 {
+        format!(
+            "This PC: 0 turns in {} window → 100% Family / other device",
+            if b.bucket.is_weekly() { "7d" } else { "5h" }
+        )
+    } else {
+        format!(
+            "This PC: {} turns · {} tok in {}",
+            b.local_turns,
+            time_util::format_tokens(b.local_tokens),
+            if b.bucket.is_weekly() { "7d" } else { "5h" }
+        )
+    };
+    line_text(
+        c,
+        BoxRect::new(r.x + 10, r.y + r.h - 21, (r.w - 20).max(1), 16),
+        &local_note,
+        11.,
+        Font::Regular,
+        p.muted,
+        false,
+    );
+
+    // Floating hover readout pill over top header when scrubbing across 5h weekly slices.
+    if let Some((cx, pill_text)) = hover_pill {
+        let max_w = (w - 16.).max(40.);
+        let shown = clipped(c, &pill_text, max_w - 12., 10.5, Font::Semibold);
+        let tw = c.text_width(&shown, 10.5, Font::Semibold);
+        let pill_w = (tw + 12.).min(max_w);
+        let pill_x = (cx - pill_w * 0.5).clamp(x + 8., x + w - 8. - pill_w);
+        let pill_y = y + 5.;
+        c.fill_rect(pill_x, pill_y, pill_w, 18., p.panel);
+        c.stroke_rect(pill_x + 0.5, pill_y + 0.5, pill_w - 1., 17., 1., p.accent);
+        c.text(pill_x + 6., pill_y + 3.5, &shown, 10.5, Font::Semibold, p.fg);
+    }
+}
+
+fn pools_table(
+    c: &mut Canvas,
+    r: BoxRect,
+    snap: &DashboardSnapshot,
+    active_group: ModelGroup,
+    now: i64,
+    p: Paint,
+) {
+    let [x, y, w, _h] = dims(r);
+    surface(c, r, p.bg, p.line);
+
+    // Header row (6 columns: POOL, LEFT, YOU, FAM, RESET, FIT)
+    let cols = [
+        x + 10.,
+        x + w * 0.34,
+        x + w * 0.47,
+        x + w * 0.59,
+        x + w * 0.72,
+        x + w - 10.,
+    ];
+    c.fill_rect(x + 1., y + 1., w - 2., 23., p.raised);
+    c.line(x + 1., y + 24., x + w - 1., y + 24., 1., p.line);
+    for (i, head) in ["POOL", "LEFT", "YOU", "FAM", "RESET", "FIT"]
+        .into_iter()
+        .enumerate()
+    {
+        let tw = c.text_width(head, 10., Font::Semibold);
+        let tx = if i == 0 {
+            cols[0]
+        } else if i == 5 {
+            cols[5] - tw
+        } else {
+            cols[i]
+        };
+        c.text(tx, y + 7., head, 10., Font::Semibold, p.muted);
+    }
+
+    for (i, bucket) in BucketId::ALL.into_iter().enumerate() {
+        let b = &snap.buckets[bucket.index()];
+        let ry = y + 25. + i as f32 * 22.;
+        if i > 0 {
+            c.line(x + 1., ry, x + w - 1., ry, 1., p.line);
+        }
+        let selected_group = bucket.group() == active_group;
+        if selected_group {
+            c.fill_rect(x + 1., ry + 1., 2., 20., p.accent);
+        }
+        c.text(
+            cols[0],
+            ry + 5.,
+            bucket.table_label(),
+            12.,
+            if selected_group { Font::Semibold } else { Font::Regular },
+            if selected_group { p.fg } else { p.muted },
+        );
+        if b.available {
+            let left_s = format!("{:.1}%", b.remaining_pct);
+            let you_s = format!("{:.1}%", b.you_pct);
+            let fam_s = format!("{:.1}%", b.family_pct);
+            let rst_s = b
+                .reset_ts
+                .map_or_else(|| "Full".into(), |rt| time_util::format_countdown(rt, now));
+            let fc = b.forecast(now);
+            let (fit_s, fit_col, fit_font) = match fc.verdict {
+                ForecastVerdict::Idle => ("—".to_owned(), p.muted, Font::Regular),
+                ForecastVerdict::Exhausted => ("OUT".to_owned(), p.danger, Font::Semibold),
+                ForecastVerdict::Safe => ("OK".to_owned(), p.accent, Font::Semibold),
+                ForecastVerdict::Tight => ("TIGHT".to_owned(), p.family, Font::Semibold),
+                ForecastVerdict::Short => (
+                    time_util::format_countdown(now + fc.runway_secs.unwrap_or(0), now),
+                    p.danger,
+                    Font::Semibold,
+                ),
+            };
+            c.text(cols[1], ry + 5., &left_s, 12., Font::Semibold, p.fg);
+            c.text(cols[2], ry + 5., &you_s, 12., Font::Regular, p.accent);
+            c.text(
+                cols[3],
+                ry + 5.,
+                &fam_s,
+                12.,
+                if b.family_pct >= 0.1 { Font::Semibold } else { Font::Regular },
+                if b.family_pct >= 0.1 { p.family } else { p.muted },
+            );
+            c.text(cols[4], ry + 5.5, &rst_s, 11., Font::Regular, p.muted);
+            let fw = c.text_width(&fit_s, 11., fit_font);
+            c.text(cols[5] - fw, ry + 5.5, &fit_s, 11., fit_font, fit_col);
+        } else {
+            c.text(cols[1], ry + 5., "—", 12., Font::Regular, p.muted);
+        }
+    }
+}
+
+fn timeline_chart(
+    c: &mut Canvas,
+    r: BoxRect,
+    snap: &DashboardSnapshot,
+    group: ModelGroup,
+    range: ChartRange,
+    hover_x: Option<f32>,
+    now: i64,
+    offset_secs: i64,
+    p: Paint,
+) {
+    let [x, y, w, h] = dims(r);
+    surface(c, r, p.bg, p.line);
+
+    let pad_l = 36.;
+    let pad_r = 12.;
+    let pad_t = 14.;
+    let pad_b = 24.;
+    let plot_x = x + pad_l;
+    let plot_y = y + pad_t;
+    let plot_w = (w - pad_l - pad_r).max(20.);
+    let plot_h = (h - pad_t - pad_b).max(20.);
+
+    let span = range.seconds();
+    let t_end = now;
+    let t_start = now - span;
+    let map_x = |ts: i64| -> f32 {
+        let u = ((ts - t_start) as f64 / span as f64).clamp(0., 1.) as f32;
+        plot_x + u * plot_w
+    };
+    let map_y = |pct: f64| -> f32 {
+        let u = (pct.clamp(0., 100.) / 100.) as f32;
+        plot_y + (1. - u) * plot_h
+    };
+
+    // Gridlines and Y-axis ticks (0%, 25%, 50%, 75%, 100%).
+    let grid = mix(p.bg, p.fg, 0.12);
+    for step in 0..=4 {
+        let pct = step as f64 * 25.;
+        let gy = map_y(pct).round() + 0.5;
+        c.line(plot_x, gy, plot_x + plot_w, gy, 1., if step == 0 { p.edge } else { grid });
+        if step % 2 == 0 {
+            let label = format!("{}%", step * 25);
+            let lw = c.text_width(&label, 10., Font::Regular);
+            c.text(plot_x - lw - 5., gy - 5., &label, 10., Font::Regular, p.muted);
+        }
+    }
+    // Vertical axis line
+    c.line(plot_x + 0.5, plot_y, plot_x + 0.5, plot_y + plot_h, 1., p.edge);
+
+    // X-axis time ticks & subtle vertical day/interval gridlines.
+    let x_labels: &[&str] = match range {
+        ChartRange::FiveHours => &["-5h", "-4h", "-3h", "-2h", "-1h", "now"],
+        ChartRange::Day => &["-24h", "-18h", "-12h", "-6h", "now"],
+        ChartRange::Week => &["-7d", "-6d", "-5d", "-4d", "-3d", "-2d", "-1d", "now"],
+    };
+    let steps = (x_labels.len() - 1) as f32;
+    for (i, label) in x_labels.iter().enumerate() {
+        let tx = (plot_x + plot_w * (i as f32 / steps)).round() + 0.5;
+        if i > 0 && i < x_labels.len() - 1 {
+            c.line(tx, plot_y, tx, plot_y + plot_h, 1., grid);
+        }
+        c.line(tx, plot_y + plot_h, tx, plot_y + plot_h + 3., 1., p.edge);
+        let lw = c.text_width(label, 10., Font::Regular);
+        let lx = if i == 0 {
+            plot_x
+        } else if i == x_labels.len() - 1 {
+            plot_x + plot_w - lw
+        } else {
+            tx - lw * 0.5
+        };
+        c.text(lx, plot_y + plot_h + 6., label, 10., Font::Regular, p.muted);
+    }
+
+    let [b_5h, b_wk] = BucketId::for_group(group);
+
+    // Draw attributed drop impulse bars along bottom baseline (height scaled to 15% = 55% of chart).
+    for ev in &snap.events {
+        if ev.ts < t_start || ev.ts > t_end || ev.bucket.group() != group {
+            continue;
+        }
+        if ev.actor == Actor::Reset || ev.actor == Actor::Prior {
+            continue;
+        }
+        let ex = map_x(ev.ts);
+        let bar_h = ((ev.delta_pct as f32 / 15.).clamp(0.06, 1.) * (plot_h * 0.42)).max(4.);
+        let col = match ev.actor {
+            Actor::You => p.accent,
+            Actor::Family => p.family,
+            Actor::Mixed => mix(p.accent, p.family, 0.5),
+            _ => p.muted,
+        };
+        c.fill_rect(ex - 2., plot_y + plot_h - bar_h, 4., bar_h, col);
+    }
+
+    // Draw Weekly remaining curve (muted) and 5h remaining curve (bright fg).
+    let draw_series = |c: &mut Canvas, bucket: BucketId, color: u32, width: f32| {
+        let mut pts: Vec<(f32, f32)> = snap
+            .timeline
+            .iter()
+            .filter(|pt| pt.bucket == bucket && pt.ts >= t_start && pt.ts <= t_end)
+            .map(|pt| (map_x(pt.ts), map_y(pt.remaining_pct)))
+            .collect();
+        // Extend the latest live point to "now" so the chart always feels alive right after launch.
+        let cur = snap.buckets[bucket.index()];
+        if cur.available && cur.last_sample_ts >= t_start {
+            let end_pt = (map_x(now), map_y(cur.remaining_pct));
+            if pts.is_empty() {
+                pts.push((map_x(cur.last_sample_ts.max(t_start)), map_y(cur.remaining_pct)));
+                pts.push(end_pt);
+            } else if pts.last().is_some_and(|&(lx, _)| (end_pt.0 - lx).abs() > 1.) {
+                pts.push(end_pt);
+            }
+        }
+        if pts.len() >= 2 {
+            c.polyline(&pts, width, color);
+        }
+        if let Some(&(lx, ly)) = pts.last() {
+            c.circle(lx, ly, 3., color);
+        }
+    };
+
+    draw_series(c, b_wk, p.muted, 1.5);
+    draw_series(c, b_5h, p.fg, 2.0);
+
+    // If no timeline history yet, show a subtle centered hint.
+    if !snap.buckets[b_5h.index()].available && !snap.buckets[b_wk.index()].available {
+        line_text(
+            c,
+            BoxRect::new(r.x + 12, r.y + r.h / 2 - 10, r.w - 24, 20),
+            "Timeline populates automatically as Antigravity is polled.",
+            12.,
+            Font::Regular,
+            p.muted,
+            true,
+        );
+    }
+
+    // Interactive hover crosshair + readout pill.
+    if let Some(hx) = hover_x
+        && hx >= plot_x
+        && hx <= plot_x + plot_w
+    {
+        let u = ((hx - plot_x) / plot_w).clamp(0., 1.) as f64;
+        let target_ts = t_start + (u * span as f64).round() as i64;
+        c.line(hx.round() + 0.5, plot_y, hx.round() + 0.5, plot_y + plot_h, 1., p.edge);
+
+        // Find nearest event within 3% of plot width, else nearest timeline sample.
+        let nearest_ev = snap
+            .events
+            .iter()
+            .filter(|ev| ev.bucket.group() == group && ev.ts >= t_start && ev.ts <= t_end)
+            .min_by_key(|ev| (ev.ts - target_ts).abs())
+            .filter(|ev| ((ev.ts - target_ts).abs() as f64 / span as f64) < 0.045);
+
+        let pill_text = if let Some(ev) = nearest_ev {
+            format!(
+                "{} · {} {} −{:.1}% (rem {:.1}%)",
+                time_util::format_local_short(ev.ts, now, offset_secs),
+                ev.actor.badge(),
+                ev.bucket.short_label(),
+                ev.delta_pct,
+                ev.remaining_pct
+            )
+        } else {
+            let nearest_5h = snap
+                .timeline
+                .iter()
+                .filter(|pt| pt.bucket == b_5h && pt.ts >= t_start)
+                .min_by_key(|pt| (pt.ts - target_ts).abs());
+            let nearest_wk = snap
+                .timeline
+                .iter()
+                .filter(|pt| pt.bucket == b_wk && pt.ts >= t_start)
+                .min_by_key(|pt| (pt.ts - target_ts).abs());
+            let mut parts = vec![time_util::format_local_short(target_ts, now, offset_secs)];
+            if let Some(pt) = nearest_5h {
+                parts.push(format!("5h {:.1}%", pt.remaining_pct));
+            }
+            if let Some(pt) = nearest_wk {
+                parts.push(format!("Wk {:.1}%", pt.remaining_pct));
+            }
+            parts.join(" · ")
+        };
+
+        let tw = c.text_width(&pill_text, 11., Font::Semibold);
+        let pill_w = tw + 12.;
+        let pill_x = (hx - pill_w * 0.5).clamp(plot_x + 2., plot_x + plot_w - pill_w - 2.);
+        let pill_y = plot_y + 2.;
+        c.fill_rect(pill_x, pill_y, pill_w, 19., p.panel);
+        c.stroke_rect(pill_x + 0.5, pill_y + 0.5, pill_w - 1., 18., 1., p.accent);
+        c.text(pill_x + 6., pill_y + 4., &pill_text, 11., Font::Semibold, p.fg);
+    }
+}
+
+fn events_list(
+    c: &mut Canvas,
+    r: BoxRect,
+    snap: &DashboardSnapshot,
+    family_only: bool,
+    now: i64,
+    offset_secs: i64,
+    p: Paint,
+) {
+    let [x, y, w, h] = dims(r);
+    surface(c, r, p.bg, p.line);
+
+    let filtered: Vec<&DropEvent> = snap
+        .events
+        .iter()
+        .rev()
+        .filter(|e| !family_only || matches!(e.actor, Actor::Family | Actor::Mixed))
+        .take(9)
+        .collect();
+
+    if filtered.is_empty() {
+        let msg = if family_only {
+            "No family drops recorded yet."
+        } else {
+            "No quota drops recorded yet. Keep running in tray to catch family spend."
+        };
+        line_text(
+            c,
+            BoxRect::new(r.x + 12, r.y + r.h / 2 - 10, r.w - 24, 20),
+            msg,
+            12.,
+            Font::Regular,
+            p.muted,
+            true,
+        );
+        return;
+    }
+
+    let row_h = ((h - 2.) / 9.).floor().max(24.);
+    for (i, ev) in filtered.into_iter().enumerate() {
+        let ry = y + 1. + i as f32 * row_h;
+        if i > 0 {
+            c.line(x + 1., ry, x + w - 1., ry, 1., p.line);
+        }
+        let badge_col = match ev.actor {
+            Actor::You => p.accent,
+            Actor::Family => p.family,
+            Actor::Mixed => mix(p.accent, p.family, 0.5),
+            Actor::Prior => p.prior_stripe,
+            Actor::Reset => p.muted,
+        };
+        let badge_ink = match ev.actor {
+            Actor::You => p.on_accent,
+            Actor::Family => p.on_family,
+            _ => ink(badge_col),
+        };
+
+        // Colored actor badge pill (sharp 1px flat style).
+        let bx = x + 8.;
+        let by = ry + (row_h - 17.) * 0.5;
+        c.fill_rect(bx, by, 34., 17., badge_col);
+        line_text(
+            c,
+            BoxRect::new(bx as i32, by as i32, 34, 17),
+            ev.actor.badge(),
+            10.,
+            Font::Semibold,
+            badge_ink,
+            true,
+        );
+
+        let ts_s = time_util::format_local_short(ev.ts, now, offset_secs);
+        c.text(bx + 42., ry + (row_h - 12.) * 0.5, &ts_s, 11., Font::Regular, p.muted);
+
+        let ts_col = bx + 122.;
+        c.text(
+            ts_col,
+            ry + (row_h - 12.) * 0.5,
+            ev.bucket.short_label(),
+            12.,
+            Font::Semibold,
+            p.fg,
+        );
+
+        let delta_s = if ev.actor == Actor::Reset {
+            "RESET".to_owned()
+        } else if ev.delta_pct < 0.1 {
+            format!("−{:.2}%", ev.delta_pct)
+        } else {
+            format!("−{:.1}%", ev.delta_pct)
+        };
+        c.text(
+            ts_col + 54.,
+            ry + (row_h - 12.) * 0.5,
+            &delta_s,
+            12.,
+            Font::Semibold,
+            if ev.actor == Actor::Family {
+                p.family
+            } else if ev.actor == Actor::You {
+                p.accent
+            } else {
+                p.fg
+            },
+        );
+
+        let detail = match ev.actor {
+            Actor::Reset => format!("{:.0}% left", ev.remaining_pct),
+            Actor::Family if ev.local_turns == 0 => "0 local turns".into(),
+            Actor::Mixed => format!("You {:.1}% · Fam {:.1}%", ev.you_delta, ev.family_delta),
+            Actor::Prior => format!("{} local turns", ev.local_turns),
+            _ => format!(
+                "{}t · {}",
+                ev.local_turns,
+                time_util::format_tokens(ev.local_tokens)
+            ),
+        };
+        let min_detail_x = ts_col + 104.;
+        let avail_w = (x + w - 10. - min_detail_x).max(1.);
+        let shown = clipped(c, &detail, avail_w, 11., Font::Regular);
+        let sw = c.text_width(&shown, 11., Font::Regular);
+        let detail_x = (x + w - 10. - sw).max(min_detail_x);
+        c.text(detail_x, ry + (row_h - 11.) * 0.5, &shown, 11., Font::Regular, p.muted);
+    }
+}
+
+fn popup(c: &mut Canvas, p: Paint, w: &Widgets, l: &Layout) {
+    let rows = w.popup_rows(l);
+    if rows.is_empty() {
+        return;
+    }
+    let left = rows.iter().map(|r| r.rect.x).min().unwrap() - 4;
+    let top = rows.iter().map(|r| r.rect.y).min().unwrap() - 4;
+    let right = rows.iter().map(|r| r.rect.x + r.rect.w).max().unwrap() + 4;
+    let bottom = rows.iter().map(|r| r.rect.y + r.rect.h).max().unwrap() + 4;
+    let bounds = BoxRect::new(left, top, right - left, bottom - top);
+    c.fill_rect(
+        left as f32 + 3.,
+        top as f32 + 4.,
+        bounds.w as f32,
+        bounds.h as f32,
+        mix(p.bg, 0, 0.6),
+    );
+    surface(c, bounds, p.panel, p.edge);
+    for (i, row) in rows.iter().enumerate() {
+        let r = row.rect;
+        let [x, y, width, h] = dims(r);
+        let cy = y + h / 2.;
+        let highlighted = w.hover.map_or(i == w.menu_index, |id| {
+            if id >= 100 {
+                id == row.id
+            } else {
+                i == w.menu_index
+            }
+        });
+        let fill = if highlighted {
+            mix(p.raised, p.fg, 0.08)
+        } else {
+            p.panel
+        };
+        c.fill_rect(x, y, width, h, fill);
+        match (w.popup, row.id) {
+            (Some(Menu::Scale), 140..=151) => {
+                surface(
+                    c,
+                    r,
+                    if highlighted { p.raised } else { p.bg },
+                    if row.selected || highlighted {
+                        p.accent
+                    } else {
+                        p.line
+                    },
+                );
+                if row.selected {
+                    c.stroke_rect(x + 1.5, y + 1.5, width - 3., h - 3., 1., p.accent);
+                }
+                line_text(
+                    c,
+                    r,
+                    &row.label,
+                    13.,
+                    if row.selected {
+                        Font::Semibold
+                    } else {
+                        Font::Regular
+                    },
+                    if row.selected { p.accent } else { p.fg },
+                    true,
+                );
+            }
+            (Some(Menu::Theme), 100..=106) => {
+                let palette = Theme {
+                    index: (row.id - 100) as u8,
+                    ..w.settings.theme
+                }
+                .palette();
+                surface(
+                    c,
+                    r,
+                    if highlighted { p.raised } else { p.bg },
+                    if row.selected || highlighted {
+                        p.accent
+                    } else {
+                        p.line
+                    },
+                );
+                if row.selected {
+                    c.stroke_rect(x + 1.5, y + 1.5, width - 3., h - 3., 1., p.accent);
+                }
+                swatches(c, x + 9., cy, palette, p);
+                c.text(x + 46., cy - 7., &row.label, 14., Font::Regular, p.fg);
+            }
+            (Some(Menu::Theme), _) => {
+                c.text(x + 8., cy - 7., &row.label, 14., Font::Regular, p.fg);
+                let val = row.swatch.unwrap_or(p.bg);
+                c.fill_rect(x + width - 51., cy - 10., 43., 20., p.edge);
+                c.fill_rect(x + width - 49., cy - 8., 39., 16., val);
+            }
+            (Some(Menu::Color(_)), 130..=132) => {
+                let value = (w.color >> (8 * (132 - row.id))) & 255;
+                let start = x + 76.;
+                let end = x + width - 36.;
+                let cx = start + (end - start) * value as f32 / 255.;
+                c.text(x + 8., cy - 7., &row.label, 14., Font::Regular, p.fg);
+                c.fill_rect(start, cy - 2., end - start, 4., p.edge);
+                c.fill_rect(start, cy - 2., cx - start, 4., p.accent);
+                c.circle(cx, cy, 5., p.accent);
+                let num = value.to_string();
+                let tw = c.text_width(&num, 13., Font::Semibold);
+                c.text(x + width - 7. - tw, cy - 6.5, &num, 13., Font::Semibold, p.fg);
+            }
+            (Some(Menu::Color(_)), HEX) => {
+                c.text(x + 8., cy - 7., "Hex", 14., Font::Regular, p.fg);
+                let field = BoxRect::new(r.x + 76, r.y + 2, r.w - 116, r.h - 4);
+                text_field(c, w, p, row.id, field, &row.label);
+                c.fill_rect(x + width - 31., cy - 10., 24., 20., p.edge);
+                c.fill_rect(x + width - 30., cy - 9., 22., 18., w.color);
+            }
+            (Some(Menu::Color(_)), _) => {
+                if row.id == APPLY_COLOR {
+                    surface(c, r, p.accent, if highlighted { p.fg } else { p.accent });
+                }
+                line_text(
+                    c,
+                    r,
+                    &row.label,
+                    14.,
+                    Font::Semibold,
+                    if row.id == APPLY_COLOR { p.on_accent } else { p.fg },
+                    true,
+                );
+            }
+            _ => {}
+        }
+        if highlighted {
+            c.stroke_rect(x + 0.5, y + 0.5, width - 1., h - 1., 1., p.accent);
+        }
+    }
+}
+
+pub fn render(
+    c: &mut Canvas,
+    l: &Layout,
+    w: &Widgets,
+    snap: &DashboardSnapshot,
+    scroll_y: i32,
+    now_utc: i64,
+    offset_secs: i64,
+    now_inst: Instant,
+) {
+    let p = Paint::from(w.settings.theme);
+    c.set_offset(0., -(scroll_y as f32));
+    c.clear(p.bg);
+    for &r in &l.panels {
+        surface(c, r, p.panel, p.line);
+    }
+
+    let [b_5h, b_wk] = BucketId::for_group(w.settings.group);
+
+    for &(id, r) in &l.controls {
+        let [x, y, width, height] = dims(r);
+        if y + height < scroll_y as f32 || y > scroll_y as f32 + c.logical_height() {
+            continue;
+        }
+        match id {
+            BRAND => line_text(c, r, "QUOTA WATCH", 28., Font::Brand, p.fg, false),
+            STARTUP => toggle(
+                c,
+                w,
+                p,
+                id,
+                r,
+                w.startup.label(),
+                match w.startup {
+                    Startup::Checking => None,
+                    Startup::Unavailable => Some(false),
+                    Startup::Enabled(on) => Some(on),
+                },
+            ),
+            SCALE_DOWN | SCALE_VALUE | SCALE_UP => scale_segment(c, w, p, id, r),
+            THEME => dropdown(c, w, p, id, r, w.settings.theme.name()),
+            SPLIT_HEAD => {
+                line_text(c, r, "Quota split", 18., Font::Semibold, p.fg, false);
+                let mut right = x + width;
+                let cy = y + height / 2.;
+                for (label, col, hatched) in [
+                    ("Prior", p.prior, true),
+                    ("Family", p.family, false),
+                    ("You", p.accent, false),
+                ] {
+                    right -= c.text_width(label, 12., Font::Regular);
+                    c.text(right, cy - 6., label, 12., Font::Regular, p.muted);
+                    let sx = right - 12.;
+                    if hatched {
+                        c.fill_hatched_rect(sx, cy - 4., 8., 8., p.prior, p.prior_stripe);
+                    } else {
+                        c.fill_rect(sx, cy - 4., 8., 8., col);
+                    }
+                    right = sx - 12.;
+                }
+            }
+            id if GROUP_TAB.contains(&id) => {
+                let g = if id == GROUP_TAB[0] {
+                    ModelGroup::Gemini
+                } else {
+                    ModelGroup::ThirdParty
+                };
+                let wk = snap.buckets[BucketId::for_group(g)[1].index()];
+                let label = if wk.available {
+                    format!("{} · {:.0}% wk", g.short(), wk.remaining_pct)
+                } else {
+                    g.label().to_owned()
+                };
+                toggle(c, w, p, id, r, &label, Some(w.settings.group == g));
+            }
+            GAUGE_5H => gauge_card(
+                c,
+                r,
+                "5-HOUR LIMIT",
+                &snap.buckets[b_5h.index()],
+                &[],
+                None,
+                now_utc,
+                offset_secs,
+                p,
+            ),
+            GAUGE_WK => gauge_card(
+                c,
+                r,
+                "WEEKLY LIMIT",
+                &snap.buckets[b_wk.index()],
+                snap.slices_for(b_wk),
+                w.weekly_hover_x,
+                now_utc,
+                offset_secs,
+                p,
+            ),
+            STATUS => {
+                let cy = y + height / 2.;
+                c.circle(x + 4., cy, 3.8, if snap.connected { p.accent } else { p.muted });
+                if !snap.connected {
+                    c.circle(x + 4., cy, 2.4, p.panel);
+                }
+                let meta = if snap.connected && snap.hub_port > 0 {
+                    format!(
+                        "HTTP {} · {}",
+                        snap.hub_port,
+                        time_util::format_age(snap.updated_at, now_utc)
+                    )
+                } else {
+                    String::new()
+                };
+                let mw = c.text_width(&meta, 12., Font::Regular);
+                if !meta.is_empty() {
+                    c.text(x + width - mw, cy - 6., &meta, 12., Font::Regular, p.muted);
+                }
+                line_text(
+                    c,
+                    BoxRect::new(r.x + 15, r.y, (width - mw - 24.).max(1.) as i32, r.h),
+                    &snap.status,
+                    13.,
+                    Font::Regular,
+                    p.muted,
+                    false,
+                );
+            }
+            POOLS_HEAD => line_text(c, r, "All quota pools", 18., Font::Semibold, p.fg, false),
+            POOLS_TABLE => pools_table(c, r, snap, w.settings.group, now_utc, p),
+            POLL_SLIDER => {
+                let pct = (w.settings.poll_secs as f32 - 5.) / 115.;
+                let val = format!("{}s", w.settings.poll_secs);
+                slider(c, w, p, id, r, "Poll", &val, pct);
+            }
+            GRACE_SLIDER => {
+                let pct = (w.settings.grace_secs as f32 - 10.) / 110.;
+                let val = format!("{}s", w.settings.grace_secs);
+                slider(c, w, p, id, r, "Grace", &val, pct);
+            }
+            REFRESH => button(c, w, p, id, r, "Refresh now", false),
+            COPY => button(c, w, p, id, r, "Copy summary", false),
+            CHART_HEAD => line_text(c, r, "Quota timeline", 18., Font::Semibold, p.fg, false),
+            id if RANGE_TAB.contains(&id) => {
+                let idx = RANGE_TAB.iter().position(|&k| k == id).unwrap_or(0);
+                let range = ChartRange::ALL[idx];
+                toggle(c, w, p, id, r, range.label(), Some(w.settings.range == range));
+            }
+            CHART => timeline_chart(
+                c,
+                r,
+                snap,
+                w.settings.group,
+                w.settings.range,
+                w.chart_hover_x,
+                now_utc,
+                offset_secs,
+                p,
+            ),
+            CHART_NOTE => line_text(
+                c,
+                r,
+                "Primary line: 5h remaining · Muted line: weekly · Bars: You / Family drops",
+                11.,
+                Font::Regular,
+                p.muted,
+                false,
+            ),
+            EVENTS_HEAD => line_text(c, r, "Recent drops", 18., Font::Semibold, p.fg, false),
+            FAMILY_ONLY => toggle(
+                c,
+                w,
+                p,
+                id,
+                r,
+                "Family only",
+                Some(w.settings.family_only),
+            ),
+            EVENTS_LIST => events_list(
+                c,
+                r,
+                snap,
+                w.settings.family_only,
+                now_utc,
+                offset_secs,
+                p,
+            ),
+            EVENTS_NOTE => line_text(
+                c,
+                r,
+                "Auto-subtracts local logs · Saved in %LOCALAPPDATA%\\Quota Watch",
+                11.,
+                Font::Regular,
+                p.muted,
+                false,
+            ),
+            FEEDBACK => {
+                c.line(x, y - 2., x + width, y - 2., 1., p.line);
+                line_text(c, r, &w.notice, 14., Font::Regular, p.fg, false);
+            }
+            RESET_STATS => {
+                let armed = w.reset_armed(now_inst);
+                button(
+                    c,
+                    w,
+                    p,
+                    id,
+                    r,
+                    if armed { "Confirm?" } else { "Reset stats" },
+                    armed,
+                );
+            }
+            OPEN_DIR => button(c, w, p, id, r, "Data folder", false),
+            HIDE => button(c, w, p, id, r, "Hide to tray", false),
+            SAVE => button(c, w, p, id, r, "Save", false),
+            _ => {}
+        }
+    }
+
+    if w.popup.is_some() {
+        popup(c, p, w, l);
+    }
+    c.set_offset(0., 0.);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Settings;
+    use crate::layout::arrange;
+
+    #[test]
+    fn renders_themes_and_compact_layout_without_clipping() {
+        let dir = std::env::var_os("QUOTA_WATCH_RENDER_DIR").map(std::path::PathBuf::from);
+        let now = 1_796_620_000i64;
+        let offset = 3 * 3600;
+        let snap = crate::tracker::demo_snapshot(now);
+        for (name, width, theme_idx, ui_scale, range, menu) in [
+            ("dark-wide", 940, 0, 100u16, ChartRange::Week, None),
+            ("ocean-wide", 940, 4, 100, ChartRange::FiveHours, None),
+            ("violet-theme-menu", 940, 2, 100, ChartRange::Day, Some(Menu::Theme)),
+            ("dark-scale-menu", 940, 0, 125, ChartRange::Week, Some(Menu::Scale)),
+            ("light-compact", 520, 1, 100, ChartRange::Week, None),
+            ("rose-wide", 940, 3, 80, ChartRange::FiveHours, None),
+        ] {
+            let mut s = Settings::default();
+            s.theme.index = theme_idx;
+            s.ui_scale = ui_scale;
+            s.range = range;
+            let mut w = Widgets::new(s);
+            w.startup = Startup::Enabled(theme_idx % 2 == 0);
+            w.popup = menu;
+            w.notice = "Tracking live · Family spend subtracted automatically.".into();
+            let l = arrange(width);
+            w.set_view(0., l.viewport_height as f32);
+            let scale = s.ui_scale_factor();
+            let px_w = (width as f32 * scale).ceil() as u32;
+            let px_h = (l.viewport_height as f32 * scale).ceil() as u32;
+            let mut c = Canvas::new(px_w, px_h).unwrap();
+            c.set_scale(scale);
+            render(&mut c, &l, &w, &snap, 0, now, offset, Instant::now());
+            assert!(
+                c.buffer()
+                    .iter()
+                    .filter(|v| **v & 0xffffff == s.theme.palette()[2])
+                    .count()
+                    > 200
+            );
+            if let Some(out_dir) = &dir {
+                std::fs::create_dir_all(out_dir).unwrap();
+                c.save_bmp(&out_dir.join(format!("{name}.bmp"))).unwrap();
+            }
+        }
+    }
+}

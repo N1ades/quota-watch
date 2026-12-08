@@ -1,0 +1,11 @@
+/target/
+*.pdb
+*.tmp
+*.log
+*.bak
+.DS_Store
+Thumbs.db
+history.tsv
+settings.ini
+last-error.txt
+last-probe.txt

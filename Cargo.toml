@@ -1,0 +1,22 @@
+[package]
+name = "quota-watch"
+version = "0.1.0"
+edition = "2024"
+description = "Lightweight native Windows tray monitor for shared Google Antigravity quotas"
+publish = false
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.release.package."*"]
+opt-level = "z"
+
+[dependencies]
+ab_glyph = { version = "0.2", default-features = false, features = ["std"] }
+arboard = { version = "3", default-features = false }
+minifb = { version = "0.29.0", default-features = false }
+tiny-skia = { version = "0.12.0", default-features = false, features = ["std", "simd"] }
