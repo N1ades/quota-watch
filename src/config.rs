@@ -103,12 +103,45 @@ pub fn step_ui_scale(current: u16, delta: i32) -> u16 {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChartMode {
+    Quota = 0,
+    Context = 1,
+}
+
+impl ChartMode {
+    pub const ALL: [Self; 2] = [Self::Quota, Self::Context];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Quota => "Quota",
+            Self::Context => "Context",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Quota => "quota",
+            Self::Context => "context",
+        }
+    }
+
+    pub fn from_key(s: &str) -> Option<Self> {
+        match s {
+            "quota" => Some(Self::Quota),
+            "context" => Some(Self::Context),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub theme: Theme,
     pub poll_secs: u16,
     pub grace_secs: u16,
     pub group: ModelGroup,
     pub range: ChartRange,
+    pub chart_mode: ChartMode,
     pub family_only: bool,
     pub ui_scale: u16,
 }
@@ -121,6 +154,7 @@ impl Default for Settings {
             grace_secs: 30,
             group: ModelGroup::Gemini,
             range: ChartRange::FiveHours,
+            chart_mode: ChartMode::Quota,
             family_only: false,
             ui_scale: 100,
         }
@@ -185,6 +219,11 @@ impl Settings {
                         s.range = r;
                     }
                 }
+                "chart_mode" => {
+                    if let Some(m) = ChartMode::from_key(val.trim()) {
+                        s.chart_mode = m;
+                    }
+                }
                 "family_only" => s.family_only = val.trim() == "true",
                 "ui_scale" => {
                     if let Ok(v) = val.trim().parse::<u16>() {
@@ -214,12 +253,13 @@ impl Settings {
     pub fn encode(&self) -> String {
         let [a, b, c, d] = self.theme.custom;
         format!(
-            "theme={}\ncustom={a:06X} {b:06X} {c:06X} {d:06X}\npoll_secs={}\ngrace_secs={}\ngroup={}\nrange={}\nfamily_only={}\nui_scale={}\n",
+            "theme={}\ncustom={a:06X} {b:06X} {c:06X} {d:06X}\npoll_secs={}\ngrace_secs={}\ngroup={}\nrange={}\nchart_mode={}\nfamily_only={}\nui_scale={}\n",
             self.theme.index,
             self.poll_secs,
             self.grace_secs,
             self.group.key(),
             self.range.key(),
+            self.chart_mode.key(),
             self.family_only,
             self.ui_scale,
         )
@@ -249,6 +289,7 @@ mod tests {
             grace_secs: 45,
             group: ModelGroup::ThirdParty,
             range: ChartRange::Week,
+            chart_mode: ChartMode::Context,
             family_only: true,
             ui_scale: 125,
         };

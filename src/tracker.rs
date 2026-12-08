@@ -1,6 +1,6 @@
 use crate::antigravity::{BucketId, PollResult, QuotaSample};
-use crate::config::{Settings, data_dir};
-use crate::local_logs::LocalLogTracker;
+use crate::config::{ModelGroup, Settings, data_dir};
+use crate::local_logs::{ChatTelemetry, LocalLogTracker};
 use crate::time_util;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -274,6 +274,13 @@ impl WeeklySlice {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TokenPricing {
+    pub pct_per_1m_5h: f64,
+    pub pct_per_1m_wk: f64,
+    pub pct_per_1m_weighted_wk: f64,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct DashboardSnapshot {
     pub connected: bool,
@@ -283,6 +290,8 @@ pub struct DashboardSnapshot {
     pub updated_at: i64,
     pub buckets: [BucketSnapshot; 4],
     pub weekly_slices: [Vec<WeeklySlice>; 2],
+    pub token_pricing: [TokenPricing; 2],
+    pub chat_telemetry: ChatTelemetry,
     pub timeline: Vec<TimelinePoint>,
     pub events: Vec<DropEvent>,
 }
@@ -297,9 +306,15 @@ impl DashboardSnapshot {
             updated_at: 0,
             buckets: BucketId::ALL.map(BucketSnapshot::empty),
             weekly_slices: [Vec::new(), Vec::new()],
+            token_pricing: [TokenPricing::default(); 2],
+            chat_telemetry: ChatTelemetry::default(),
             timeline: Vec::new(),
             events: Vec::new(),
         }
+    }
+
+    pub fn pricing_for(&self, group: ModelGroup) -> TokenPricing {
+        self.token_pricing[group as usize]
     }
 
     pub fn slices_for(&self, bucket: BucketId) -> &[WeeklySlice] {
@@ -433,6 +448,8 @@ pub struct QuotaTracker {
     weekly_slices: [Vec<WeeklySlice>; 2],
     slice_window_reset: [Option<i64>; 2],
     slice_boundary_closed: [bool; 2],
+    token_pricing: [TokenPricing; 2],
+    chat_telemetry: ChatTelemetry,
     timeline: Vec<TimelinePoint>,
     events: Vec<DropEvent>,
     connected: bool,
@@ -456,6 +473,8 @@ impl QuotaTracker {
             weekly_slices: [Vec::new(), Vec::new()],
             slice_window_reset: [None, None],
             slice_boundary_closed: [false, false],
+            token_pricing: [TokenPricing::default(); 2],
+            chat_telemetry: ChatTelemetry::default(),
             timeline: Vec::new(),
             events: Vec::new(),
             connected: false,
@@ -767,8 +786,64 @@ impl QuotaTracker {
         for tr in &mut self.tracks {
             tr.refresh_recent_burn(now);
         }
+        self.refresh_telemetry(local_logs, settings, now);
         self.trim_memory(now);
         self.flush_writes();
+    }
+
+    /// Recomputes per-chat telemetry, cache-miss alerts, and empirical token pricing from local logs.
+    pub fn refresh_telemetry(
+        &mut self,
+        local_logs: &LocalLogTracker,
+        settings: Settings,
+        now: i64,
+    ) {
+        let since_ts = now - settings.range.seconds();
+        self.chat_telemetry = local_logs.chat_telemetry(since_ts, now);
+
+        for group in [ModelGroup::Gemini, ModelGroup::ThirdParty] {
+            let [b5, bwk] = BucketId::for_group(group);
+            let tr5 = &self.tracks[b5.index()];
+            let trw = &self.tracks[bwk.index()];
+
+            let cycle_start_5h = tr5
+                .snap
+                .reset_ts
+                .map(|r| r - b5.window_secs())
+                .unwrap_or(now - b5.window_secs());
+            let (_, tok5, _) = local_logs.window_token_breakdown(group, cycle_start_5h);
+            let pct_per_1m_5h = if tr5.snap.you_pct >= 0.2 && tok5 >= 500_000 {
+                tr5.snap.you_pct / (tok5 as f64 / 1_000_000.0)
+            } else {
+                0.0
+            };
+
+            let wk_since = if trw.tracked_since_ts > 0 {
+                trw.tracked_since_ts
+            } else {
+                trw.snap
+                    .reset_ts
+                    .map(|r| r - bwk.window_secs())
+                    .unwrap_or(now - bwk.window_secs())
+            };
+            let (_, tokw, weighted_w) = local_logs.window_token_breakdown(group, wk_since);
+            let pct_per_1m_wk = if trw.snap.you_pct >= 0.2 && tokw >= 500_000 {
+                trw.snap.you_pct / (tokw as f64 / 1_000_000.0)
+            } else {
+                0.0
+            };
+            let pct_per_1m_weighted_wk = if trw.snap.you_pct >= 0.2 && weighted_w >= 200_000.0 {
+                trw.snap.you_pct / (weighted_w / 1_000_000.0)
+            } else {
+                0.0
+            };
+
+            self.token_pricing[group as usize] = TokenPricing {
+                pct_per_1m_5h,
+                pct_per_1m_wk,
+                pct_per_1m_weighted_wk,
+            };
+        }
     }
 
     fn ingest_bucket(
@@ -1259,6 +1334,8 @@ impl QuotaTracker {
                 self.tracks[3].snap,
             ],
             weekly_slices: self.weekly_slices.clone(),
+            token_pricing: self.token_pricing,
+            chat_telemetry: self.chat_telemetry.clone(),
             timeline: self.timeline.clone(),
             events: self.events.clone(),
         }
@@ -1298,6 +1375,9 @@ impl QuotaTracker {
         }
         if cw.available && cw.family_pct >= 0.5 {
             parts.push(format!("3P Fam {:.0}%", cw.family_pct));
+        }
+        if self.chat_telemetry.recent_misses_15m >= 3 {
+            parts.push(format!("!{} cache misses", self.chat_telemetry.recent_misses_15m));
         }
         if parts.is_empty() {
             "Quota Watch — Connected".into()
@@ -1461,6 +1541,92 @@ pub fn demo_snapshot(now: i64) -> DashboardSnapshot {
             family_pct: 36.7,
         }],
     ];
+    let chat_telemetry = crate::local_logs::ChatTelemetry {
+        chats: vec![
+            crate::local_logs::ChatSummary {
+                id: "2c88379e".into(),
+                title: "3D голограмма в текстуру".into(),
+                first_ts: now - 14000,
+                last_ts: now - 120,
+                turns: 396,
+                current_ctx: 486_000,
+                peak_ctx: 509_000,
+                fresh_tokens: 34_700_000,
+                cache_tokens: 69_900_000,
+                output_tokens: 655_000,
+                images: 118,
+                cache_misses: 159,
+                share_pct: 54.5,
+            },
+            crate::local_logs::ChatSummary {
+                id: "34c40186".into(),
+                title: "Huawei Watch D3 → OSC".into(),
+                first_ts: now - 13800,
+                last_ts: now - 15,
+                turns: 439,
+                current_ctx: 242_000,
+                peak_ctx: 516_000,
+                fresh_tokens: 4_800_000,
+                cache_tokens: 113_700_000,
+                output_tokens: 797_000,
+                images: 89,
+                cache_misses: 15,
+                share_pct: 24.4,
+            },
+            crate::local_logs::ChatSummary {
+                id: "a0b46dd2".into(),
+                title: "Эквайринг Т-Банка VRCat".into(),
+                first_ts: now - 6200,
+                last_ts: now - 90,
+                turns: 188,
+                current_ctx: 174_000,
+                peak_ctx: 220_000,
+                fresh_tokens: 4_200_000,
+                cache_tokens: 55_000_000,
+                output_tokens: 244_000,
+                images: 21,
+                cache_misses: 4,
+                share_pct: 13.3,
+            },
+            crate::local_logs::ChatSummary {
+                id: "0b823c55".into(),
+                title: "Quota Watch monitor".into(),
+                first_ts: now - 9000,
+                last_ts: now - 4,
+                turns: 42,
+                current_ctx: 92_000,
+                peak_ctx: 110_000,
+                fresh_tokens: 1_400_000,
+                cache_tokens: 7_600_000,
+                output_tokens: 30_000,
+                images: 7,
+                cache_misses: 0,
+                share_pct: 7.8,
+            },
+        ],
+        ctx_points: vec![
+            crate::local_logs::ContextSample { ts: now - 14000, chat_idx: 0, ctx_tokens: 80_000, fresh_tokens: 12_000, is_miss: false },
+            crate::local_logs::ContextSample { ts: now - 10500, chat_idx: 0, ctx_tokens: 280_000, fresh_tokens: 262_000, is_miss: true },
+            crate::local_logs::ContextSample { ts: now - 7000, chat_idx: 0, ctx_tokens: 495_000, fresh_tokens: 477_000, is_miss: true },
+            crate::local_logs::ContextSample { ts: now - 5200, chat_idx: 0, ctx_tokens: 55_000, fresh_tokens: 37_000, is_miss: false },
+            crate::local_logs::ContextSample { ts: now - 120, chat_idx: 0, ctx_tokens: 486_000, fresh_tokens: 468_000, is_miss: true },
+            crate::local_logs::ContextSample { ts: now - 13800, chat_idx: 1, ctx_tokens: 60_000, fresh_tokens: 6_000, is_miss: false },
+            crate::local_logs::ContextSample { ts: now - 8000, chat_idx: 1, ctx_tokens: 185_000, fresh_tokens: 3_000, is_miss: false },
+            crate::local_logs::ContextSample { ts: now - 15, chat_idx: 1, ctx_tokens: 242_000, fresh_tokens: 2_200, is_miss: false },
+            crate::local_logs::ContextSample { ts: now - 6200, chat_idx: 2, ctx_tokens: 48_000, fresh_tokens: 4_000, is_miss: false },
+            crate::local_logs::ContextSample { ts: now - 90, chat_idx: 2, ctx_tokens: 174_000, fresh_tokens: 3_200, is_miss: false },
+        ],
+        miss_events: vec![
+            crate::local_logs::CacheMissEvent { ts: now - 10500, chat_title: "3D голограмма в текстуру".into(), fresh_tokens: 262_000, cache_tokens: 17_900 },
+            crate::local_logs::CacheMissEvent { ts: now - 7000, chat_title: "3D голограмма в текстуру".into(), fresh_tokens: 477_000, cache_tokens: 17_900 },
+            crate::local_logs::CacheMissEvent { ts: now - 120, chat_title: "3D голограмма в текстуру".into(), fresh_tokens: 468_000, cache_tokens: 17_900 },
+        ],
+        total_fresh: 45_100_000,
+        total_cache: 246_200_000,
+        total_output: 1_726_000,
+        total_misses: 178,
+        recent_misses_15m: 9,
+    };
     DashboardSnapshot {
         connected: true,
         status: "Connected · Antigravity 2.38.0".into(),
@@ -1469,6 +1635,15 @@ pub fn demo_snapshot(now: i64) -> DashboardSnapshot {
         updated_at: now - 4,
         buckets: [g5, gw, c5, cw],
         weekly_slices,
+        token_pricing: [
+            TokenPricing {
+                pct_per_1m_5h: 0.140,
+                pct_per_1m_wk: 0.042,
+                pct_per_1m_weighted_wk: 0.210,
+            },
+            TokenPricing::default(),
+        ],
+        chat_telemetry,
         timeline,
         events,
     }

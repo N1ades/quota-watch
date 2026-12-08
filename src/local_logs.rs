@@ -87,13 +87,84 @@ impl Drop for DirWatcher {
     }
 }
 
+/// Minimum fresh uncached input tokens on a non-initial turn to flag a prefix cache miss.
+const CACHE_MISS_MIN_FRESH: u64 = 30_000;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LocalTurn {
     pub created_ts: i64,
     pub observed_ts: i64,
+    pub input_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub output_tokens: u64,
     pub total_tokens: u64,
     pub weighted_tokens: f32,
     pub group: ModelGroup,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChatSummary {
+    pub id: String,
+    pub title: String,
+    pub first_ts: i64,
+    pub last_ts: i64,
+    pub turns: u32,
+    pub current_ctx: u64,
+    pub peak_ctx: u64,
+    pub fresh_tokens: u64,
+    pub cache_tokens: u64,
+    pub output_tokens: u64,
+    pub images: u32,
+    pub cache_misses: u32,
+    pub share_pct: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ContextSample {
+    pub ts: i64,
+    pub chat_idx: u8,
+    pub ctx_tokens: u32,
+    pub fresh_tokens: u32,
+    pub is_miss: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CacheMissEvent {
+    pub ts: i64,
+    pub chat_title: String,
+    pub fresh_tokens: u32,
+    pub cache_tokens: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ChatTelemetry {
+    pub chats: Vec<ChatSummary>,
+    pub ctx_points: Vec<ContextSample>,
+    pub miss_events: Vec<CacheMissEvent>,
+    pub total_fresh: u64,
+    pub total_cache: u64,
+    pub total_output: u64,
+    pub total_misses: u32,
+    pub recent_misses_15m: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ChatTurn {
+    ts: i64,
+    fresh: u32,
+    cache: u32,
+    output: u32,
+    imgs: u16,
+    miss: bool,
+    group: u8,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ChatLog {
+    title: String,
+    last_ctx: u64,
+    pending_imgs: u16,
+    turns: Vec<ChatTurn>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -120,10 +191,12 @@ pub struct LocalLogTracker {
     brain_watch: Option<DirWatcher>,
     conv_watch: Option<DirWatcher>,
     cursors: HashMap<PathBuf, FileCursor>,
-    /// Fine-grained recent turns (last ~10 min) for exact drop attribution.
+    /// Fine-grained recent turns (last ~20 min) for exact drop attribution.
     recent_turns: Vec<LocalTurn>,
     /// Compact 1-hour rollups over the last 8 days for O(1) window totals.
     hourly: Vec<HourRollup>,
+    /// Per-conversation compact telemetry (titles, context, cache misses, images) over 8 days.
+    chats: HashMap<String, ChatLog>,
     last_wal_mtime: i64,
     initialized: bool,
 }
@@ -147,12 +220,13 @@ impl LocalLogTracker {
             cursors: HashMap::new(),
             recent_turns: Vec::new(),
             hourly: Vec::new(),
+            chats: HashMap::new(),
             last_wal_mtime: 0,
             initialized: false,
         }
     }
 
-    fn record_turn(&mut self, turn: LocalTurn, now: i64) {
+    fn record_turn(&mut self, conv_id: &str, turn: LocalTurn, now: i64) {
         let hour_ts = turn.created_ts.div_euclid(3600) * 3600;
         let g = turn.group as u8;
         if let Some(slot) = self
@@ -173,6 +247,25 @@ impl LocalLogTracker {
         if turn.observed_ts >= now - RECENT_TURN_RETAIN_SECS {
             self.recent_turns.push(turn);
         }
+
+        let chat = self.chats.entry(conv_id.to_owned()).or_default();
+        let ctx = turn.input_tokens.saturating_add(turn.cache_read_tokens);
+        // Flag a prefix cache miss when >= 30k fresh tokens hit on an established chat
+        // with < 75% cache hit rate (prevents turn-0 brand-new chats from false-firing).
+        let is_miss = turn.input_tokens >= CACHE_MISS_MIN_FRESH
+            && (chat.last_ctx >= CACHE_MISS_MIN_FRESH || turn.cache_read_tokens > 0)
+            && turn.cache_read_tokens.saturating_mul(4) < ctx.saturating_mul(3);
+        chat.last_ctx = ctx;
+        let imgs = std::mem::take(&mut chat.pending_imgs);
+        chat.turns.push(ChatTurn {
+            ts: turn.created_ts,
+            fresh: turn.input_tokens.min(u32::MAX as u64) as u32,
+            cache: turn.cache_read_tokens.min(u32::MAX as u64) as u32,
+            output: turn.output_tokens.min(u32::MAX as u64) as u32,
+            imgs,
+            miss: is_miss,
+            group: g,
+        });
     }
 
     pub fn poll(&mut self, now: i64) -> LocalScanDelta {
@@ -256,14 +349,38 @@ impl LocalLogTracker {
                         continue;
                     }
                     let start_offset = if len < prev.offset { 0 } else { prev.offset };
+                    let conv_id = dir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("chat")
+                        .to_owned();
+                    let need_title = self
+                        .chats
+                        .get(&conv_id)
+                        .is_none_or(|c| c.title.is_empty());
                     if let Ok(new_offset) = scan_transcript_file(
                         &log_path,
                         start_offset,
                         initial,
                         now,
                         cutoff,
+                        need_title,
                         &mut line_buf,
-                        |turn| self.record_turn(turn, now),
+                        |ev| match ev {
+                            TranscriptEvent::Title(title) => {
+                                let chat = self.chats.entry(conv_id.clone()).or_default();
+                                if chat.title.is_empty() {
+                                    chat.title = title;
+                                }
+                            }
+                            TranscriptEvent::Image => {
+                                let chat = self.chats.entry(conv_id.clone()).or_default();
+                                chat.pending_imgs = chat.pending_imgs.saturating_add(1);
+                            }
+                            TranscriptEvent::Turn(turn) => {
+                                self.record_turn(&conv_id, turn, now);
+                            }
+                        },
                     ) {
                         self.cursors.insert(
                             log_path,
@@ -282,10 +399,17 @@ impl LocalLogTracker {
         self.recent_turns.retain(|t| t.observed_ts >= recent_cut);
         let hour_cut = (now - HOURLY_RETAIN_SECS).div_euclid(3600) * 3600;
         self.hourly.retain(|h| h.hour_ts >= hour_cut);
+        for chat in self.chats.values_mut() {
+            if chat.turns.len() > 256 {
+                chat.turns.retain(|t| t.ts >= cutoff);
+            }
+        }
+        self.chats.retain(|_, c| !c.turns.is_empty());
         if initial {
             self.cursors.shrink_to_fit();
             self.recent_turns.shrink_to_fit();
             self.hourly.shrink_to_fit();
+            self.chats.shrink_to_fit();
         }
 
         LocalScanDelta {
@@ -306,6 +430,164 @@ impl LocalLogTracker {
             }
         }
         (count, tokens)
+    }
+
+    /// Returns `(turn_count, total_tokens, weighted_tokens)` logged on this PC for `group` since `since_ts`.
+    pub fn window_token_breakdown(&self, group: ModelGroup, since_ts: i64) -> (u32, u64, f64) {
+        let g = group as u8;
+        let mut count = 0u32;
+        let mut total = 0u64;
+        let mut weighted = 0.0_f64;
+        for chat in self.chats.values() {
+            for t in &chat.turns {
+                if t.group == g && t.ts >= since_ts {
+                    count = count.saturating_add(1);
+                    total = total
+                        .saturating_add(t.fresh as u64)
+                        .saturating_add(t.cache as u64)
+                        .saturating_add(t.output as u64);
+                    weighted += t.fresh as f64 + 0.1 * t.cache as f64 + 5.0 * t.output as f64;
+                }
+            }
+        }
+        (count, total, weighted)
+    }
+
+    /// Aggregates per-chat stats, context curves, and cache-miss events over `[since_ts, now]`.
+    pub fn chat_telemetry(&self, since_ts: i64, now: i64) -> ChatTelemetry {
+        struct Acc<'a> {
+            id: &'a str,
+            chat: &'a ChatLog,
+            first_ts: i64,
+            last_ts: i64,
+            turns: u32,
+            current_ctx: u64,
+            peak_ctx: u64,
+            fresh: u64,
+            cache: u64,
+            output: u64,
+            imgs: u32,
+            misses: u32,
+            weighted: f64,
+        }
+
+        let mut list: Vec<Acc<'_>> = Vec::new();
+        let mut out = ChatTelemetry::default();
+        let recent_15m = now - 900;
+
+        for (id, chat) in &self.chats {
+            let mut acc = Acc {
+                id: id.as_str(),
+                chat,
+                first_ts: i64::MAX,
+                last_ts: 0,
+                turns: 0,
+                current_ctx: 0,
+                peak_ctx: 0,
+                fresh: 0,
+                cache: 0,
+                output: 0,
+                imgs: 0,
+                misses: 0,
+                weighted: 0.0,
+            };
+            for t in &chat.turns {
+                if t.ts < since_ts {
+                    continue;
+                }
+                acc.turns += 1;
+                acc.first_ts = acc.first_ts.min(t.ts);
+                if t.ts >= acc.last_ts {
+                    acc.last_ts = t.ts;
+                    acc.current_ctx = t.fresh as u64 + t.cache as u64;
+                }
+                let ctx = t.fresh as u64 + t.cache as u64;
+                acc.peak_ctx = acc.peak_ctx.max(ctx);
+                acc.fresh += t.fresh as u64;
+                acc.cache += t.cache as u64;
+                acc.output += t.output as u64;
+                acc.imgs += t.imgs as u32;
+                if t.miss {
+                    acc.misses += 1;
+                    out.total_misses += 1;
+                    if t.ts >= recent_15m {
+                        out.recent_misses_15m += 1;
+                    }
+                    out.miss_events.push(CacheMissEvent {
+                        ts: t.ts,
+                        chat_title: display_chat_title(id, &chat.title),
+                        fresh_tokens: t.fresh,
+                        cache_tokens: t.cache,
+                    });
+                }
+                acc.weighted += t.fresh as f64 + 0.1 * t.cache as f64 + 5.0 * t.output as f64;
+            }
+            if acc.turns > 0 {
+                out.total_fresh += acc.fresh;
+                out.total_cache += acc.cache;
+                out.total_output += acc.output;
+                list.push(acc);
+            }
+        }
+
+        let total_weighted: f64 = list.iter().map(|a| a.weighted).sum();
+        list.sort_by(|a, b| {
+            b.weighted
+                .partial_cmp(&a.weighted)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        for (idx, a) in list.iter().take(8).enumerate() {
+            let share_pct = if total_weighted > 0.0 {
+                (a.weighted / total_weighted * 100.0) as f32
+            } else {
+                0.0
+            };
+            out.chats.push(ChatSummary {
+                id: a.id.chars().take(8).collect(),
+                title: display_chat_title(a.id, &a.chat.title),
+                first_ts: a.first_ts,
+                last_ts: a.last_ts,
+                turns: a.turns,
+                current_ctx: a.current_ctx,
+                peak_ctx: a.peak_ctx,
+                fresh_tokens: a.fresh,
+                cache_tokens: a.cache,
+                output_tokens: a.output,
+                images: a.imgs,
+                cache_misses: a.misses,
+                share_pct,
+            });
+
+            // Build downsampled context curve for top 4 chats (preserving every cache miss & latest).
+            if idx < 4 {
+                let win_turns: Vec<&ChatTurn> = a
+                    .chat
+                    .turns
+                    .iter()
+                    .filter(|t| t.ts >= since_ts)
+                    .collect();
+                let stride = (win_turns.len() / 56).max(1);
+                for (ti, t) in win_turns.iter().enumerate() {
+                    if ti % stride == 0 || ti + 1 == win_turns.len() || t.miss {
+                        out.ctx_points.push(ContextSample {
+                            ts: t.ts,
+                            chat_idx: idx as u8,
+                            ctx_tokens: t.fresh.saturating_add(t.cache),
+                            fresh_tokens: t.fresh,
+                            is_miss: t.miss,
+                        });
+                    }
+                }
+            }
+        }
+
+        out.miss_events.sort_by_key(|e| e.ts);
+        if out.miss_events.len() > 40 {
+            let drop_n = out.miss_events.len() - 40;
+            out.miss_events.drain(..drop_n);
+        }
+        out
     }
 
     /// Returns `(turns, total_tokens, weighted_tokens)` for local turns overlapping `[start_ts, end_ts]`.
@@ -367,14 +649,80 @@ pub fn classify_model(model: &str) -> ModelGroup {
     }
 }
 
+enum TranscriptEvent {
+    Title(String),
+    Image,
+    Turn(LocalTurn),
+}
+
+fn display_chat_title(id: &str, raw: &str) -> String {
+    if !raw.is_empty() {
+        return raw.to_owned();
+    }
+    let short: String = id.chars().take(8).collect();
+    format!("Chat {short}")
+}
+
+fn extract_user_title(line: &[u8]) -> Option<String> {
+    if !contains_subslice(line, b"USER_INPUT") || !contains_subslice(line, b"<USER_REQUEST>") {
+        return None;
+    }
+    let text = std::str::from_utf8(line).ok()?;
+    let start_tag = text.find("<USER_REQUEST>")? + "<USER_REQUEST>".len();
+    let rest = &text[start_tag..];
+    let end_idx = rest
+        .find("</USER_REQUEST>")
+        .or_else(|| rest.find("\""))
+        .unwrap_or(rest.len().min(200));
+    let slice = &rest[..end_idx.min(240)];
+    // Unescape common JSON escapes (`\n`, `\"`, `\\`) into a single clean display line.
+    let mut out = String::with_capacity(48);
+    let mut chars = slice.chars().peekable();
+    let mut prev_space = true;
+    while let Some(ch) = chars.next() {
+        let mapped = if ch == '\\' {
+            match chars.next() {
+                Some('n' | 'r' | 't') => ' ',
+                Some('"') => '"',
+                Some('\\') => '\\',
+                Some(other) => other,
+                None => break,
+            }
+        } else if ch.is_control() {
+            ' '
+        } else {
+            ch
+        };
+        if mapped == ' ' || mapped == '«' || mapped == '»' {
+            if mapped == ' ' && !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        prev_space = false;
+        out.push(mapped);
+        if out.chars().count() >= 34 {
+            break;
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
 fn scan_transcript_file(
     path: &Path,
     start_offset: u64,
     initial: bool,
     now: i64,
     cutoff: i64,
+    mut need_title: bool,
     buf: &mut Vec<u8>,
-    mut on_turn: impl FnMut(LocalTurn),
+    mut on_event: impl FnMut(TranscriptEvent),
 ) -> std::io::Result<u64> {
     let mut file = File::open(path)?;
     file.seek(SeekFrom::Start(start_offset))?;
@@ -391,10 +739,20 @@ fn scan_transcript_file(
             break;
         }
         pos += n as u64;
-        if let Some(turn) = parse_transcript_line_bytes(buf, initial, now)
-            && (!initial || turn.created_ts >= cutoff)
+        if need_title && let Some(title) = extract_user_title(buf) {
+            need_title = false;
+            on_event(TranscriptEvent::Title(title));
+            continue;
+        }
+        if let Some(turn) = parse_transcript_line_bytes(buf, initial, now) {
+            if !initial || turn.created_ts >= cutoff {
+                on_event(TranscriptEvent::Turn(turn));
+            }
+        } else if contains_subslice(buf, b"image/png")
+            || contains_subslice(buf, b"image/jpeg")
+            || contains_subslice(buf, b"image/webp")
         {
-            on_turn(turn);
+            on_event(TranscriptEvent::Image);
         }
     }
     // Never keep a giant 200KB tool-output line buffer pinned in memory.
@@ -505,10 +863,13 @@ pub fn parse_transcript_line_bytes(line: &[u8], initial: bool, now: i64) -> Opti
     };
     let weighted_tokens = (input_tokens as f64
         + 0.1 * cache_read_tokens as f64
-        + 4.0 * output_tokens as f64) as f32;
+        + 5.0 * output_tokens as f64) as f32;
     Some(LocalTurn {
         created_ts,
         observed_ts,
+        input_tokens,
+        cache_read_tokens,
+        output_tokens,
         total_tokens,
         weighted_tokens,
         group: classify_model(model),
@@ -634,7 +995,13 @@ mod tests {
         let t = parse_transcript_line_bytes(line, false, 1_796_615_700).unwrap();
         assert_eq!(t.group, ModelGroup::Gemini);
         assert_eq!(t.total_tokens, 18841);
-        assert!((t.weighted_tokens - (17858.0 + 50.0 + 1932.0)).abs() < 1.0);
+        assert!((t.weighted_tokens - (17858.0 + 50.0 + 2415.0)).abs() < 1.0);
+
+        let title_line = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\nможно ли запечь 3д голограму\n</USER_REQUEST>"}"#.as_bytes();
+        assert_eq!(
+            extract_user_title(title_line).as_deref(),
+            Some("можно ли запечь 3д голограму")
+        );
 
         let ignored = br#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"hello"}"#;
         assert!(parse_transcript_line_bytes(ignored, false, 1_796_615_700).is_none());

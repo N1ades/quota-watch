@@ -91,9 +91,15 @@ impl Layout {
         let left = x + INSET;
         let inner = width - 2 * INSET;
         let right = left + inner;
-        let tab_w = 42;
+        let tab_w = 34;
         let tabs_total = tab_w * 3 + 8;
-        self.add(CHART_HEAD, left, y + 16, inner - tabs_total - 8, 22);
+        let mode_w = [50, 68];
+        let modes_total = mode_w[0] + mode_w[1] + 4;
+        let controls_total = modes_total + 8 + tabs_total;
+        self.add(CHART_HEAD, left, y + 16, (inner - controls_total - 8).max(60), 22);
+        let mode_x = right - controls_total;
+        self.add(CHART_MODE[0], mode_x, y + 12, mode_w[0], 28);
+        self.add(CHART_MODE[1], mode_x + mode_w[0] + 4, y + 12, mode_w[1], 28);
         for (i, &id) in RANGE_TAB.iter().enumerate() {
             let tx = right - tabs_total + i as i32 * (tab_w + 4);
             self.add(id, tx, y + 12, tab_w, 28);
@@ -116,6 +122,17 @@ impl Layout {
         self.add(EVENTS_NOTE, left, y + 324, inner, 18);
         panel.bottom()
     }
+
+    fn chats_panel(&mut self, x: i32, y: i32, width: i32) -> i32 {
+        let panel = BoxRect::new(x, y, width, 214);
+        self.panels.push(panel);
+        let left = x + INSET;
+        let inner = width - 2 * INSET;
+        self.add(CHATS_HEAD, left, y + 14, inner, 22);
+        self.add(CHATS_TABLE, left, y + 44, inner, 142);
+        self.add(CHATS_NOTE, left, y + 190, inner, 18);
+        panel.bottom()
+    }
 }
 
 /// All dimensions are logical 96-DPI pixels. Scale only when rendering.
@@ -123,8 +140,8 @@ pub fn arrange(width: i32) -> Layout {
     let width = width.max(MIN_WIDTH);
     let wide = width >= WIDE_WIDTH;
     let mut layout = Layout {
-        controls: Vec::with_capacity(32),
-        panels: Vec::with_capacity(4),
+        controls: Vec::with_capacity(40),
+        panels: Vec::with_capacity(5),
         viewport_width: width,
         viewport_height: 0,
     };
@@ -197,7 +214,9 @@ pub fn arrange(width: i32) -> Layout {
     let chart_bottom = layout.timeline_panel(right_x, right_y, right_width);
     let right_bottom = layout.events_panel(right_x, chart_bottom + GAP, right_width);
 
-    let footer = right_bottom.max(left_bottom) + GAP;
+    let chats_bottom = layout.chats_panel(INSET, right_bottom.max(left_bottom) + GAP, body_width);
+
+    let footer = chats_bottom + GAP;
     layout.add(FEEDBACK, INSET, footer, body_width, 24);
     let actions = footer + 32;
     layout.add(RESET_STATS, INSET, actions, 106, CONTROL_HEIGHT);
@@ -222,7 +241,7 @@ mod tests {
         for width in [520, 620, 703, 704, 803, 804, 859, 860, 940, 1200, 1920] {
             let layout = arrange(width);
             assert_eq!(layout.viewport_width, width);
-            assert_eq!(layout.panels.len(), 4);
+            assert_eq!(layout.panels.len(), 5);
             let mut ids = BTreeSet::new();
             for (i, &(id, r)) in layout.controls.iter().enumerate() {
                 assert!(ids.insert(id), "duplicate id {id}");

@@ -27,11 +27,16 @@ pub const CHART_HEAD: u16 = 40;
 pub const RANGE_TAB: [u16; 3] = [41, 42, 43];
 pub const CHART: u16 = 44;
 pub const CHART_NOTE: u16 = 45;
+pub const CHART_MODE: [u16; 2] = [46, 47];
 
 pub const EVENTS_HEAD: u16 = 50;
 pub const FAMILY_ONLY: u16 = 51;
 pub const EVENTS_LIST: u16 = 52;
 pub const EVENTS_NOTE: u16 = 53;
+
+pub const CHATS_HEAD: u16 = 54;
+pub const CHATS_TABLE: u16 = 55;
+pub const CHATS_NOTE: u16 = 56;
 
 pub const FEEDBACK: u16 = 60;
 

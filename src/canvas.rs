@@ -1,4 +1,4 @@
-use ab_glyph::{Font as _, FontRef, GlyphId, ScaleFont, point};
+use ab_glyph::{Font as _, FontRef, FontVec, GlyphId, ScaleFont, point};
 use std::collections::HashMap;
 use tiny_skia::{FillRule, Paint, PathBuilder, PixmapMut, Stroke, Transform};
 
@@ -23,49 +23,81 @@ pub struct Canvas {
     offset: (f32, f32),
     pixels: Vec<u32>,
     fonts: [FontRef<'static>; 4],
+    /// Runtime system fallback font (e.g. Segoe UI) for Cyrillic / extended Unicode chat titles.
+    fallback: Option<FontVec>,
     glyphs: HashMap<(usize, u32, GlyphId), Glyph>,
 }
 
-fn em(face: &FontRef<'_>, px: f32) -> f32 {
+fn em_font(face: &impl ab_glyph::Font, px: f32) -> f32 {
     px * face.height_unscaled() / face.units_per_em().unwrap_or(1000.)
+}
+
+fn load_system_fallback() -> Option<FontVec> {
+    for path in [
+        "C:\\Windows\\Fonts\\segoeui.ttf",
+        "C:\\Windows\\Fonts\\consola.ttf",
+        "C:\\Windows\\Fonts\\arial.ttf",
+    ] {
+        if let Ok(bytes) = std::fs::read(path)
+            && let Ok(font) = FontVec::try_from_vec(bytes)
+        {
+            return Some(font);
+        }
+    }
+    None
 }
 
 fn glyph_run(
     faces: &[FontRef<'static>; 4],
+    fallback: Option<&FontVec>,
     font: Font,
     text: &str,
     px: f32,
     mut draw: impl FnMut(usize, GlyphId, f32, f32),
 ) -> f32 {
     let main = font as usize;
-    let primary = faces[main].as_scaled(em(&faces[main], px));
-    let symbols = faces[3].as_scaled(em(&faces[3], px));
+    let primary = faces[main].as_scaled(em_font(&faces[main], px));
+    let symbols = faces[3].as_scaled(em_font(&faces[3], px));
+    let fb = fallback.map(|f| f.as_scaled(em_font(f, px * 0.96)));
     let mut previous = None;
     let mut cursor = 0.;
     for ch in text.chars() {
         let id = primary.glyph_id(ch);
-        let (index, face, id) = if id.0 != 0 {
-            (main, &primary, id)
+        let (index, scale_y, h_adv, kern_val, gid) = if id.0 != 0 {
+            let k = match previous {
+                Some((pi, last)) if pi == main => primary.kern(last, id),
+                _ => 0.,
+            };
+            (main, primary.scale().y, primary.h_advance(id), k, id)
         } else {
-            let id = symbols.glyph_id(ch);
-            (
-                3,
-                &symbols,
-                if id.0 == 0 {
-                    symbols.glyph_id('\u{fffd}')
+            let sid = symbols.glyph_id(ch);
+            if sid.0 != 0 {
+                let k = match previous {
+                    Some((pi, last)) if pi == 3 => symbols.kern(last, sid),
+                    _ => 0.,
+                };
+                (3, symbols.scale().y, symbols.h_advance(sid), k, sid)
+            } else if let Some(ref fbs) = fb {
+                let fid = fbs.glyph_id(ch);
+                if fid.0 != 0 {
+                    let k = match previous {
+                        Some((pi, last)) if pi == 4 => fbs.kern(last, fid),
+                        _ => 0.,
+                    };
+                    (4, fbs.scale().y, fbs.h_advance(fid), k, fid)
                 } else {
-                    id
-                },
-            )
+                    let rep = symbols.glyph_id('\u{fffd}');
+                    (3, symbols.scale().y, symbols.h_advance(rep), 0., rep)
+                }
+            } else {
+                let rep = symbols.glyph_id('\u{fffd}');
+                (3, symbols.scale().y, symbols.h_advance(rep), 0., rep)
+            }
         };
-        if let Some((prev_index, last)) = previous
-            && prev_index == index
-        {
-            cursor += face.kern(last, id);
-        }
-        draw(index, id, face.scale().y, cursor);
-        cursor += face.h_advance(id);
-        previous = Some((index, id));
+        cursor += kern_val;
+        draw(index, gid, scale_y, cursor);
+        cursor += h_adv;
+        previous = Some((index, gid));
     }
     cursor
 }
@@ -90,6 +122,7 @@ impl Canvas {
                 load(include_bytes!("../assets/NEMESYS-Regular.ttf"))?,
                 load(include_bytes!("../assets/BeyondSymbols.ttf"))?,
             ],
+            fallback: load_system_fallback(),
         };
         canvas.resize(width, height)?;
         Ok(canvas)
@@ -278,70 +311,92 @@ impl Canvas {
         }
     }
     pub fn text_width(&self, text: &str, size: f32, font: Font) -> f32 {
-        glyph_run(&self.fonts, font, text, size * self.scale, |_, _, _, _| {}) / self.scale
+        glyph_run(
+            &self.fonts,
+            self.fallback.as_ref(),
+            font,
+            text,
+            size * self.scale,
+            |_, _, _, _| {},
+        ) / self.scale
     }
 
     pub fn text(&mut self, x: f32, y: f32, text: &str, size: f32, font: Font, color: u32) {
         let px = size * self.scale;
         let f = &self.fonts[font as usize];
-        let scaled = f.as_scaled(em(f, px));
+        let scaled = f.as_scaled(em_font(f, px));
         let baseline = ((y + self.offset.1) * self.scale
             + (px + scaled.ascent() + scaled.descent()) * 0.5)
             .round() as i32;
         let left_edge = (x + self.offset.0) * self.scale;
         let source = [(color >> 16) & 255, (color >> 8) & 255, color & 255];
-        glyph_run(&self.fonts, font, text, px, |index, id, scale, advance| {
-            let glyph = self
-                .glyphs
-                .entry((index, scale.to_bits(), id))
-                .or_insert_with(|| {
-                    let Some(outline) = self.fonts[index]
-                        .outline_glyph(id.with_scale_and_position(scale, point(0., 0.)))
-                    else {
-                        return Glyph {
-                            left: 0,
-                            top: 0,
-                            width: 0,
-                            alpha: Vec::new(),
+        glyph_run(
+            &self.fonts,
+            self.fallback.as_ref(),
+            font,
+            text,
+            px,
+            |index, id, scale, advance| {
+                let glyph = self
+                    .glyphs
+                    .entry((index, scale.to_bits(), id))
+                    .or_insert_with(|| {
+                        let outline = if index < 4 {
+                            self.fonts[index]
+                                .outline_glyph(id.with_scale_and_position(scale, point(0., 0.)))
+                        } else {
+                            self.fallback.as_ref().and_then(|fb| {
+                                fb.outline_glyph(id.with_scale_and_position(scale, point(0., 0.)))
+                            })
                         };
-                    };
-                    let bounds = outline.px_bounds();
-                    let width = bounds.width() as usize;
-                    let mut alpha = vec![0; width * bounds.height() as usize];
-                    outline.draw(|x, y, coverage| {
-                        alpha[y as usize * width + x as usize] = (coverage * 255.).round() as u8
+                        let Some(outline) = outline else {
+                            return Glyph {
+                                left: 0,
+                                top: 0,
+                                width: 0,
+                                alpha: Vec::new(),
+                            };
+                        };
+                        let bounds = outline.px_bounds();
+                        let width = bounds.width() as usize;
+                        let mut alpha = vec![0; width * bounds.height() as usize];
+                        outline.draw(|x, y, coverage| {
+                            alpha[y as usize * width + x as usize] =
+                                (coverage * 255.).round() as u8
+                        });
+                        Glyph {
+                            left: bounds.min.x as i32,
+                            top: bounds.min.y as i32,
+                            width,
+                            alpha,
+                        }
                     });
-                    Glyph {
-                        left: bounds.min.x as i32,
-                        top: bounds.min.y as i32,
-                        width,
-                        alpha,
-                    }
-                });
-            let left = (left_edge + advance).round() as i32 + glyph.left;
-            let top = baseline + glyph.top;
-            if glyph.width > 0 {
-                for (dy, row) in glyph.alpha.chunks_exact(glyph.width).enumerate() {
-                    let y = top + dy as i32;
-                    if y < 0 || y >= self.height as i32 {
-                        continue;
-                    }
-                    for (dx, &alpha) in row.iter().enumerate() {
-                        let x = left + dx as i32;
-                        if alpha == 0 || x < 0 || x >= self.width as i32 {
+                let left = (left_edge + advance).round() as i32 + glyph.left;
+                let top = baseline + glyph.top;
+                if glyph.width > 0 {
+                    for (dy, row) in glyph.alpha.chunks_exact(glyph.width).enumerate() {
+                        let y = top + dy as i32;
+                        if y < 0 || y >= self.height as i32 {
                             continue;
                         }
-                        let pixel = &mut self.pixels[y as usize * self.width as usize + x as usize];
-                        let a = alpha as u32;
-                        let mix = |dst, src| (dst * (255 - a) + src * a + 127u32) / 255u32;
-                        *pixel = 0xff000000
-                            | mix((*pixel >> 16) & 255, source[0]) << 16
-                            | mix((*pixel >> 8) & 255, source[1]) << 8
-                            | mix(*pixel & 255, source[2]);
+                        for (dx, &alpha) in row.iter().enumerate() {
+                            let x = left + dx as i32;
+                            if alpha == 0 || x < 0 || x >= self.width as i32 {
+                                continue;
+                            }
+                            let pixel =
+                                &mut self.pixels[y as usize * self.width as usize + x as usize];
+                            let a = alpha as u32;
+                            let mix = |dst, src| (dst * (255 - a) + src * a + 127u32) / 255u32;
+                            *pixel = 0xff000000
+                                | mix((*pixel >> 16) & 255, source[0]) << 16
+                                | mix((*pixel >> 8) & 255, source[1]) << 8
+                                | mix(*pixel & 255, source[2]);
+                        }
                     }
                 }
-            }
-        });
+            },
+        );
     }
 
     #[cfg(test)]

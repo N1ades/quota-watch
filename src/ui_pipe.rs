@@ -1,8 +1,9 @@
 use crate::antigravity::BucketId;
 use crate::config::Settings;
 use crate::runtime::Collector;
+use crate::local_logs::{CacheMissEvent, ChatSummary, ContextSample};
 use crate::tracker::{
-    Actor, BucketSnapshot, DashboardSnapshot, DropEvent, TimelinePoint, WeeklySlice,
+    Actor, BucketSnapshot, DashboardSnapshot, DropEvent, TimelinePoint, TokenPricing, WeeklySlice,
 };
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -77,6 +78,53 @@ fn encode_snapshot(snap: &DashboardSnapshot, startup_changed: bool) -> String {
                 sl.start_ts, sl.end_ts, sl.you_pct, sl.family_pct
             ));
         }
+    }
+    for (g, pr) in snap.token_pricing.iter().enumerate() {
+        s.push_str(&format!(
+            "K\t{g}\t{:.5}\t{:.5}\t{:.5}\n",
+            pr.pct_per_1m_5h, pr.pct_per_1m_wk, pr.pct_per_1m_weighted_wk
+        ));
+    }
+    let ct = &snap.chat_telemetry;
+    s.push_str(&format!(
+        "G\t{}\t{}\t{}\t{}\t{}\n",
+        ct.total_fresh, ct.total_cache, ct.total_output, ct.total_misses, ct.recent_misses_15m
+    ));
+    for c in &ct.chats {
+        let safe_title = c.title.replace(['\t', '\n', '\r'], " ");
+        s.push_str(&format!(
+            "C\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.2}\t{}\n",
+            c.id,
+            c.first_ts,
+            c.last_ts,
+            c.turns,
+            c.current_ctx,
+            c.peak_ctx,
+            c.fresh_tokens,
+            c.cache_tokens,
+            c.output_tokens,
+            c.images,
+            c.cache_misses,
+            c.share_pct,
+            safe_title
+        ));
+    }
+    for pt in &ct.ctx_points {
+        s.push_str(&format!(
+            "X\t{}\t{}\t{}\t{}\t{}\n",
+            pt.ts,
+            pt.chat_idx,
+            pt.ctx_tokens,
+            pt.fresh_tokens,
+            u8::from(pt.is_miss)
+        ));
+    }
+    for m in &ct.miss_events {
+        let safe_title = m.chat_title.replace(['\t', '\n', '\r'], " ");
+        s.push_str(&format!(
+            "M\t{}\t{}\t{}\t{}\n",
+            m.ts, m.fresh_tokens, m.cache_tokens, safe_title
+        ));
     }
     let start_p = snap.timeline.len().saturating_sub(1200);
     for p in &snap.timeline[start_p..] {
@@ -156,6 +204,100 @@ fn decode_snapshot(raw: &str) -> io::Result<(DashboardSnapshot, bool)> {
                         end_ts,
                         you_pct: you_pct.max(0.0),
                         family_pct: family_pct.max(0.0),
+                    });
+                }
+            }
+            Some("K") if p.len() >= 5 => {
+                if let (Some(g), Ok(p5), Ok(pw), Ok(pww)) = (
+                    p[1].parse::<usize>().ok().filter(|&i| i < 2),
+                    p[2].parse::<f64>(),
+                    p[3].parse::<f64>(),
+                    p[4].parse::<f64>(),
+                ) {
+                    snap.token_pricing[g] = TokenPricing {
+                        pct_per_1m_5h: p5,
+                        pct_per_1m_wk: pw,
+                        pct_per_1m_weighted_wk: pww,
+                    };
+                }
+            }
+            Some("G") if p.len() >= 6 => {
+                snap.chat_telemetry.total_fresh = p[1].parse().unwrap_or(0);
+                snap.chat_telemetry.total_cache = p[2].parse().unwrap_or(0);
+                snap.chat_telemetry.total_output = p[3].parse().unwrap_or(0);
+                snap.chat_telemetry.total_misses = p[4].parse().unwrap_or(0);
+                snap.chat_telemetry.recent_misses_15m = p[5].parse().unwrap_or(0);
+            }
+            Some("C") if p.len() >= 14 => {
+                if let (
+                    Ok(first_ts),
+                    Ok(last_ts),
+                    Ok(turns),
+                    Ok(current_ctx),
+                    Ok(peak_ctx),
+                    Ok(fresh_tokens),
+                    Ok(cache_tokens),
+                    Ok(output_tokens),
+                    Ok(images),
+                    Ok(cache_misses),
+                    Ok(share_pct),
+                ) = (
+                    p[2].parse::<i64>(),
+                    p[3].parse::<i64>(),
+                    p[4].parse::<u32>(),
+                    p[5].parse::<u64>(),
+                    p[6].parse::<u64>(),
+                    p[7].parse::<u64>(),
+                    p[8].parse::<u64>(),
+                    p[9].parse::<u64>(),
+                    p[10].parse::<u32>(),
+                    p[11].parse::<u32>(),
+                    p[12].parse::<f32>(),
+                ) {
+                    snap.chat_telemetry.chats.push(ChatSummary {
+                        id: p[1].to_owned(),
+                        title: p[13].to_owned(),
+                        first_ts,
+                        last_ts,
+                        turns,
+                        current_ctx,
+                        peak_ctx,
+                        fresh_tokens,
+                        cache_tokens,
+                        output_tokens,
+                        images,
+                        cache_misses,
+                        share_pct,
+                    });
+                }
+            }
+            Some("X") if p.len() >= 6 => {
+                if let (Ok(ts), Ok(chat_idx), Ok(ctx_tokens), Ok(fresh_tokens)) = (
+                    p[1].parse::<i64>(),
+                    p[2].parse::<u8>(),
+                    p[3].parse::<u32>(),
+                    p[4].parse::<u32>(),
+                ) {
+                    snap.chat_telemetry.ctx_points.push(ContextSample {
+                        ts,
+                        chat_idx,
+                        ctx_tokens,
+                        fresh_tokens,
+                        is_miss: p[5] == "1",
+                    });
+                }
+            }
+            Some("M") if p.len() >= 5 => {
+                if let (Ok(ts), Ok(fresh_tokens), Ok(cache_tokens)) = (
+                    p[1].parse::<i64>(),
+                    p[2].parse::<u32>(),
+                    p[3].parse::<u32>(),
+                ) {
+                    snap.chat_telemetry.miss_events.push(CacheMissEvent {
+                        ts,
+                        chat_title: p[4].to_owned(),
+                        fresh_tokens,
+                        cache_tokens,
                     });
                 }
             }
@@ -350,6 +492,10 @@ mod tests {
         assert_eq!(decoded.events.len(), demo.events.len());
         assert_eq!(decoded.weekly_slices[0].len(), demo.weekly_slices[0].len());
         assert_eq!(decoded.weekly_slices[1].len(), demo.weekly_slices[1].len());
+        assert_eq!(decoded.chat_telemetry.chats.len(), demo.chat_telemetry.chats.len());
+        assert_eq!(decoded.chat_telemetry.ctx_points.len(), demo.chat_telemetry.ctx_points.len());
+        assert_eq!(decoded.chat_telemetry.miss_events.len(), demo.chat_telemetry.miss_events.len());
+        assert!((decoded.token_pricing[0].pct_per_1m_wk - demo.token_pricing[0].pct_per_1m_wk).abs() < 1e-4);
         for i in 0..4 {
             assert!((decoded.buckets[i].remaining_pct - demo.buckets[i].remaining_pct).abs() < 1e-3);
             assert!((decoded.buckets[i].family_pct - demo.buckets[i].family_pct).abs() < 1e-3);

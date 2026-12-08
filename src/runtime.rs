@@ -14,6 +14,7 @@ struct Shared {
     generation: u64,
     tray_tip: String,
     wake_refresh: bool,
+    wake_recompute: bool,
     reset_requested: bool,
     stop: bool,
 }
@@ -34,6 +35,7 @@ impl Collector {
                 generation: 1,
                 tray_tip,
                 wake_refresh: true,
+                wake_recompute: false,
                 reset_requested: false,
                 stop: false,
             }),
@@ -68,9 +70,13 @@ impl Collector {
     pub fn apply(&self, settings: Settings) {
         let (lock, cv) = &*self.shared;
         let mut s = lock.lock().unwrap();
-        let wake = s.settings.poll_secs != settings.poll_secs;
+        let poll_changed = s.settings.poll_secs != settings.poll_secs;
+        let view_changed = s.settings.range != settings.range || s.settings.group != settings.group;
         s.settings = settings;
-        if wake {
+        if view_changed {
+            s.wake_recompute = true;
+        }
+        if poll_changed || view_changed {
             cv.notify_all();
         }
     }
@@ -116,7 +122,7 @@ fn run_loop(shared: Arc<(Mutex<Shared>, Condvar)>, notify_tip: impl Fn()) {
 
     let mut next_poll = Instant::now();
     loop {
-        let (settings, do_reset) = {
+        let (settings, do_reset, recompute_only) = {
             let (lock, cv) = &*shared;
             let mut guard = lock.lock().unwrap();
             loop {
@@ -125,12 +131,17 @@ fn run_loop(shared: Arc<(Mutex<Shared>, Condvar)>, notify_tip: impl Fn()) {
                 }
                 if guard.wake_refresh || guard.reset_requested {
                     guard.wake_refresh = false;
+                    guard.wake_recompute = false;
                     let reset = std::mem::take(&mut guard.reset_requested);
-                    break (guard.settings, reset);
+                    break (guard.settings, reset, false);
+                }
+                if guard.wake_recompute {
+                    guard.wake_recompute = false;
+                    break (guard.settings, false, true);
                 }
                 let now = Instant::now();
                 if now >= next_poll {
-                    break (guard.settings, false);
+                    break (guard.settings, false, false);
                 }
                 // Sleep for the entire remaining poll interval in one kernel wait;
                 // stop/apply/refresh_now/reset_stats wake us immediately via notify_all().
@@ -141,6 +152,13 @@ fn run_loop(shared: Arc<(Mutex<Shared>, Condvar)>, notify_tip: impl Fn()) {
         };
 
         let now_utc = time_util::now_utc();
+        if recompute_only {
+            local_logs.poll(now_utc);
+            let mut guard = shared.0.lock().unwrap();
+            guard.tracker.refresh_telemetry(&local_logs, settings, now_utc);
+            guard.generation = guard.generation.wrapping_add(1).max(1);
+            continue;
+        }
         let scan = local_logs.poll(now_utc);
 
         let poll_result = match &cached_hub {

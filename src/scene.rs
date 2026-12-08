@@ -1,6 +1,6 @@
 use crate::antigravity::BucketId;
 use crate::canvas::{Canvas, Font};
-use crate::config::{ChartRange, ModelGroup, UI_SCALE_MAX, UI_SCALE_MIN};
+use crate::config::{ChartMode, ChartRange, ModelGroup, UI_SCALE_MAX, UI_SCALE_MIN};
 use crate::ids::*;
 use crate::layout::{BoxRect, Layout};
 use crate::theme::Theme;
@@ -52,6 +52,7 @@ struct Paint {
     muted: u32,
     on_accent: u32,
     on_family: u32,
+    chat_colors: [u32; 4],
 }
 
 impl From<Theme> for Paint {
@@ -74,6 +75,12 @@ impl From<Theme> for Paint {
             muted: mix(panel, fg, 0.68),
             on_accent: ink(accent),
             on_family: ink(family),
+            chat_colors: [
+                accent,
+                family,
+                if light_panel { 0x267c52 } else { 0x89dbac },
+                if light_panel { 0x7450bd } else { 0xb9a2ff },
+            ],
         }
     }
 }
@@ -429,6 +436,7 @@ fn gauge_card(
     title: &str,
     b: &BucketSnapshot,
     slices: &[WeeklySlice],
+    price_per_1m: f64,
     hover_x: Option<f32>,
     now: i64,
     offset_secs: i64,
@@ -824,9 +832,24 @@ fn gauge_card(
             if b.bucket.is_weekly() { "7d" } else { "5h" }
         )
     };
+    let price_w = if b.available && price_per_1m >= 0.001 {
+        let ps = format!("{price_per_1m:.3}%/1M");
+        let pw = c.text_width(&ps, 10.5, Font::Regular);
+        c.text(
+            x + w - 10. - pw,
+            y + h - 18.5,
+            &ps,
+            10.5,
+            Font::Regular,
+            p.muted,
+        );
+        pw + 8.
+    } else {
+        0.
+    };
     line_text(
         c,
-        BoxRect::new(r.x + 10, r.y + r.h - 21, (r.w - 20).max(1), 16),
+        BoxRect::new(r.x + 10, r.y + r.h - 21, (r.w - 20 - price_w as i32).max(1), 16),
         &local_note,
         11.,
         Font::Regular,
@@ -1036,6 +1059,14 @@ fn timeline_chart(
         c.fill_rect(ex - 2., plot_y + plot_h - bar_h, 4., bar_h, col);
     }
 
+    // Subtle top-edge red ticks whenever a big prefix cache miss occurred in this window.
+    for m in &snap.chat_telemetry.miss_events {
+        if m.ts >= t_start && m.ts <= t_end {
+            let mx = map_x(m.ts).round();
+            c.fill_rect(mx - 1., plot_y + 1., 2., 5., p.danger);
+        }
+    }
+
     // Draw Weekly remaining curve (muted) and 5h remaining curve (bright fg).
     let draw_series = |c: &mut Canvas, bucket: BucketId, color: u32, width: f32| {
         let mut pts: Vec<(f32, f32)> = snap
@@ -1096,6 +1127,14 @@ fn timeline_chart(
             .min_by_key(|ev| (ev.ts - target_ts).abs())
             .filter(|ev| ((ev.ts - target_ts).abs() as f64 / span as f64) < 0.045);
 
+        let nearest_miss = snap
+            .chat_telemetry
+            .miss_events
+            .iter()
+            .filter(|m| m.ts >= t_start && m.ts <= t_end)
+            .min_by_key(|m| (m.ts - target_ts).abs())
+            .filter(|m| ((m.ts - target_ts).abs() as f64 / span as f64) < 0.035);
+
         let pill_text = if let Some(ev) = nearest_ev {
             format!(
                 "{} · {} {} −{:.1}% (rem {:.1}%)",
@@ -1104,6 +1143,13 @@ fn timeline_chart(
                 ev.bucket.short_label(),
                 ev.delta_pct,
                 ev.remaining_pct
+            )
+        } else if let Some(m) = nearest_miss {
+            format!(
+                "{} · MISS {} fresh · {}",
+                time_util::format_local_short(m.ts, now, offset_secs),
+                time_util::format_tokens(m.fresh_tokens as u64),
+                m.chat_title
             )
         } else {
             let nearest_5h = snap
@@ -1126,13 +1172,525 @@ fn timeline_chart(
             parts.join(" · ")
         };
 
-        let tw = c.text_width(&pill_text, 11., Font::Semibold);
-        let pill_w = tw + 12.;
+        let max_pill_w = (plot_w - 4.).max(40.);
+        let shown = clipped(c, &pill_text, max_pill_w - 12., 11., Font::Semibold);
+        let tw = c.text_width(&shown, 11., Font::Semibold);
+        let pill_w = (tw + 12.).min(max_pill_w);
         let pill_x = (hx - pill_w * 0.5).clamp(plot_x + 2., plot_x + plot_w - pill_w - 2.);
         let pill_y = plot_y + 2.;
         c.fill_rect(pill_x, pill_y, pill_w, 19., p.panel);
         c.stroke_rect(pill_x + 0.5, pill_y + 0.5, pill_w - 1., 18., 1., p.accent);
-        c.text(pill_x + 6., pill_y + 4., &pill_text, 11., Font::Semibold, p.fg);
+        c.text(pill_x + 6., pill_y + 4., &shown, 11., Font::Semibold, p.fg);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn context_chart(
+    c: &mut Canvas,
+    r: BoxRect,
+    snap: &DashboardSnapshot,
+    range: ChartRange,
+    hover_x: Option<f32>,
+    now: i64,
+    offset_secs: i64,
+    p: Paint,
+) {
+    let [x, y, w, h] = dims(r);
+    surface(c, r, p.bg, p.line);
+
+    let pad_l = 40.;
+    let pad_r = 12.;
+    let pad_t = 14.;
+    let pad_b = 24.;
+    let plot_x = x + pad_l;
+    let plot_y = y + pad_t;
+    let plot_w = (w - pad_l - pad_r).max(20.);
+    let plot_h = (h - pad_t - pad_b).max(20.);
+
+    let span = range.seconds();
+    let t_end = now;
+    let t_start = now - span;
+    let peak_raw = snap
+        .chat_telemetry
+        .ctx_points
+        .iter()
+        .filter(|pt| pt.ts >= t_start && pt.ts <= t_end)
+        .map(|pt| pt.ctx_tokens)
+        .max()
+        .unwrap_or(200_000);
+    let max_ctx = (((peak_raw.max(200_000) + 99_999) / 100_000) * 100_000) as f64;
+
+    let map_x = |ts: i64| -> f32 {
+        let u = ((ts - t_start) as f64 / span as f64).clamp(0., 1.) as f32;
+        plot_x + u * plot_w
+    };
+    let map_y = |ctx: f64| -> f32 {
+        let u = (ctx / max_ctx).clamp(0., 1.) as f32;
+        plot_y + (1. - u) * plot_h
+    };
+
+    let grid = mix(p.bg, p.fg, 0.12);
+    for step in 0..=4 {
+        let val = max_ctx * (step as f64 / 4.);
+        let gy = map_y(val).round() + 0.5;
+        c.line(plot_x, gy, plot_x + plot_w, gy, 1., if step == 0 { p.edge } else { grid });
+        if step % 2 == 0 {
+            let label = format!("{}k", (val / 1000.).round() as u64);
+            let lw = c.text_width(&label, 10., Font::Regular);
+            c.text(plot_x - lw - 5., gy - 5., &label, 10., Font::Regular, p.muted);
+        }
+    }
+    if max_ctx > 200_000.0 {
+        let warn_y = map_y(200_000.0).round() + 0.5;
+        c.line(plot_x, warn_y, plot_x + plot_w, warn_y, 1., mix(p.bg, p.family, 0.35));
+    }
+    c.line(plot_x + 0.5, plot_y, plot_x + 0.5, plot_y + plot_h, 1., p.edge);
+
+    let x_labels: &[&str] = match range {
+        ChartRange::FiveHours => &["-5h", "-4h", "-3h", "-2h", "-1h", "now"],
+        ChartRange::Day => &["-24h", "-18h", "-12h", "-6h", "now"],
+        ChartRange::Week => &["-7d", "-6d", "-5d", "-4d", "-3d", "-2d", "-1d", "now"],
+    };
+    let steps = (x_labels.len() - 1) as f32;
+    for (i, label) in x_labels.iter().enumerate() {
+        let tx = (plot_x + plot_w * (i as f32 / steps)).round() + 0.5;
+        if i > 0 && i < x_labels.len() - 1 {
+            c.line(tx, plot_y, tx, plot_y + plot_h, 1., grid);
+        }
+        c.line(tx, plot_y + plot_h, tx, plot_y + plot_h + 3., 1., p.edge);
+        let lw = c.text_width(label, 10., Font::Regular);
+        let lx = if i == 0 {
+            plot_x
+        } else if i == x_labels.len() - 1 {
+            plot_x + plot_w - lw
+        } else {
+            tx - lw * 0.5
+        };
+        c.text(lx, plot_y + plot_h + 6., label, 10., Font::Regular, p.muted);
+    }
+
+    if snap.chat_telemetry.ctx_points.is_empty() {
+        line_text(
+            c,
+            BoxRect::new(r.x + 12, r.y + r.h / 2 - 10, r.w - 24, 20),
+            "No local chat turns in this window yet.",
+            12.,
+            Font::Regular,
+            p.muted,
+            true,
+        );
+        return;
+    }
+
+    // Draw top 4 chat context curves (oldest/lowest first so top chat stays on top).
+    for chat_idx in (0..4u8).rev() {
+        let col = p.chat_colors[chat_idx as usize];
+        let mut pts: Vec<(f32, f32)> = Vec::new();
+        let mut misses: Vec<(f32, f32)> = Vec::new();
+        for pt in &snap.chat_telemetry.ctx_points {
+            if pt.chat_idx == chat_idx && pt.ts >= t_start && pt.ts <= t_end {
+                let xy = (map_x(pt.ts), map_y(pt.ctx_tokens as f64));
+                pts.push(xy);
+                if pt.is_miss {
+                    misses.push(xy);
+                }
+            }
+        }
+        if pts.len() >= 2 {
+            c.polyline(&pts, if chat_idx == 0 { 2.0 } else { 1.5 }, col);
+        }
+        if let Some(&(lx, ly)) = pts.last() {
+            c.circle(lx, ly, 3., col);
+        }
+        for (mx, my) in misses {
+            c.circle(mx, my, 2.8, p.danger);
+        }
+    }
+
+    if let Some(hx) = hover_x
+        && hx >= plot_x
+        && hx <= plot_x + plot_w
+    {
+        let u = ((hx - plot_x) / plot_w).clamp(0., 1.) as f64;
+        let target_ts = t_start + (u * span as f64).round() as i64;
+        c.line(hx.round() + 0.5, plot_y, hx.round() + 0.5, plot_y + plot_h, 1., p.edge);
+
+        let nearest_miss = snap
+            .chat_telemetry
+            .ctx_points
+            .iter()
+            .filter(|pt| pt.is_miss && pt.ts >= t_start && pt.ts <= t_end)
+            .min_by_key(|pt| (pt.ts - target_ts).abs())
+            .filter(|pt| ((pt.ts - target_ts).abs() as f64 / span as f64) < 0.045);
+
+        let pill_text = if let Some(pt) = nearest_miss {
+            let name = snap
+                .chat_telemetry
+                .chats
+                .get(pt.chat_idx as usize)
+                .map_or("chat", |c| c.title.as_str());
+            format!(
+                "{} · MISS {} fresh (ctx {}) · {}",
+                time_util::format_local_short(pt.ts, now, offset_secs),
+                time_util::format_tokens(pt.fresh_tokens as u64),
+                time_util::format_tokens(pt.ctx_tokens as u64),
+                name
+            )
+        } else {
+            let mut parts = vec![time_util::format_local_short(target_ts, now, offset_secs)];
+            for ci in 0..3u8 {
+                if let Some(pt) = snap
+                    .chat_telemetry
+                    .ctx_points
+                    .iter()
+                    .filter(|p| p.chat_idx == ci && p.ts >= t_start && p.ts <= t_end)
+                    .min_by_key(|p| (p.ts - target_ts).abs())
+                {
+                    parts.push(format!("#{} {}", ci + 1, time_util::format_tokens(pt.ctx_tokens as u64)));
+                }
+            }
+            parts.join(" · ")
+        };
+
+        let max_pill_w = (plot_w - 4.).max(40.);
+        let shown = clipped(c, &pill_text, max_pill_w - 12., 11., Font::Semibold);
+        let tw = c.text_width(&shown, 11., Font::Semibold);
+        let pill_w = (tw + 12.).min(max_pill_w);
+        let pill_x = (hx - pill_w * 0.5).clamp(plot_x + 2., plot_x + plot_w - pill_w - 2.);
+        let pill_y = plot_y + 2.;
+        c.fill_rect(pill_x, pill_y, pill_w, 19., p.panel);
+        c.stroke_rect(pill_x + 0.5, pill_y + 0.5, pill_w - 1., 18., 1., p.accent);
+        c.text(pill_x + 6., pill_y + 4., &shown, 11., Font::Semibold, p.fg);
+    }
+}
+
+fn chats_header(
+    c: &mut Canvas,
+    r: BoxRect,
+    snap: &DashboardSnapshot,
+    group: ModelGroup,
+    p: Paint,
+) {
+    let [x, y, w, h] = dims(r);
+    let title = "Active chats";
+    line_text(c, r, title, 18., Font::Semibold, p.fg, false);
+    let tw = c.text_width(title, 18., Font::Semibold);
+    let ct = &snap.chat_telemetry;
+    let total_in = ct.total_fresh.saturating_add(ct.total_cache);
+    let hit_pct = if total_in > 0 {
+        ct.total_cache as f64 / total_in as f64 * 100.0
+    } else {
+        100.0
+    };
+
+    let mut left_end = x + tw + 10.;
+    if ct.total_misses > 0 {
+        let badge = if ct.recent_misses_15m > 0 {
+            format!("{} MISSES ({} NOW)", ct.total_misses, ct.recent_misses_15m)
+        } else {
+            format!("{} MISSES", ct.total_misses)
+        };
+        let bw = (c.text_width(&badge, 10., Font::Semibold) + 12.).round();
+        let by = y + (h - 17.) * 0.5;
+        c.fill_rect(left_end, by, bw, 17., p.danger);
+        line_text(
+            c,
+            BoxRect::new(left_end as i32, by as i32, bw as i32, 17),
+            &badge,
+            10.,
+            Font::Semibold,
+            0xffffff,
+            true,
+        );
+        left_end += bw + 8.;
+        if total_in > 0 {
+            let hs = format!("{hit_pct:.0}% cache");
+            let hw = c.text_width(&hs, 11., Font::Regular);
+            c.text(left_end, y + (h - 11.) * 0.5, &hs, 11., Font::Regular, p.muted);
+            left_end += hw + 10.;
+        }
+    } else if total_in > 0 {
+        let badge = format!("CACHE {hit_pct:.0}%");
+        let bw = (c.text_width(&badge, 10., Font::Semibold) + 12.).round();
+        let by = y + (h - 17.) * 0.5;
+        c.fill_rect(left_end, by, bw, 17., p.raised);
+        c.stroke_rect(left_end + 0.5, by + 0.5, bw - 1., 16., 1., p.line);
+        line_text(
+            c,
+            BoxRect::new(left_end as i32, by as i32, bw as i32, 17),
+            &badge,
+            10.,
+            Font::Semibold,
+            p.accent,
+            true,
+        );
+        left_end += bw + 10.;
+    }
+
+    // Right-aligned live empirical token pricing readout.
+    let pr = snap.pricing_for(group);
+    let mut parts = Vec::new();
+    if pr.pct_per_1m_wk >= 0.001 {
+        parts.push(format!("wk {:.3}%/1M", pr.pct_per_1m_wk));
+    }
+    if pr.pct_per_1m_5h >= 0.001 {
+        parts.push(format!("5h {:.3}%/1M", pr.pct_per_1m_5h));
+    }
+    if pr.pct_per_1m_weighted_wk >= 0.001 {
+        parts.push(format!("fresh ~{:.2}%/1M", pr.pct_per_1m_weighted_wk));
+    }
+    let price_text = if parts.is_empty() {
+        String::from("Token price: calibrating…")
+    } else {
+        format!("Token price: {}", parts.join(" · "))
+    };
+    let avail = (x + w - left_end - 4.).max(0.);
+    if avail >= 72. {
+        let shown = clipped(c, &price_text, avail, 11.5, Font::Regular);
+        let pw = c.text_width(&shown, 11.5, Font::Regular);
+        c.text(
+            x + w - pw,
+            y + (h - 11.5) * 0.5,
+            &shown,
+            11.5,
+            Font::Regular,
+            p.muted,
+        );
+    }
+}
+
+fn chats_table(
+    c: &mut Canvas,
+    r: BoxRect,
+    snap: &DashboardSnapshot,
+    offset_secs: i64,
+    p: Paint,
+) {
+    let [x, y, w, h] = dims(r);
+    surface(c, r, p.bg, p.line);
+    let wide = w >= 680.;
+
+    c.fill_rect(x + 1., y + 1., w - 2., 21., p.raised);
+    c.line(x + 1., y + 22., x + w - 1., y + 22., 1., p.line);
+
+    if wide {
+        let cols = [
+            x + 10.,
+            x + w * 0.28,
+            x + w * 0.36,
+            x + w * 0.49,
+            x + w * 0.56,
+            x + w * 0.65,
+            x + w * 0.73,
+            x + w * 0.80,
+            x + w * 0.86,
+            x + w - 10.,
+        ];
+        for (i, head) in [
+            "CHAT", "CTX", "TIME", "STEPS", "FRESH", "CACHE", "OUT", "IMG", "MISS", "SHARE",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let tw = c.text_width(head, 10., Font::Semibold);
+            let tx = if i == 9 { cols[9] - tw } else { cols[i] };
+            c.text(tx, y + 6., head, 10., Font::Semibold, p.muted);
+        }
+
+        let chats = &snap.chat_telemetry.chats;
+        if chats.is_empty() {
+            line_text(
+                c,
+                BoxRect::new(r.x + 12, r.y + r.h / 2 - 4, r.w - 24, 20),
+                "No active local chats recorded in this time range.",
+                12.,
+                Font::Regular,
+                p.muted,
+                true,
+            );
+            return;
+        }
+        let row_h = ((h - 23.) / 6.).floor().max(19.);
+        for (i, ch) in chats.iter().take(6).enumerate() {
+            let ry = y + 23. + i as f32 * row_h;
+            if i > 0 {
+                c.line(x + 1., ry, x + w - 1., ry, 1., p.line);
+            }
+            let ty = ry + (row_h - 11.5) * 0.5;
+            if i < 4 {
+                c.fill_rect(cols[0], ry + (row_h - 7.) * 0.5, 7., 7., p.chat_colors[i]);
+            } else {
+                c.fill_rect(cols[0], ry + (row_h - 7.) * 0.5, 7., 7., p.edge);
+            }
+            let title_x = cols[0] + 12.;
+            let title_max = (cols[1] - title_x - 8.).max(20.);
+            let title_s = clipped(c, &ch.title, title_max, 11.5, Font::Regular);
+            c.text(title_x, ty, &title_s, 11.5, Font::Regular, p.fg);
+
+            let ctx_s = time_util::format_tokens(ch.current_ctx);
+            let ctx_col = if ch.current_ctx >= 350_000 {
+                p.danger
+            } else if ch.current_ctx >= 200_000 {
+                p.family
+            } else {
+                p.fg
+            };
+            c.text(
+                cols[1],
+                ty,
+                &ctx_s,
+                11.5,
+                if ch.current_ctx >= 200_000 { Font::Semibold } else { Font::Regular },
+                ctx_col,
+            );
+
+            let span_s = format!(
+                "{}–{}",
+                time_util::format_local_hm(ch.first_ts, offset_secs),
+                time_util::format_local_hm(ch.last_ts, offset_secs)
+            );
+            c.text(cols[2], ty + 0.5, &span_s, 10.5, Font::Regular, p.muted);
+
+            let steps_s = ch.turns.to_string();
+            c.text(cols[3], ty, &steps_s, 11.5, Font::Regular, p.fg);
+
+            let fresh_s = time_util::format_tokens(ch.fresh_tokens);
+            let fresh_hot = ch.fresh_tokens >= 10_000_000 || ch.cache_misses >= 10;
+            c.text(
+                cols[4],
+                ty,
+                &fresh_s,
+                11.5,
+                if fresh_hot { Font::Semibold } else { Font::Regular },
+                if fresh_hot {
+                    p.danger
+                } else if ch.fresh_tokens >= 3_000_000 {
+                    p.family
+                } else {
+                    p.fg
+                },
+            );
+
+            let cache_s = time_util::format_tokens(ch.cache_tokens);
+            c.text(cols[5], ty, &cache_s, 11.5, Font::Regular, p.muted);
+
+            let out_s = time_util::format_tokens(ch.output_tokens);
+            c.text(cols[6], ty, &out_s, 11.5, Font::Regular, p.fg);
+
+            let img_s = if ch.images > 0 {
+                ch.images.to_string()
+            } else {
+                "—".into()
+            };
+            c.text(
+                cols[7],
+                ty,
+                &img_s,
+                11.5,
+                if ch.images >= 30 { Font::Semibold } else { Font::Regular },
+                if ch.images >= 30 { p.family } else { p.muted },
+            );
+
+            let miss_s = if ch.cache_misses > 0 {
+                ch.cache_misses.to_string()
+            } else {
+                "—".into()
+            };
+            c.text(
+                cols[8],
+                ty,
+                &miss_s,
+                11.5,
+                if ch.cache_misses > 0 { Font::Semibold } else { Font::Regular },
+                if ch.cache_misses > 0 { p.danger } else { p.muted },
+            );
+
+            let share_s = format!("{:.0}%", ch.share_pct);
+            let sw = c.text_width(&share_s, 11.5, Font::Semibold);
+            c.text(cols[9] - sw, ty, &share_s, 11.5, Font::Semibold, p.accent);
+        }
+    } else {
+        // Compact 6-column table for narrow 520px windows.
+        let cols = [
+            x + 10.,
+            x + w * 0.40,
+            x + w * 0.53,
+            x + w * 0.67,
+            x + w * 0.79,
+            x + w - 10.,
+        ];
+        for (i, head) in ["CHAT", "CTX", "FRESH", "OUT", "MISS", "SHARE"]
+            .into_iter()
+            .enumerate()
+        {
+            let tw = c.text_width(head, 10., Font::Semibold);
+            let tx = if i == 5 { cols[5] - tw } else { cols[i] };
+            c.text(tx, y + 6., head, 10., Font::Semibold, p.muted);
+        }
+        let chats = &snap.chat_telemetry.chats;
+        if chats.is_empty() {
+            line_text(
+                c,
+                BoxRect::new(r.x + 12, r.y + r.h / 2 - 4, r.w - 24, 20),
+                "No active local chats in this window.",
+                12.,
+                Font::Regular,
+                p.muted,
+                true,
+            );
+            return;
+        }
+        let row_h = ((h - 23.) / 6.).floor().max(19.);
+        for (i, ch) in chats.iter().take(6).enumerate() {
+            let ry = y + 23. + i as f32 * row_h;
+            if i > 0 {
+                c.line(x + 1., ry, x + w - 1., ry, 1., p.line);
+            }
+            let ty = ry + (row_h - 11.5) * 0.5;
+            c.fill_rect(
+                cols[0],
+                ry + (row_h - 7.) * 0.5,
+                7.,
+                7.,
+                if i < 4 { p.chat_colors[i] } else { p.edge },
+            );
+            let title_x = cols[0] + 11.;
+            let title_s = clipped(c, &ch.title, (cols[1] - title_x - 6.).max(20.), 11.5, Font::Regular);
+            c.text(title_x, ty, &title_s, 11.5, Font::Regular, p.fg);
+
+            let ctx_s = time_util::format_tokens(ch.current_ctx);
+            c.text(
+                cols[1],
+                ty,
+                &ctx_s,
+                11.,
+                Font::Regular,
+                if ch.current_ctx >= 350_000 { p.danger } else if ch.current_ctx >= 200_000 { p.family } else { p.fg },
+            );
+            let fresh_s = time_util::format_tokens(ch.fresh_tokens);
+            c.text(
+                cols[2],
+                ty,
+                &fresh_s,
+                11.,
+                if ch.cache_misses >= 10 { Font::Semibold } else { Font::Regular },
+                if ch.cache_misses >= 10 { p.danger } else { p.fg },
+            );
+            let out_s = time_util::format_tokens(ch.output_tokens);
+            c.text(cols[3], ty, &out_s, 11., Font::Regular, p.muted);
+            let miss_s = if ch.cache_misses > 0 { ch.cache_misses.to_string() } else { "—".into() };
+            c.text(
+                cols[4],
+                ty,
+                &miss_s,
+                11.,
+                if ch.cache_misses > 0 { Font::Semibold } else { Font::Regular },
+                if ch.cache_misses > 0 { p.danger } else { p.muted },
+            );
+            let share_s = format!("{:.0}%", ch.share_pct);
+            let sw = c.text_width(&share_s, 11., Font::Semibold);
+            c.text(cols[5] - sw, ty, &share_s, 11., Font::Semibold, p.accent);
+        }
     }
 }
 
@@ -1477,6 +2035,7 @@ pub fn render(
                 "5-HOUR LIMIT",
                 &snap.buckets[b_5h.index()],
                 &[],
+                snap.pricing_for(w.settings.group).pct_per_1m_5h,
                 None,
                 now_utc,
                 offset_secs,
@@ -1488,6 +2047,7 @@ pub fn render(
                 "WEEKLY LIMIT",
                 &snap.buckets[b_wk.index()],
                 snap.slices_for(b_wk),
+                snap.pricing_for(w.settings.group).pct_per_1m_wk,
                 w.weekly_hover_x,
                 now_utc,
                 offset_secs,
@@ -1536,32 +2096,94 @@ pub fn render(
             }
             REFRESH => button(c, w, p, id, r, "Refresh now", false),
             COPY => button(c, w, p, id, r, "Copy summary", false),
-            CHART_HEAD => line_text(c, r, "Quota timeline", 18., Font::Semibold, p.fg, false),
+            CHART_HEAD => line_text(c, r, "Timeline", 18., Font::Semibold, p.fg, false),
+            id if CHART_MODE.contains(&id) => {
+                let idx = CHART_MODE.iter().position(|&k| k == id).unwrap_or(0);
+                let mode = ChartMode::ALL[idx];
+                toggle(
+                    c,
+                    w,
+                    p,
+                    id,
+                    r,
+                    mode.label(),
+                    Some(w.settings.chart_mode == mode),
+                );
+            }
             id if RANGE_TAB.contains(&id) => {
                 let idx = RANGE_TAB.iter().position(|&k| k == id).unwrap_or(0);
                 let range = ChartRange::ALL[idx];
                 toggle(c, w, p, id, r, range.label(), Some(w.settings.range == range));
             }
-            CHART => timeline_chart(
-                c,
-                r,
-                snap,
-                w.settings.group,
-                w.settings.range,
-                w.chart_hover_x,
-                now_utc,
-                offset_secs,
-                p,
-            ),
+            CHART => match w.settings.chart_mode {
+                ChartMode::Quota => timeline_chart(
+                    c,
+                    r,
+                    snap,
+                    w.settings.group,
+                    w.settings.range,
+                    w.chart_hover_x,
+                    now_utc,
+                    offset_secs,
+                    p,
+                ),
+                ChartMode::Context => context_chart(
+                    c,
+                    r,
+                    snap,
+                    w.settings.range,
+                    w.chart_hover_x,
+                    now_utc,
+                    offset_secs,
+                    p,
+                ),
+            },
             CHART_NOTE => line_text(
                 c,
                 r,
-                "Primary line: 5h remaining · Muted line: weekly · Bars: You / Family drops",
+                match w.settings.chart_mode {
+                    ChartMode::Quota => {
+                        "Primary: 5h · Muted: weekly · Bars: You/Family · Top red ticks: cache misses"
+                    }
+                    ChartMode::Context => {
+                        "Lines: top 4 active chats context size · Red dots: >=30k fresh cache misses"
+                    }
+                },
                 11.,
                 Font::Regular,
                 p.muted,
                 false,
             ),
+            CHATS_HEAD => chats_header(c, r, snap, w.settings.group, p),
+            CHATS_TABLE => chats_table(c, r, snap, offset_secs, p),
+            CHATS_NOTE => {
+                let worst = snap
+                    .chat_telemetry
+                    .chats
+                    .iter()
+                    .filter(|ch| ch.cache_misses > 0)
+                    .max_by_key(|ch| ch.cache_misses);
+                if let Some(ch) = worst {
+                    let alert = format!(
+                        "Cache alert: \"{}\" — {} misses ({} fresh, ctx {}) · run /compact or batch image reads",
+                        ch.title,
+                        ch.cache_misses,
+                        time_util::format_tokens(ch.fresh_tokens),
+                        time_util::format_tokens(ch.current_ctx)
+                    );
+                    line_text(c, r, &alert, 11., Font::Semibold, p.danger, false);
+                } else {
+                    line_text(
+                        c,
+                        r,
+                        "Per-chat live context, fresh/cache tokens, images & cache-miss monitor · Switch Timeline to Context for curves",
+                        11.,
+                        Font::Regular,
+                        p.muted,
+                        false,
+                    );
+                }
+            }
             EVENTS_HEAD => line_text(c, r, "Recent drops", 18., Font::Semibold, p.fg, false),
             FAMILY_ONLY => toggle(
                 c,
@@ -1631,18 +2253,20 @@ mod tests {
         let now = 1_796_620_000i64;
         let offset = 3 * 3600;
         let snap = crate::tracker::demo_snapshot(now);
-        for (name, width, theme_idx, ui_scale, range, menu) in [
-            ("dark-wide", 940, 0, 100u16, ChartRange::Week, None),
-            ("ocean-wide", 940, 4, 100, ChartRange::FiveHours, None),
-            ("violet-theme-menu", 940, 2, 100, ChartRange::Day, Some(Menu::Theme)),
-            ("dark-scale-menu", 940, 0, 125, ChartRange::Week, Some(Menu::Scale)),
-            ("light-compact", 520, 1, 100, ChartRange::Week, None),
-            ("rose-wide", 940, 3, 80, ChartRange::FiveHours, None),
+        for (name, width, theme_idx, ui_scale, range, mode, menu) in [
+            ("dark-wide", 960, 0, 100u16, ChartRange::Week, ChartMode::Quota, None),
+            ("dark-context", 960, 0, 100, ChartRange::FiveHours, ChartMode::Context, None),
+            ("ocean-wide", 960, 4, 100, ChartRange::FiveHours, ChartMode::Quota, None),
+            ("violet-theme-menu", 960, 2, 100, ChartRange::Day, ChartMode::Quota, Some(Menu::Theme)),
+            ("dark-scale-menu", 960, 0, 125, ChartRange::Week, ChartMode::Quota, Some(Menu::Scale)),
+            ("light-compact", 520, 1, 100, ChartRange::Week, ChartMode::Context, None),
+            ("rose-wide", 960, 3, 80, ChartRange::FiveHours, ChartMode::Quota, None),
         ] {
             let mut s = Settings::default();
             s.theme.index = theme_idx;
             s.ui_scale = ui_scale;
             s.range = range;
+            s.chart_mode = mode;
             let mut w = Widgets::new(s);
             w.startup = Startup::Enabled(theme_idx % 2 == 0);
             w.popup = menu;

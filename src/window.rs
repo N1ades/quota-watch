@@ -17,7 +17,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 pub const TITLE: &str = "Quota Watch — Antigravity";
-const INITIAL_WIDTH: u32 = 940;
+const INITIAL_WIDTH: u32 = 960;
 
 #[derive(Default)]
 struct StartupTask {
@@ -504,10 +504,15 @@ pub fn run(settings: Settings, bridge: &mut WindowClient<impl Read, impl Write>)
                 crate::tray::style_window_chrome(window.get_window_handle(), model.settings.theme);
             }
             let scale_changed = applied.ui_scale != model.settings.ui_scale;
+            let view_changed =
+                applied.range != model.settings.range || applied.group != model.settings.group;
             bridge.apply(model.settings)?;
             let _ = model.settings.save();
             applied = model.settings;
             dirty = true;
+            if view_changed {
+                next_snapshot = Instant::now() + Duration::from_millis(50);
+            }
             if scale_changed {
                 let eff = (dpi * model.settings.ui_scale_factor()).clamp(0.5, 4.);
                 let target_w = (base_logical.0 as f32 * eff).ceil() as u32;

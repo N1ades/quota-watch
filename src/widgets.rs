@@ -1,5 +1,5 @@
 use crate::config::{
-    ChartRange, ModelGroup, Settings, UI_SCALE_MAX, UI_SCALE_MIN, UI_SCALE_STOPS,
+    ChartMode, ChartRange, ModelGroup, Settings, UI_SCALE_MAX, UI_SCALE_MIN, UI_SCALE_STOPS,
 };
 use crate::ids::*;
 use crate::layout::{BoxRect, Layout};
@@ -124,6 +124,7 @@ fn interactive(id: u16) -> bool {
             | POOLS_TABLE
     ) || GROUP_TAB.contains(&id)
         || RANGE_TAB.contains(&id)
+        || CHART_MODE.contains(&id)
 }
 
 fn rect(layout: &Layout, id: u16) -> Option<BoxRect> {
@@ -522,6 +523,11 @@ impl Widgets {
             id if RANGE_TAB.contains(&id) => {
                 let idx = RANGE_TAB.iter().position(|&k| k == id).unwrap_or(0);
                 self.settings.range = ChartRange::ALL[idx];
+                Action::None
+            }
+            id if CHART_MODE.contains(&id) => {
+                let idx = CHART_MODE.iter().position(|&k| k == id).unwrap_or(0);
+                self.settings.chart_mode = ChartMode::ALL[idx];
                 Action::None
             }
             FAMILY_ONLY => {
