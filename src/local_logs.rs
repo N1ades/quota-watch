@@ -672,12 +672,12 @@ fn extract_user_title(line: &[u8]) -> Option<String> {
     let rest = &text[start_tag..];
     let end_idx = rest
         .find("</USER_REQUEST>")
-        .or_else(|| rest.find("\""))
-        .unwrap_or(rest.len().min(200));
-    let slice = &rest[..end_idx.min(240)];
+        .or_else(|| rest.find('"'))
+        .unwrap_or(rest.len());
+    let slice = &rest[..end_idx];
     // Unescape common JSON escapes (`\n`, `\"`, `\\`) into a single clean display line.
     let mut out = String::with_capacity(48);
-    let mut chars = slice.chars().peekable();
+    let mut chars = slice.chars().take(240).peekable();
     let mut prev_space = true;
     while let Some(ch) = chars.next() {
         let mapped = if ch == '\\' {
@@ -1002,6 +1002,13 @@ mod tests {
             extract_user_title(title_line).as_deref(),
             Some("можно ли запечь 3д голограму")
         );
+
+        let long_utf8 = format!(
+            "{{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>\\n{}\\n</USER_REQUEST>\"}}",
+            "バカ".repeat(120)
+        );
+        let extracted = extract_user_title(long_utf8.as_bytes()).unwrap();
+        assert_eq!(extracted.chars().count(), 34);
 
         let ignored = br#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"hello"}"#;
         assert!(parse_transcript_line_bytes(ignored, false, 1_796_615_700).is_none());
