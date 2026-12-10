@@ -20,6 +20,10 @@ const PENDING_DEFER_SECS: i64 = 15;
 const ONLINE_MAX_CACHE_LAG_SECS: i64 = 420;
 /// Gap longer than 15 minutes between live polls means Quota Watch / this PC was offline.
 const OFFLINE_GAP_SECS: i64 = 900;
+/// Upward quota bounces within the same `resetTime` up to this size are server-side
+/// cache/replica jitter (empirically up to ~1.9% on Gemini) that always snap back to the
+/// monotonic floor. Ignore them so they never eat `Prior` or create phantom drops.
+const SAME_CYCLE_JITTER_MAX_PCT: f64 = 5.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Actor {
@@ -384,6 +388,10 @@ struct PendingDrop {
 #[derive(Clone, Debug)]
 struct BucketTrack {
     snap: BucketSnapshot,
+    /// Monotonic low-water mark of `remaining_pct` in the current cycle (same `resetTime`).
+    /// Prevents server-side upward jitter (`+0.1%..+1.9%` bounces) from erasing `Prior`
+    /// and double-counting the snap-back as phantom `Family`/`You` spend.
+    min_rem_pct: f64,
     /// Timestamp when `remaining_pct` last actually changed (distinct from unchanged cached polls).
     last_change_ts: i64,
     /// Earliest observed timestamp in the current cycle for recent burn-rate span calculation.
@@ -399,6 +407,7 @@ impl BucketTrack {
     fn new(bucket: BucketId) -> Self {
         Self {
             snap: BucketSnapshot::empty(bucket),
+            min_rem_pct: 100.0,
             last_change_ts: 0,
             tracked_since_ts: 0,
             burn_log: Vec::new(),
@@ -612,26 +621,69 @@ impl QuotaTracker {
                     let rem = rem.clamp(0.0, 100.0);
                     let reset_ts = (reset_raw > 0).then_some(reset_raw);
                     let tr = &mut self.tracks[bucket.index()];
+                    let same_cycle = !tr.snap.available
+                        || match (tr.snap.reset_ts, reset_ts) {
+                            (Some(old_r), Some(new_r)) => new_r <= old_r + 120,
+                            _ => true,
+                        };
+                    // Clamp transient same-cycle upward jitter to the monotonic floor so
+                    // old jitter points do not draw fake upward spikes or raise `remaining_pct`.
+                    let is_small_bounce = same_cycle
+                        && tr.snap.available
+                        && rem > tr.min_rem_pct + MIN_DROP_PCT
+                        && rem - tr.min_rem_pct <= SAME_CYCLE_JITTER_MAX_PCT;
+                    let eff_rem = if is_small_bounce { tr.min_rem_pct } else { rem };
+
                     if ts >= tr.snap.last_sample_ts {
-                        let changed = !tr.snap.available || (rem - tr.snap.remaining_pct).abs() >= MIN_DROP_PCT;
-                        tr.snap.available = true;
-                        tr.snap.remaining_pct = rem;
-                        tr.snap.reset_ts = reset_ts;
-                        tr.snap.last_sample_ts = ts;
-                        if tr.tracked_since_ts == 0 {
-                            tr.tracked_since_ts = ts;
+                        if !tr.snap.available {
+                            tr.snap.available = true;
+                            tr.snap.remaining_pct = eff_rem;
+                            tr.snap.reset_ts = reset_ts;
+                            tr.snap.last_sample_ts = ts;
+                            if tr.tracked_since_ts == 0 {
+                                tr.tracked_since_ts = ts;
+                            }
+                            if tr.last_change_ts == 0 {
+                                tr.last_change_ts = ts;
+                            }
+                            tr.last_timeline_ts = ts;
+                            tr.last_timeline_rem = eff_rem;
+                        } else if !is_small_bounce {
+                            let big_recovery = same_cycle
+                                && rem > tr.min_rem_pct + SAME_CYCLE_JITTER_MAX_PCT;
+                            if big_recovery {
+                                let recovered = rem - tr.min_rem_pct;
+                                Self::apply_genuine_recovery(&mut tr.snap, recovered, rem);
+                                tr.min_rem_pct = rem;
+                                tr.last_change_ts = ts;
+                            } else {
+                                let changed =
+                                    (eff_rem - tr.snap.remaining_pct).abs() >= MIN_DROP_PCT;
+                                tr.snap.remaining_pct = eff_rem.min(tr.min_rem_pct);
+                                if changed || tr.last_change_ts == 0 {
+                                    tr.last_change_ts = ts;
+                                }
+                            }
+                            if reset_ts.is_some() {
+                                tr.snap.reset_ts = reset_ts;
+                            }
+                            tr.snap.last_sample_ts = ts;
+                            tr.last_timeline_ts = ts;
+                            tr.last_timeline_rem = tr.snap.remaining_pct;
+                        } else {
+                            if reset_ts.is_some() {
+                                tr.snap.reset_ts = reset_ts;
+                            }
+                            tr.snap.last_sample_ts = ts;
+                            tr.last_timeline_ts = ts;
+                            tr.last_timeline_rem = eff_rem;
                         }
-                        if changed || tr.last_change_ts == 0 {
-                            tr.last_change_ts = ts;
-                        }
-                        tr.last_timeline_ts = ts;
-                        tr.last_timeline_rem = rem;
                     }
                     if ts >= cutoff {
                         self.timeline.push(TimelinePoint {
                             ts,
                             bucket,
-                            remaining_pct: rem,
+                            remaining_pct: eff_rem,
                         });
                     }
                 }
@@ -640,10 +692,10 @@ impl QuotaTracker {
                         Ok(ts),
                         Some(bucket),
                         Some(actor),
-                        Ok(delta),
+                        Ok(_raw_delta),
                         Ok(you_total),
                         Ok(fam_total),
-                        Ok(prior_total),
+                        Ok(_prior_total),
                         Ok(rem),
                         Ok(reset_raw),
                         Ok(turns),
@@ -667,19 +719,17 @@ impl QuotaTracker {
                     let rem = rem.clamp(0.0, 100.0);
                     let reset_ts = (reset_raw > 0).then_some(reset_raw);
                     let tr = &mut self.tracks[bucket.index()];
-                    let prev_you = tr.snap.you_pct;
-                    let prev_fam = tr.snap.family_pct;
-                    tr.snap.available = true;
-                    tr.snap.remaining_pct = rem;
-                    tr.snap.reset_ts = reset_ts;
-                    tr.snap.you_pct = you_total.max(0.0);
-                    tr.snap.family_pct = fam_total.max(0.0);
-                    tr.snap.prior_pct = prior_total.max(0.0);
-                    tr.snap.last_sample_ts = ts;
-                    tr.last_change_ts = ts;
-                    let you_d = (you_total - prev_you).max(0.0);
-                    let fam_d = (fam_total - prev_fam).max(0.0);
+
                     if actor == Actor::Reset {
+                        tr.snap.available = true;
+                        tr.snap.remaining_pct = rem;
+                        tr.snap.reset_ts = reset_ts;
+                        tr.snap.you_pct = 0.0;
+                        tr.snap.family_pct = 0.0;
+                        tr.snap.prior_pct = 0.0;
+                        tr.min_rem_pct = 100.0;
+                        tr.snap.last_sample_ts = ts;
+                        tr.last_change_ts = ts;
                         tr.tracked_since_ts = ts;
                         tr.burn_log.clear();
                         if bucket.is_weekly() {
@@ -687,27 +737,110 @@ impl QuotaTracker {
                         } else {
                             self.on_5h_reset(bucket, ts, reset_ts);
                         }
-                    } else {
-                        if tr.tracked_since_ts == 0 {
-                            tr.tracked_since_ts = ts;
+                        if ts >= cutoff {
+                            self.push_event(DropEvent {
+                                ts,
+                                bucket,
+                                actor,
+                                delta_pct: 0.0,
+                                you_delta: 0.0,
+                                family_delta: 0.0,
+                                remaining_pct: rem,
+                                local_turns: turns,
+                                local_tokens: tokens,
+                            });
                         }
-                        if !matches!(actor, Actor::Prior) && delta > 0.0 && ts >= now - 25 * 3600 {
-                            tr.burn_log.push((ts, delta));
-                        }
-                        if bucket.is_weekly() && !matches!(actor, Actor::Prior) {
-                            let sy = if actor == Actor::You { delta } else { you_d };
-                            let sf = if actor == Actor::Family { delta } else { fam_d };
-                            self.add_weekly_slice_spend(bucket, ts, sy, sf);
+                        continue;
+                    }
+
+                    // Handle implicit cycle advance if a reset event was ever missing.
+                    let cycle_advanced = matches!(
+                        (tr.snap.reset_ts, reset_ts),
+                        (Some(old_r), Some(new_r)) if new_r > old_r + 120
+                    );
+                    if cycle_advanced {
+                        tr.snap.you_pct = 0.0;
+                        tr.snap.family_pct = 0.0;
+                        tr.snap.prior_pct = 0.0;
+                        tr.min_rem_pct = 100.0;
+                        tr.tracked_since_ts = ts;
+                        tr.burn_log.clear();
+                        if bucket.is_weekly() {
+                            self.on_weekly_reset(bucket);
+                        } else {
+                            self.on_5h_reset(bucket, ts, reset_ts);
                         }
                     }
-                    if ts >= cutoff && (actor == Actor::Reset || delta >= MIN_DISPLAY_DROP_PCT) {
+
+                    let tr = &mut self.tracks[bucket.index()];
+                    // Reconstruct strictly from net drops below the monotonic low-water mark:
+                    // self-heals historical logs that previously logged snap-backs from server jitter.
+                    let real_delta = tr.min_rem_pct - rem;
+                    if real_delta < MIN_DROP_PCT {
+                        tr.snap.last_sample_ts = tr.snap.last_sample_ts.max(ts);
+                        if reset_ts.is_some() {
+                            tr.snap.reset_ts = reset_ts;
+                        }
+                        continue;
+                    }
+
+                    tr.min_rem_pct = rem;
+                    tr.snap.available = true;
+                    tr.snap.remaining_pct = rem;
+                    if reset_ts.is_some() {
+                        tr.snap.reset_ts = reset_ts;
+                    }
+                    tr.snap.last_sample_ts = tr.snap.last_sample_ts.max(ts);
+                    tr.last_change_ts = ts;
+                    if tr.tracked_since_ts == 0 {
+                        tr.tracked_since_ts = ts;
+                    }
+
+                    let (you_d, fam_d) = match actor {
+                        Actor::You => {
+                            tr.snap.you_pct = (tr.snap.you_pct + real_delta).min(100.0);
+                            (real_delta, 0.0)
+                        }
+                        Actor::Family => {
+                            tr.snap.family_pct = (tr.snap.family_pct + real_delta).min(100.0);
+                            (0.0, real_delta)
+                        }
+                        Actor::Prior => {
+                            tr.snap.prior_pct = (tr.snap.prior_pct + real_delta).min(100.0);
+                            (0.0, 0.0)
+                        }
+                        Actor::Mixed => {
+                            let denom = (you_total + fam_total).max(0.0);
+                            let y_share = if denom > 0.0001 {
+                                (you_total / denom).clamp(0.0, 1.0)
+                            } else {
+                                0.5
+                            };
+                            let yd = real_delta * y_share;
+                            let fd = real_delta - yd;
+                            tr.snap.you_pct = (tr.snap.you_pct + yd).min(100.0);
+                            tr.snap.family_pct = (tr.snap.family_pct + fd).min(100.0);
+                            (yd, fd)
+                        }
+                        Actor::Reset => (0.0, 0.0),
+                    };
+                    let total_used = (100.0 - rem).clamp(0.0, 100.0);
+                    Self::clamp_totals(&mut tr.snap, total_used);
+
+                    if !matches!(actor, Actor::Prior) && ts >= now - 25 * 3600 {
+                        tr.burn_log.push((ts, real_delta));
+                    }
+                    if bucket.is_weekly() && !matches!(actor, Actor::Prior) {
+                        self.add_weekly_slice_spend(bucket, ts, you_d, fam_d);
+                    }
+                    if ts >= cutoff && real_delta >= MIN_DISPLAY_DROP_PCT {
                         self.push_event(DropEvent {
                             ts,
                             bucket,
                             actor,
-                            delta_pct: delta,
-                            you_delta: if actor == Actor::You { delta } else { you_d },
-                            family_delta: if actor == Actor::Family { delta } else { fam_d },
+                            delta_pct: real_delta,
+                            you_delta: you_d,
+                            family_delta: fam_d,
                             remaining_pct: rem,
                             local_turns: turns,
                             local_tokens: tokens,
@@ -907,6 +1040,7 @@ impl QuotaTracker {
             tr.snap.you_pct = 0.0;
             tr.snap.family_pct = 0.0;
             tr.snap.prior_pct = 0.0;
+            tr.min_rem_pct = sample.remaining_pct;
             tr.last_change_ts = now;
             tr.tracked_since_ts = now;
             tr.burn_log.clear();
@@ -954,46 +1088,44 @@ impl QuotaTracker {
             return;
         }
 
-        // Rolling recovery within the SAME cycle (remaining increased without resetTime advancing):
-        // gently trim Prior (oldest usage aging out) first, then scale You/Family proportionally.
-        if sample.remaining_pct > prev_rem + MIN_DROP_PCT {
-            let recovered = sample.remaining_pct - prev_rem;
+        let floor_rem = self.tracks[idx].min_rem_pct;
+        // Upward jump within the SAME cycle (`resetTime` unchanged):
+        // Small bounces (<= 5%) are backend replica/cache jitter that always snap back to `min_rem_pct`.
+        // Ignore them so they never erase `Prior` or create phantom drops on snap-back.
+        // Only genuinely large mid-cycle quota refunds (> 5%) adjust totals.
+        if sample.remaining_pct > floor_rem + MIN_DROP_PCT {
+            let jump = sample.remaining_pct - floor_rem;
             let tr = &mut self.tracks[idx];
-            tr.snap.remaining_pct = sample.remaining_pct;
             if sample.reset_ts.is_some() {
                 tr.snap.reset_ts = sample.reset_ts;
             }
             tr.snap.last_sample_ts = now;
-            tr.last_change_ts = now;
-
-            let from_prior = tr.snap.prior_pct.min(recovered);
-            tr.snap.prior_pct -= from_prior;
-            let rem_rec = (recovered - from_prior).max(0.0);
-            if rem_rec > 0.0 {
-                let live_sum = tr.snap.you_pct + tr.snap.family_pct;
-                if live_sum > 0.0 {
-                    let keep = ((live_sum - rem_rec) / live_sum).clamp(0.0, 1.0);
-                    tr.snap.you_pct *= keep;
-                    tr.snap.family_pct *= keep;
-                }
-            }
-            let total_used = (100.0 - sample.remaining_pct).clamp(0.0, 100.0);
-            Self::clamp_totals(&mut tr.snap, total_used);
             let reset_ts = tr.snap.reset_ts;
+
+            if jump <= SAME_CYCLE_JITTER_MAX_PCT {
+                tr.snap.remaining_pct = floor_rem;
+                self.record_timeline_point(now, bucket, floor_rem, reset_ts, false);
+                return;
+            }
+
+            Self::apply_genuine_recovery(&mut tr.snap, jump, sample.remaining_pct);
+            tr.min_rem_pct = sample.remaining_pct;
+            tr.last_change_ts = now;
             self.sync_weekly_slices(bucket);
             self.record_timeline_point(now, bucket, sample.remaining_pct, reset_ts, true);
             return;
         }
 
-        // Update poll timestamp (keep `last_change_ts` untouched if quota did not change!).
-        self.tracks[idx].snap.remaining_pct = sample.remaining_pct;
+        // Update poll timestamp (keep `last_change_ts` untouched if quota did not drop below floor).
         if sample.reset_ts.is_some() {
             self.tracks[idx].snap.reset_ts = sample.reset_ts;
         }
         self.tracks[idx].snap.last_sample_ts = now;
 
-        let delta = prev_rem - sample.remaining_pct;
+        let delta = floor_rem - sample.remaining_pct;
         if delta >= MIN_DROP_PCT {
+            self.tracks[idx].min_rem_pct = sample.remaining_pct;
+            self.tracks[idx].snap.remaining_pct = sample.remaining_pct;
             let offline = prev_poll_ts > 0 && now - prev_poll_ts > OFFLINE_GAP_SECS;
             // Use `last_change_ts` (when the cached server quota last changed) rather than
             // `prev_poll_ts` (10s ago), because Antigravity batches quota refreshes ~every 5 min.
@@ -1058,10 +1190,11 @@ impl QuotaTracker {
                 true,
             );
         } else {
+            self.tracks[idx].snap.remaining_pct = floor_rem;
             self.record_timeline_point(
                 now,
                 bucket,
-                sample.remaining_pct,
+                floor_rem,
                 self.tracks[idx].snap.reset_ts,
                 false,
             );
@@ -1086,6 +1219,7 @@ impl QuotaTracker {
         let tr = &mut self.tracks[idx];
         tr.snap.available = true;
         tr.snap.remaining_pct = sample.remaining_pct;
+        tr.min_rem_pct = sample.remaining_pct;
         tr.snap.reset_ts = sample.reset_ts;
         tr.snap.last_sample_ts = now;
         tr.last_change_ts = now;
@@ -1186,6 +1320,23 @@ impl QuotaTracker {
             turns,
             tokens,
         );
+    }
+
+    fn apply_genuine_recovery(snap: &mut BucketSnapshot, recovered: f64, new_rem: f64) {
+        snap.remaining_pct = new_rem;
+        let from_prior = snap.prior_pct.min(recovered);
+        snap.prior_pct -= from_prior;
+        let rem_rec = (recovered - from_prior).max(0.0);
+        if rem_rec > 0.0 {
+            let live_sum = snap.you_pct + snap.family_pct;
+            if live_sum > 0.0 {
+                let keep = ((live_sum - rem_rec) / live_sum).clamp(0.0, 1.0);
+                snap.you_pct *= keep;
+                snap.family_pct *= keep;
+            }
+        }
+        let total_used = (100.0 - new_rem).clamp(0.0, 100.0);
+        Self::clamp_totals(snap, total_used);
     }
 
     fn clamp_totals(snap: &mut BucketSnapshot, total_used: f64) {
@@ -1730,7 +1881,8 @@ mod tests {
         assert!((s0.buckets[BucketId::GeminiWeekly.index()].prior_pct - 34.0).abs() < 0.01);
         assert!((s0.buckets[BucketId::ThirdPartyWeekly.index()].family_pct - 36.7).abs() < 0.01);
 
-        // 1) Rolling weekly recovery (+0.65% with SAME reset_wk) MUST NOT trigger a reset or turn Prior into You!
+        // 1) Transient server jitter (+0.65% with SAME reset_wk) MUST NOT trigger a reset,
+        //    eat Prior, or turn a snap-back into a phantom drop!
         let t_rec = t0 + 60;
         logs.poll(t_rec);
         tracker.ingest_poll(
@@ -1741,10 +1893,12 @@ mod tests {
         );
         let s_rec = tracker.snapshot();
         assert_eq!(s_rec.buckets[BucketId::GeminiWeekly.index()].you_pct, 0.0);
-        assert!((s_rec.buckets[BucketId::GeminiWeekly.index()].prior_pct - 33.35).abs() < 0.01);
+        assert!((s_rec.buckets[BucketId::GeminiWeekly.index()].prior_pct - 34.0).abs() < 0.01);
+        assert!((s_rec.buckets[BucketId::GeminiWeekly.index()].remaining_pct - 66.0).abs() < 0.01);
 
         // 2) Antigravity 5-minute cache lag: user runs a turn at 05:02:00Z, server stays cached
-        //    on unchanged 10s polls until 05:05:30Z, then drops -2.0%. Must attribute 100% to YOU!
+        //    on unchanged 10s polls until 05:05:30Z, then drops -2.0% on 5h and -0.5% below floor on weekly.
+        //    Must attribute 100% to YOU (and only 0.5% on weekly, not 1.15% from the 66.65 jitter!).
         let t_turn = t0 + 120; // 05:02:00Z
         let mut f = OpenOptions::new().append(true).open(&transcript).unwrap();
         writeln!(
@@ -1763,11 +1917,11 @@ mod tests {
                 settings,
             );
         }
-        // Flush lands at 05:05:30Z (3.5 minutes after the turn!)
+        // Flush lands at 05:05:30Z (3.5 minutes after the turn!): weekly drops to 65.50 (0.50 below floor 66.0)
         let t_flush = t0 + 330;
         logs.poll(t_flush);
         tracker.ingest_poll(
-            &make_poll(t_flush, 86.0, 66.15, 63.3, reset_5h, reset_wk),
+            &make_poll(t_flush, 86.0, 65.5, 63.3, reset_5h, reset_wk),
             &logs,
             false,
             settings,
@@ -1775,6 +1929,8 @@ mod tests {
         let s_you = tracker.snapshot();
         assert!((s_you.buckets[BucketId::Gemini5h.index()].you_pct - 2.0).abs() < 0.01);
         assert_eq!(s_you.buckets[BucketId::Gemini5h.index()].family_pct, 0.0);
+        assert!((s_you.buckets[BucketId::GeminiWeekly.index()].you_pct - 0.5).abs() < 0.01);
+        assert!((s_you.buckets[BucketId::GeminiWeekly.index()].prior_pct - 34.0).abs() < 0.01);
 
         // 3) True 5-hour reset at 05:15:00Z with user turn at 05:16:00Z and first poll at 05:19:00Z:
         //    remaining is 98.9% -> 1.1% must go 100% to YOU, not Family!
@@ -1788,7 +1944,7 @@ mod tests {
         let t_rst = reset_5h + 240; // 05:19:00Z
         logs.poll(t_rst);
         tracker.ingest_poll(
-            &make_poll(t_rst, 98.9, 65.875, 63.3, reset_5h + 18000, reset_wk),
+            &make_poll(t_rst, 98.9, 65.225, 63.3, reset_5h + 18000, reset_wk),
             &logs,
             false,
             settings,
@@ -1801,7 +1957,7 @@ mod tests {
         let t_fam = t_rst + 600;
         logs.poll(t_fam);
         tracker.ingest_poll(
-            &make_poll(t_fam, 94.4, 64.75, 63.3, reset_5h + 18000, reset_wk),
+            &make_poll(t_fam, 94.4, 64.1, 63.3, reset_5h + 18000, reset_wk),
             &logs,
             false,
             settings,
@@ -1819,12 +1975,56 @@ mod tests {
         let sr = reloaded.snapshot();
         assert!((sr.buckets[BucketId::Gemini5h.index()].you_pct - 1.1).abs() < 0.01);
         assert!((sr.buckets[BucketId::Gemini5h.index()].family_pct - 4.5).abs() < 0.01);
-        assert!((sr.buckets[BucketId::GeminiWeekly.index()].prior_pct - 33.35).abs() < 0.05);
+        assert!((sr.buckets[BucketId::GeminiWeekly.index()].prior_pct - 34.0).abs() < 0.02);
+        assert!((sr.buckets[BucketId::GeminiWeekly.index()].you_pct - 0.775).abs() < 0.02);
+        assert!((sr.buckets[BucketId::GeminiWeekly.index()].family_pct - 1.125).abs() < 0.02);
         assert_eq!(sr.weekly_slices[0].len(), 2);
         assert!((sr.weekly_slices[0][0].you_pct - 0.5).abs() < 0.02);
         assert!((sr.weekly_slices[0][1].family_pct - 1.125).abs() < 0.02);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn self_heals_legacy_history_with_jitter_bounces() {
+        let now = 1_796_873_300i64;
+        // Exact legacy sequence where server bounced 19.58077 -> 20.19571 -> 19.58077 -> 20.13946 -> 19.58077 -> 19.93140 -> 19.43426
+        let legacy = "\
+E\t1796621790\tgemini-weekly\tprior\t35.98588\t0.00000\t0.00000\t35.98588\t64.01412\t1797132840\t100\t5000000\n\
+P\t1796621790\tgemini-weekly\t64.01412\t1797132840\n\
+E\t1796700000\tgemini-weekly\tyou\t34.43335\t34.43335\t0.00000\t35.98588\t29.58077\t1797132840\t50\t2000000\n\
+E\t1796870000\tgemini-weekly\tfamily\t10.00000\t34.43335\t10.00000\t35.98588\t19.58077\t1797132840\t0\t0\n\
+P\t1796871665\tgemini-weekly\t20.19571\t1797132840\n\
+E\t1796871976\tgemini-weekly\tfamily\t0.61494\t52.53684\t27.88239\t0.00000\t19.58077\t1797132840\t0\t0\n\
+P\t1796872287\tgemini-weekly\t20.13946\t1797132840\n\
+E\t1796872599\tgemini-weekly\tfamily\t0.55869\t52.17185\t28.24738\t0.00000\t19.58077\t1797132840\t0\t0\n\
+P\t1796872911\tgemini-weekly\t19.93140\t1797132840\n\
+E\t1796873223\tgemini-weekly\tfamily\t0.49715\t51.94438\t28.62136\t0.00000\t19.43426\t1797132840\t0\t0\n\
+P\t1796873223\tgemini-weekly\t19.43426\t1797132840\n";
+
+        let mut tracker = QuotaTracker::load_from(None);
+        tracker.replay_history(legacy, now);
+        let snap = tracker.snapshot();
+        let gw = snap.buckets[BucketId::GeminiWeekly.index()];
+
+        assert!((gw.prior_pct - 35.98588).abs() < 0.01, "prior={}", gw.prior_pct);
+        assert!((gw.you_pct - 34.43335).abs() < 0.01, "you={}", gw.you_pct);
+        assert!((gw.family_pct - 10.14651).abs() < 0.01, "fam={}", gw.family_pct);
+        assert!((gw.remaining_pct - 19.43426).abs() < 0.01, "rem={}", gw.remaining_pct);
+        // Fake bounce-backs at 19.58077 must not appear in Recent drops; final drop must be 0.14651%, not 0.49715%.
+        let wk_drops: Vec<_> = snap
+            .events
+            .iter()
+            .filter(|e| e.bucket == BucketId::GeminiWeekly && e.actor == Actor::Family)
+            .collect();
+        assert_eq!(wk_drops.len(), 2);
+        assert!((wk_drops[1].delta_pct - 0.14651).abs() < 0.01);
+        // Upward jitter timeline points must be clamped to monotonic floor (never > 19.58077 after reaching it).
+        assert!(snap
+            .timeline
+            .iter()
+            .filter(|p| p.ts >= 1_796_871_665)
+            .all(|p| p.remaining_pct <= 19.581));
     }
 
     #[test]
