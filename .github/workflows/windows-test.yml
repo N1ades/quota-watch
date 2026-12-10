@@ -1,0 +1,30 @@
+name: Quota Watch private Windows test
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+permissions: {}
+jobs:
+  compile-and-test:
+    if: github.event.repository.private && github.ref == 'refs/heads/master' && github.actor == github.repository_owner
+    runs-on: windows-2022
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Locked build and synthetic native tests (no distribution)
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REPOSITORY -ne 'N1ades/quota-watch') { throw 'Wrong repository' }
+          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'Wrong source commit' }
+          rustup update stable --no-self-update
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +stable test --release --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +stable build --release --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path -LiteralPath 'target\release\quota-watch.exe' -PathType Leaf)) { throw 'Missing native binary' }
+      # This test-only run intentionally does not upload, release or install any
+      # executable. Embedded font distribution rights have not been documented.
