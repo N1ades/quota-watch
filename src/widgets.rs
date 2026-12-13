@@ -1,13 +1,31 @@
+use crate::billing::{self, BillingPeriod, BillingStore, Currency};
 use crate::config::{
     ChartMode, ChartRange, ChatSort, ModelGroup, Settings, UI_SCALE_MAX, UI_SCALE_MIN,
     UI_SCALE_STOPS,
 };
 use crate::ids::*;
-use crate::layout::{BoxRect, Layout};
+use crate::layout::{BoxRect, Layout, Page};
 use crate::theme::Theme;
+use crate::time_util;
 use std::time::{Duration, Instant};
 
 const COLOR_NAMES: [&str; 4] = ["Background", "Panel", "Text", "Accent"];
+
+fn prev_char_boundary(s: &str, idx: usize) -> usize {
+    let clamped = idx.min(s.len());
+    s[..clamped]
+        .char_indices()
+        .next_back()
+        .map_or(0, |(i, _)| i)
+}
+
+fn next_char_boundary(s: &str, idx: usize) -> usize {
+    let clamped = idx.min(s.len());
+    s[clamped..]
+        .chars()
+        .next()
+        .map_or(s.len(), |c| clamped + c.len_utf8())
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Action {
@@ -17,6 +35,7 @@ pub enum Action {
     ToggleStartup,
     RefreshNow,
     CopySummary,
+    CopyBill,
     ResetStats,
     OpenFolder,
 }
@@ -81,6 +100,14 @@ pub struct Edit {
 
 pub struct Widgets {
     pub settings: Settings,
+    pub page: Page,
+    pub billing: BillingStore,
+    pub bill_year: i64,
+    pub bill_month: u32,
+    pub pay_amount_draft: String,
+    pub pay_note_draft: String,
+    pub billing_dirty: bool,
+    pub transfer_del_hover: Option<u64>,
     pub startup: Startup,
     pub focus: Option<u16>,
     pub hover: Option<u16>,
@@ -97,14 +124,15 @@ pub struct Widgets {
     down: bool,
     view_top: f32,
     view_height: f32,
+    offset_secs: i64,
 }
 
 pub fn is_text_field(id: u16) -> bool {
-    id == HEX
+    matches!(id, HEX | BILL_PRICE_INPUT | BILL_PAY_AMOUNT | BILL_PAY_NOTE)
 }
 
 pub fn is_slider(id: u16) -> bool {
-    matches!(id, POLL_SLIDER | GRACE_SLIDER)
+    matches!(id, POLL_SLIDER | GRACE_SLIDER | BILL_WEIGHT_SLIDER)
 }
 
 fn interactive(id: u16) -> bool {
@@ -125,9 +153,24 @@ fn interactive(id: u16) -> bool {
             | FAMILY_ONLY
             | POOLS_TABLE
             | CHATS_TABLE
-    ) || GROUP_TAB.contains(&id)
+            | BILL_PRICE_INPUT
+            | BILL_DAY_DOWN
+            | BILL_DAY_VALUE
+            | BILL_DAY_UP
+            | BILL_WEIGHT_SLIDER
+            | BILL_MONTH_PREV
+            | BILL_MONTH_LABEL
+            | BILL_MONTH_NEXT
+            | BILL_COPY
+            | BILL_PAY_AMOUNT
+            | BILL_PAY_NOTE
+            | BILL_PAY_ADD
+            | BILL_PAY_LIST
+    ) || NAV_TAB.contains(&id)
+        || GROUP_TAB.contains(&id)
         || RANGE_TAB.contains(&id)
         || CHART_MODE.contains(&id)
+        || BILL_CURR.contains(&id)
 }
 
 pub fn chat_column_at(r: BoxRect, x: f32, y: f32) -> Option<ChatSort> {
@@ -191,9 +234,23 @@ fn step_index(index: usize, count: usize, reverse: bool) -> usize {
 }
 
 impl Widgets {
-    pub fn new(settings: Settings) -> Self {
+    pub fn with_billing(
+        settings: Settings,
+        billing: BillingStore,
+        now_utc: i64,
+        offset_secs: i64,
+    ) -> Self {
+        let cur = BillingPeriod::for_ts(now_utc, billing.billing_day, offset_secs);
         Self {
             settings,
+            page: Page::Dashboard,
+            billing,
+            bill_year: cur.year,
+            bill_month: cur.month,
+            pay_amount_draft: String::new(),
+            pay_note_draft: String::new(),
+            billing_dirty: false,
+            transfer_del_hover: None,
             startup: Startup::Checking,
             focus: None,
             hover: None,
@@ -210,7 +267,37 @@ impl Widgets {
             down: false,
             view_top: 0.,
             view_height: f32::MAX,
+            offset_secs,
         }
+    }
+
+    pub fn month_transfers(&self) -> Vec<&billing::FamilyTransfer> {
+        let mut list: Vec<&billing::FamilyTransfer> = self
+            .billing
+            .transfers
+            .iter()
+            .filter(|t| t.period_year == self.bill_year && t.period_month == self.bill_month)
+            .collect();
+        list.sort_by(|a, b| b.ts.cmp(&a.ts).then_with(|| b.id.cmp(&a.id)));
+        list
+    }
+
+    pub fn transfer_delete_at(&self, r: BoxRect, x: f32, y: f32) -> Option<u64> {
+        if x < (r.x + r.w - 30) as f32 || x > (r.x + r.w - 4) as f32 {
+            return None;
+        }
+        let header_h = 22.;
+        let row_h = 26.;
+        let rel_y = y - r.y as f32 - header_h;
+        if rel_y < 0. {
+            return None;
+        }
+        let row_idx = (rel_y / row_h) as usize;
+        let max_rows = ((r.h as f32 - header_h) / row_h).floor().max(0.) as usize;
+        if row_idx >= max_rows {
+            return None;
+        }
+        self.month_transfers().get(row_idx).map(|t| t.id)
     }
 
     pub fn set_view(&mut self, top: f32, height: f32) {
@@ -404,6 +491,25 @@ impl Widgets {
         });
     }
 
+    fn begin_edit_field(&mut self, id: u16) {
+        self.commit_active_edit(false);
+        let (text, select_all) = match id {
+            BILL_PRICE_INPUT => (format!("{:.2}", self.billing.monthly_price), true),
+            BILL_PAY_AMOUNT => (self.pay_amount_draft.clone(), !self.pay_amount_draft.is_empty()),
+            BILL_PAY_NOTE => (self.pay_note_draft.clone(), false),
+            _ => return,
+        };
+        let cursor = text.len();
+        self.edit = Some(Edit {
+            id,
+            original: text.clone(),
+            text,
+            cursor,
+            select_all,
+        });
+        self.focus = Some(id);
+    }
+
     fn apply_hex(&mut self) -> bool {
         let Some(e) = &self.edit else {
             return true;
@@ -420,11 +526,81 @@ impl Widgets {
         false
     }
 
+    /// Commits any open inline Billing edit (`BILL_PRICE_INPUT`, `BILL_PAY_AMOUNT`, `BILL_PAY_NOTE`).
+    /// When `submit_transfer` is true (e.g. pressing Enter in transfer fields), logs the transfer.
+    pub fn commit_active_edit(&mut self, submit_transfer: bool) {
+        let Some(e) = self.edit.take() else {
+            return;
+        };
+        match e.id {
+            HEX => {
+                let raw = e.text.trim().trim_start_matches('#');
+                if raw.len() == 6
+                    && let Ok(v) = u32::from_str_radix(raw, 16)
+                {
+                    self.color = v;
+                }
+            }
+            BILL_PRICE_INPUT => {
+                if let Some(v) = billing::parse_amount(&e.text) {
+                    if (v - self.billing.monthly_price).abs() > 0.001 {
+                        self.billing.monthly_price = v;
+                        self.billing_dirty = true;
+                        self.notice = format!(
+                            "Monthly plan set to {}.",
+                            self.billing.currency.format(v)
+                        );
+                    }
+                } else {
+                    self.notice = "Enter a valid monthly price (e.g. 20 or 1990).".into();
+                }
+            }
+            BILL_PAY_AMOUNT => {
+                self.pay_amount_draft = e.text.trim().to_owned();
+                if submit_transfer {
+                    self.try_add_transfer();
+                }
+            }
+            BILL_PAY_NOTE => {
+                self.pay_note_draft = e.text.trim().to_owned();
+                if submit_transfer {
+                    self.try_add_transfer();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn try_add_transfer(&mut self) {
+        let Some(amt) = billing::parse_amount(&self.pay_amount_draft).filter(|&v| v > 0.0) else {
+            self.notice = "Enter transfer amount > 0 first (e.g. 10.00).".into();
+            return;
+        };
+        let note = self.pay_note_draft.clone();
+        self.billing.add_transfer(
+            self.bill_year,
+            self.bill_month,
+            time_util::now_utc(),
+            amt,
+            &note,
+        );
+        self.pay_amount_draft.clear();
+        self.pay_note_draft.clear();
+        self.billing_dirty = true;
+        self.notice = format!(
+            "Logged Family transfer: {} for {}.",
+            self.billing.currency.format(amt),
+            time_util::format_month_label(self.bill_year, self.bill_month)
+        );
+    }
+
     fn cancel_edit(&mut self) {
-        if let Some(e) = self.edit.take()
-            && let Ok(v) = u32::from_str_radix(&e.original, 16)
-        {
-            self.color = v;
+        if let Some(e) = self.edit.take() {
+            if e.id == HEX
+                && let Ok(v) = u32::from_str_radix(&e.original, 16)
+            {
+                self.color = v;
+            }
         }
     }
 
@@ -440,6 +616,15 @@ impl Widgets {
                 // 10s .. 120s in 5s steps
                 let steps = (frac * 22.).round() as u16;
                 self.settings.grace_secs = 10 + steps * 5;
+            }
+            BILL_WEIGHT_SLIDER => {
+                // 0% .. 100% in 5% steps
+                let steps = (frac * 20.).round() as u8;
+                let next = (steps * 5).min(100);
+                if next != self.billing.gemini_weight_pct {
+                    self.billing.gemini_weight_pct = next;
+                    self.billing_dirty = true;
+                }
             }
             _ => {}
         }
@@ -507,15 +692,121 @@ impl Widgets {
 
     fn activate(&mut self, id: u16, now: Instant) -> Action {
         match id {
-            SAVE => Action::Save,
-            HIDE => Action::Hide,
+            SAVE => {
+                self.commit_active_edit(false);
+                Action::Save
+            }
+            HIDE => {
+                self.commit_active_edit(false);
+                Action::Hide
+            }
             STARTUP => Action::ToggleStartup,
             REFRESH => {
                 self.notice = "Refreshing from Antigravity…".into();
                 Action::RefreshNow
             }
             COPY => Action::CopySummary,
+            BILL_COPY => {
+                self.commit_active_edit(false);
+                Action::CopyBill
+            }
             OPEN_DIR => Action::OpenFolder,
+            id if NAV_TAB.contains(&id) => {
+                self.commit_active_edit(false);
+                self.popup = None;
+                self.page = if id == NAV_TAB[0] {
+                    Page::Dashboard
+                } else {
+                    Page::Billing
+                };
+                Action::None
+            }
+            BILL_PRICE_INPUT | BILL_PAY_AMOUNT | BILL_PAY_NOTE => {
+                self.begin_edit_field(id);
+                Action::None
+            }
+            id if BILL_CURR.contains(&id) => {
+                let idx = BILL_CURR.iter().position(|&k| k == id).unwrap_or(0);
+                let next = Currency::ALL[idx];
+                if next != self.billing.currency {
+                    self.billing.currency = next;
+                    self.billing_dirty = true;
+                    self.notice = format!("Billing currency set to {}.", next.key());
+                }
+                Action::None
+            }
+            BILL_DAY_DOWN => {
+                let next = self.billing.billing_day.saturating_sub(1).max(1);
+                if next != self.billing.billing_day {
+                    self.billing.billing_day = next;
+                    let cur = BillingPeriod::for_ts(
+                        time_util::now_utc(),
+                        self.billing.billing_day,
+                        self.offset_secs,
+                    );
+                    self.bill_year = cur.year;
+                    self.bill_month = cur.month;
+                    self.billing_dirty = true;
+                }
+                Action::None
+            }
+            BILL_DAY_UP => {
+                let next = (self.billing.billing_day + 1).min(28);
+                if next != self.billing.billing_day {
+                    self.billing.billing_day = next;
+                    let cur = BillingPeriod::for_ts(
+                        time_util::now_utc(),
+                        self.billing.billing_day,
+                        self.offset_secs,
+                    );
+                    self.bill_year = cur.year;
+                    self.bill_month = cur.month;
+                    self.billing_dirty = true;
+                }
+                Action::None
+            }
+            BILL_DAY_VALUE => {
+                if self.billing.billing_day != 1 {
+                    self.billing.billing_day = 1;
+                    let cur = BillingPeriod::for_ts(
+                        time_util::now_utc(),
+                        self.billing.billing_day,
+                        self.offset_secs,
+                    );
+                    self.bill_year = cur.year;
+                    self.bill_month = cur.month;
+                    self.billing_dirty = true;
+                    self.notice = "Billing day reset to 1st of month.".into();
+                }
+                Action::None
+            }
+            BILL_MONTH_PREV => {
+                let (y, m) = billing::shift_ym(self.bill_year, self.bill_month, -1);
+                self.bill_year = y;
+                self.bill_month = m;
+                Action::None
+            }
+            BILL_MONTH_NEXT => {
+                let (y, m) = billing::shift_ym(self.bill_year, self.bill_month, 1);
+                self.bill_year = y;
+                self.bill_month = m;
+                Action::None
+            }
+            BILL_MONTH_LABEL => {
+                let cur = BillingPeriod::for_ts(
+                    time_util::now_utc(),
+                    self.billing.billing_day,
+                    self.offset_secs,
+                );
+                self.bill_year = cur.year;
+                self.bill_month = cur.month;
+                Action::None
+            }
+            BILL_PAY_ADD => {
+                self.commit_active_edit(false);
+                self.try_add_transfer();
+                Action::None
+            }
             RESET_STATS => {
                 if self.reset_armed(now) {
                     self.confirm_reset_until = None;
@@ -591,6 +882,7 @@ impl Widgets {
         self.chart_hover_x = None;
         self.weekly_hover_x = None;
         self.chat_sort_hover = None;
+        self.transfer_del_hover = None;
     }
 
     pub fn pointer(&mut self, layout: &Layout, x: f32, y: f32, down: bool, now: Instant) -> Action {
@@ -656,6 +948,8 @@ impl Widgets {
             })
             .map(|_| x);
         self.chat_sort_hover = rect(layout, CHATS_TABLE).and_then(|r| chat_column_at(r, x, y));
+        self.transfer_del_hover =
+            rect(layout, BILL_PAY_LIST).and_then(|r| self.transfer_delete_at(r, x, y));
 
         let hit = layout
             .controls
@@ -665,11 +959,29 @@ impl Widgets {
         self.hover = hit.map(|(id, _)| id);
 
         if just_pressed {
+            // Auto-commit any active inline text edit if user clicks outside that field.
+            if let Some(active_id) = self.edit.as_ref().map(|e| e.id)
+                && hit.map(|(id, _)| id) != Some(active_id)
+            {
+                self.commit_active_edit(false);
+            }
             self.focus = hit.map(|(id, _)| id);
             self.pressed = hit.map(|(id, _)| id);
             if let Some((id, r)) = hit {
                 if is_slider(id) {
                     self.update_slider(id, x, r);
+                } else if id == BILL_PRICE_INPUT || id == BILL_PAY_AMOUNT || id == BILL_PAY_NOTE {
+                    if self.edit.as_ref().map(|e| e.id) != Some(id) {
+                        self.begin_edit_field(id);
+                    }
+                } else if id == BILL_PAY_LIST
+                    && let Some(del_id) = self.transfer_delete_at(r, x, y)
+                {
+                    if self.billing.remove_transfer(del_id) {
+                        self.billing_dirty = true;
+                        self.transfer_del_hover = None;
+                        self.notice = "Removed Family transfer.".into();
+                    }
                 } else if id == POOLS_TABLE {
                     // Top two rows (after header) -> Gemini, bottom two -> Claude & GPT.
                     let rel_y = y - r.y as f32;
@@ -710,8 +1022,10 @@ impl Widgets {
             if let Some(pid) = pressed
                 && hit.is_some_and(|(id, _)| id == pid)
                 && !is_slider(pid)
+                && !is_text_field(pid)
                 && pid != POOLS_TABLE
                 && pid != CHATS_TABLE
+                && pid != BILL_PAY_LIST
             {
                 return self.activate(pid, now);
             }
@@ -723,7 +1037,22 @@ impl Widgets {
         let Some(e) = &mut self.edit else {
             return;
         };
-        if !(ch.is_ascii_hexdigit() || (ch == '#' && e.text.is_empty())) {
+        let (allowed, mapped, max_chars) = match e.id {
+            HEX => (
+                ch.is_ascii_hexdigit() || (ch == '#' && e.text.is_empty()),
+                ch.to_ascii_uppercase(),
+                7usize,
+            ),
+            BILL_PRICE_INPUT | BILL_PAY_AMOUNT => {
+                let c = if ch == ',' { '.' } else { ch };
+                let ok = c.is_ascii_digit()
+                    || (c == '.' && (e.select_all || !e.text.contains('.')));
+                (ok, c, 10usize)
+            }
+            BILL_PAY_NOTE => (!ch.is_control() && ch != '\t', ch, 32usize),
+            _ => return,
+        };
+        if !allowed {
             return;
         }
         if e.select_all {
@@ -731,28 +1060,53 @@ impl Widgets {
             e.cursor = 0;
             e.select_all = false;
         }
-        if e.text.len() < 7 {
-            let ch = ch.to_ascii_uppercase();
-            e.text.insert(e.cursor, ch);
-            e.cursor += 1;
+        if e.text.chars().count() < max_chars {
+            let pos = e.cursor.min(e.text.len());
+            e.text.insert(pos, mapped);
+            e.cursor = pos + mapped.len_utf8();
         }
     }
 
     pub fn paste(&mut self, text: &str) {
-        if self.edit.is_none() {
+        let Some(e) = &mut self.edit else {
             return;
-        }
-        let cleaned: String = text
-            .trim()
-            .trim_start_matches('#')
-            .chars()
-            .filter(|c| c.is_ascii_hexdigit())
-            .take(6)
-            .map(|c| c.to_ascii_uppercase())
-            .collect();
-        if let Some(e) = &mut self.edit
-            && !cleaned.is_empty()
-        {
+        };
+        let cleaned: String = match e.id {
+            HEX => text
+                .trim()
+                .trim_start_matches('#')
+                .chars()
+                .filter(|c| c.is_ascii_hexdigit())
+                .take(6)
+                .map(|c| c.to_ascii_uppercase())
+                .collect(),
+            BILL_PRICE_INPUT | BILL_PAY_AMOUNT => {
+                let mut seen_dot = false;
+                text.trim()
+                    .replace(',', ".")
+                    .chars()
+                    .filter(|&c| {
+                        if c.is_ascii_digit() {
+                            true
+                        } else if c == '.' && !seen_dot {
+                            seen_dot = true;
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .take(10)
+                    .collect()
+            }
+            BILL_PAY_NOTE => text
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control() && *c != '\t')
+                .take(32)
+                .collect(),
+            _ => return,
+        };
+        if !cleaned.is_empty() {
             e.text = cleaned;
             e.cursor = e.text.len();
             e.select_all = false;
@@ -768,13 +1122,26 @@ impl Widgets {
         now: Instant,
     ) -> Action {
         if let Some(e) = &mut self.edit {
+            let edit_id = e.id;
             match key {
                 Key::Escape => {
                     self.cancel_edit();
                     return Action::None;
                 }
                 Key::Enter => {
-                    self.apply_hex();
+                    if edit_id == HEX {
+                        self.apply_hex();
+                    } else {
+                        self.commit_active_edit(true);
+                    }
+                    return Action::None;
+                }
+                Key::Tab if edit_id == BILL_PAY_AMOUNT && !shift => {
+                    self.begin_edit_field(BILL_PAY_NOTE);
+                    return Action::None;
+                }
+                Key::Tab if edit_id == BILL_PAY_NOTE && shift => {
+                    self.begin_edit_field(BILL_PAY_AMOUNT);
                     return Action::None;
                 }
                 Key::A if ctrl => {
@@ -787,8 +1154,9 @@ impl Widgets {
                         e.cursor = 0;
                         e.select_all = false;
                     } else if e.cursor > 0 {
-                        e.cursor -= 1;
-                        e.text.remove(e.cursor);
+                        let prev = prev_char_boundary(&e.text, e.cursor);
+                        e.text.drain(prev..e.cursor);
+                        e.cursor = prev;
                     }
                     return Action::None;
                 }
@@ -798,18 +1166,19 @@ impl Widgets {
                         e.cursor = 0;
                         e.select_all = false;
                     } else if e.cursor < e.text.len() {
-                        e.text.remove(e.cursor);
+                        let next = next_char_boundary(&e.text, e.cursor);
+                        e.text.drain(e.cursor..next);
                     }
                     return Action::None;
                 }
                 Key::Left => {
                     e.select_all = false;
-                    e.cursor = e.cursor.saturating_sub(1);
+                    e.cursor = prev_char_boundary(&e.text, e.cursor);
                     return Action::None;
                 }
                 Key::Right => {
                     e.select_all = false;
-                    e.cursor = (e.cursor + 1).min(e.text.len());
+                    e.cursor = next_char_boundary(&e.text, e.cursor);
                     return Action::None;
                 }
                 Key::Home => {
@@ -889,6 +1258,14 @@ impl Widgets {
                         GRACE_SLIDER => {
                             self.settings.grace_secs =
                                 (self.settings.grace_secs as i32 + dir).clamp(10, 120) as u16;
+                        }
+                        BILL_WEIGHT_SLIDER => {
+                            let next = (self.billing.gemini_weight_pct as i32 + dir)
+                                .clamp(0, 100) as u8;
+                            if next != self.billing.gemini_weight_pct {
+                                self.billing.gemini_weight_pct = next;
+                                self.billing_dirty = true;
+                            }
                         }
                         SCALE_VALUE | SCALE_DOWN | SCALE_UP => {
                             self.step_ui_scale(if key == Key::Right { 1 } else { -1 });

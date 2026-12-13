@@ -55,7 +55,7 @@ pub fn parse_iso_utc(s: &str) -> Option<i64> {
 }
 
 /// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+pub fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let y = year - i64::from(month <= 2);
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400;
@@ -66,7 +66,7 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 }
 
 /// Inverse of `days_from_civil`: Unix days -> (year, month 1..=12, day 1..=31).
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
+pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719468;
     let era = if z >= 0 { z } else { z - 146096 } / 146097;
     let doe = z - era * 146097;
@@ -82,6 +82,22 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
+
+pub fn format_date_short(ts_utc: i64, offset_secs: i64) -> String {
+    let local = ts_utc + offset_secs;
+    let day_num = local.div_euclid(86400);
+    let (_, mon, day) = civil_from_days(day_num);
+    let mon_name = MONTHS.get((mon - 1) as usize).copied().unwrap_or("???");
+    format!("{mon_name} {day:02}")
+}
+
+pub fn format_month_label(year: i64, month: u32) -> String {
+    let mon_name = MONTHS
+        .get(month.saturating_sub(1) as usize)
+        .copied()
+        .unwrap_or("???");
+    format!("{mon_name} {year}")
+}
 
 pub fn format_local_hm(ts_utc: i64, offset_secs: i64) -> String {
     let local = ts_utc + offset_secs;

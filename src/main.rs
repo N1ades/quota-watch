@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod antigravity;
+mod billing;
 mod canvas;
 mod config;
 mod ids;

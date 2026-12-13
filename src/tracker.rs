@@ -1,4 +1,5 @@
 use crate::antigravity::{BucketId, PollResult, QuotaSample};
+use crate::billing::WeeklyCycleRecord;
 use crate::config::{ModelGroup, Settings, data_dir};
 use crate::local_logs::{ChatTelemetry, LocalLogTracker};
 use crate::time_util;
@@ -296,6 +297,7 @@ pub struct DashboardSnapshot {
     pub weekly_slices: [Vec<WeeklySlice>; 2],
     pub token_pricing: [TokenPricing; 2],
     pub chat_telemetry: ChatTelemetry,
+    pub completed_cycles: Vec<WeeklyCycleRecord>,
     pub timeline: Vec<TimelinePoint>,
     pub events: Vec<DropEvent>,
 }
@@ -312,6 +314,7 @@ impl DashboardSnapshot {
             weekly_slices: [Vec::new(), Vec::new()],
             token_pricing: [TokenPricing::default(); 2],
             chat_telemetry: ChatTelemetry::default(),
+            completed_cycles: Vec::new(),
             timeline: Vec::new(),
             events: Vec::new(),
         }
@@ -453,12 +456,14 @@ impl BucketTrack {
 
 pub struct QuotaTracker {
     history_path: Option<PathBuf>,
+    cycles_path: Option<PathBuf>,
     tracks: [BucketTrack; 4],
     weekly_slices: [Vec<WeeklySlice>; 2],
     slice_window_reset: [Option<i64>; 2],
     slice_boundary_closed: [bool; 2],
     token_pricing: [TokenPricing; 2],
     chat_telemetry: ChatTelemetry,
+    completed_cycles: Vec<WeeklyCycleRecord>,
     timeline: Vec<TimelinePoint>,
     events: Vec<DropEvent>,
     connected: bool,
@@ -476,14 +481,20 @@ impl QuotaTracker {
     }
 
     pub fn load_from(history_path: Option<PathBuf>) -> Self {
+        let cycles_path = history_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(|d| d.join("weekly_cycles.tsv"));
         let mut tracker = Self {
             history_path: history_path.clone(),
+            cycles_path: cycles_path.clone(),
             tracks: BucketId::ALL.map(BucketTrack::new),
             weekly_slices: [Vec::new(), Vec::new()],
             slice_window_reset: [None, None],
             slice_boundary_closed: [false, false],
             token_pricing: [TokenPricing::default(); 2],
             chat_telemetry: ChatTelemetry::default(),
+            completed_cycles: Vec::new(),
             timeline: Vec::new(),
             events: Vec::new(),
             connected: false,
@@ -493,12 +504,131 @@ impl QuotaTracker {
             updated_at: 0,
             pending_writes: Vec::new(),
         };
+        if let Some(cpath) = &cycles_path
+            && let Ok(raw) = fs::read_to_string(cpath)
+        {
+            tracker.load_completed_cycles(&raw);
+        }
+        let before_cycles = tracker.completed_cycles.len();
         if let Some(path) = history_path
             && let Ok(text) = fs::read_to_string(&path)
         {
             tracker.replay_history(&text, time_util::now_utc());
         }
+        if tracker.completed_cycles.len() != before_cycles {
+            tracker.save_completed_cycles();
+        }
         tracker
+    }
+
+    fn load_completed_cycles(&mut self, text: &str) {
+        for line in text.lines() {
+            let p: Vec<&str> = line.split('\t').collect();
+            if p.len() < 8 {
+                continue;
+            }
+            if let (
+                Some(bucket),
+                Ok(start_ts),
+                Ok(end_ts),
+                Ok(reset_ts),
+                Ok(you_pct),
+                Ok(family_pct),
+                Ok(prior_pct),
+                Ok(unused_pct),
+            ) = (
+                BucketId::from_key(p[0]),
+                p[1].parse::<i64>(),
+                p[2].parse::<i64>(),
+                p[3].parse::<i64>(),
+                p[4].parse::<f64>(),
+                p[5].parse::<f64>(),
+                p[6].parse::<f64>(),
+                p[7].parse::<f64>(),
+            ) && bucket.is_weekly()
+            {
+                self.upsert_completed_cycle(WeeklyCycleRecord {
+                    bucket,
+                    start_ts,
+                    end_ts,
+                    reset_ts,
+                    you_pct: you_pct.clamp(0.0, 100.0),
+                    family_pct: family_pct.clamp(0.0, 100.0),
+                    prior_pct: prior_pct.clamp(0.0, 100.0),
+                    unused_pct: unused_pct.clamp(0.0, 100.0),
+                    closed: true,
+                });
+            }
+        }
+    }
+
+    fn upsert_completed_cycle(&mut self, rec: WeeklyCycleRecord) {
+        let key = rec.dedup_key();
+        if let Some(slot) = self
+            .completed_cycles
+            .iter_mut()
+            .find(|c| c.dedup_key() == key)
+        {
+            *slot = rec;
+        } else {
+            self.completed_cycles.push(rec);
+        }
+    }
+
+    fn save_completed_cycles(&self) {
+        let Some(path) = &self.cycles_path else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let mut out = String::new();
+        for c in &self.completed_cycles {
+            out.push_str(&format!(
+                "{}\t{}\t{}\t{}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\n",
+                c.bucket.key(),
+                c.start_ts,
+                c.end_ts,
+                c.reset_ts,
+                c.you_pct,
+                c.family_pct,
+                c.prior_pct,
+                c.unused_pct,
+            ));
+        }
+        let tmp = path.with_extension("tmp");
+        if fs::write(&tmp, out).is_ok() {
+            let _ = fs::rename(&tmp, path);
+        }
+    }
+
+    fn archive_weekly_cycle(&mut self, bucket: BucketId, persist: bool) {
+        if !bucket.is_weekly() {
+            return;
+        }
+        let tr = &self.tracks[bucket.index()];
+        if !tr.snap.available {
+            return;
+        }
+        // Ignore empty idle gaps that had no active reset_ts (e.g., 100% idle bridge between resets).
+        let Some(reset_ts) = tr.snap.reset_ts else {
+            return;
+        };
+        let rec = WeeklyCycleRecord {
+            bucket,
+            start_ts: reset_ts - bucket.window_secs(),
+            end_ts: reset_ts,
+            reset_ts,
+            you_pct: tr.snap.you_pct.clamp(0.0, 100.0),
+            family_pct: tr.snap.family_pct.clamp(0.0, 100.0),
+            prior_pct: tr.snap.prior_pct.clamp(0.0, 100.0),
+            unused_pct: tr.min_rem_pct.clamp(0.0, 100.0),
+            closed: true,
+        };
+        self.upsert_completed_cycle(rec);
+        if persist {
+            self.save_completed_cycles();
+        }
     }
 
     fn weekly_group_idx(bucket: BucketId) -> usize {
@@ -721,6 +851,8 @@ impl QuotaTracker {
                     let tr = &mut self.tracks[bucket.index()];
 
                     if actor == Actor::Reset {
+                        self.archive_weekly_cycle(bucket, false);
+                        let tr = &mut self.tracks[bucket.index()];
                         tr.snap.available = true;
                         tr.snap.remaining_pct = rem;
                         tr.snap.reset_ts = reset_ts;
@@ -759,6 +891,8 @@ impl QuotaTracker {
                         (Some(old_r), Some(new_r)) if new_r > old_r + 120
                     );
                     if cycle_advanced {
+                        self.archive_weekly_cycle(bucket, false);
+                        let tr = &mut self.tracks[bucket.index()];
                         tr.snap.you_pct = 0.0;
                         tr.snap.family_pct = 0.0;
                         tr.snap.prior_pct = 0.0;
@@ -1032,6 +1166,7 @@ impl QuotaTracker {
         };
 
         if reset_advanced {
+            self.archive_weekly_cycle(bucket, true);
             self.tracks[idx].pending = None;
             let tr = &mut self.tracks[idx];
             tr.snap.remaining_pct = sample.remaining_pct;
@@ -1487,6 +1622,7 @@ impl QuotaTracker {
             weekly_slices: self.weekly_slices.clone(),
             token_pricing: self.token_pricing,
             chat_telemetry: self.chat_telemetry.clone(),
+            completed_cycles: self.completed_cycles.clone(),
             timeline: self.timeline.clone(),
             events: self.events.clone(),
         }
@@ -1803,6 +1939,30 @@ pub fn demo_snapshot(now: i64) -> DashboardSnapshot {
             TokenPricing::default(),
         ],
         chat_telemetry,
+        completed_cycles: vec![
+            WeeklyCycleRecord {
+                bucket: BucketId::GeminiWeekly,
+                start_ts: now - 9 * 86400,
+                end_ts: now - 2 * 86400,
+                reset_ts: now - 2 * 86400,
+                you_pct: 48.0,
+                family_pct: 22.0,
+                prior_pct: 0.0,
+                unused_pct: 30.0,
+                closed: true,
+            },
+            WeeklyCycleRecord {
+                bucket: BucketId::ThirdPartyWeekly,
+                start_ts: now - 10 * 86400,
+                end_ts: now - 3 * 86400,
+                reset_ts: now - 3 * 86400,
+                you_pct: 32.5,
+                family_pct: 30.7,
+                prior_pct: 0.0,
+                unused_pct: 36.8,
+                closed: true,
+            },
+        ],
         timeline,
         events,
     }

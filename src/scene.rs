@@ -1,8 +1,9 @@
 use crate::antigravity::BucketId;
+use crate::billing::{self, Currency, MonthBillingSummary};
 use crate::canvas::{Canvas, Font};
 use crate::config::{ChartMode, ChartRange, ChatSort, ModelGroup, UI_SCALE_MAX, UI_SCALE_MIN};
 use crate::ids::*;
-use crate::layout::{BoxRect, Layout};
+use crate::layout::{BoxRect, Layout, Page};
 use crate::theme::Theme;
 use crate::time_util;
 use crate::tracker::{
@@ -43,6 +44,7 @@ struct Paint {
     fg: u32,
     accent: u32,
     family: u32,
+    ok: u32,
     danger: u32,
     prior: u32,
     prior_stripe: u32,
@@ -66,6 +68,7 @@ impl From<Theme> for Paint {
             fg,
             accent,
             family,
+            ok: if light_panel { 0x16a34a } else { 0x4ade80 },
             danger: if light_panel { 0xc9363b } else { 0xe5484d },
             prior: mix(panel, fg, 0.24),
             prior_stripe: mix(panel, fg, 0.42),
@@ -175,7 +178,7 @@ fn border(w: &Widgets, id: u16, p: Paint) -> u32 {
 fn button(c: &mut Canvas, w: &Widgets, p: Paint, id: u16, r: BoxRect, text: &str, danger: bool) {
     let down = w.pressed == Some(id);
     let active = w.hover == Some(id);
-    let primary = id == SAVE;
+    let primary = id == SAVE || id == BILL_PAY_ADD;
     let fill = if primary {
         if down {
             mix(p.accent, p.panel, 0.19)
@@ -2060,6 +2063,405 @@ fn popup(c: &mut Canvas, p: Paint, w: &Widgets, l: &Layout) {
     }
 }
 
+fn text_input(
+    c: &mut Canvas,
+    w: &Widgets,
+    p: Paint,
+    id: u16,
+    r: BoxRect,
+    prefix: &str,
+    display_val: &str,
+    placeholder: &str,
+) {
+    let active_edit = w.edit.as_ref().filter(|e| e.id == id);
+    let editing = active_edit.is_some();
+    let stroke = if editing { p.accent } else { border(w, id, p) };
+    surface(c, r, if editing { p.panel } else { p.raised }, stroke);
+    let [x, y, width, h] = dims(r);
+    let mut tx = x + 10.;
+    if !prefix.is_empty() {
+        c.text(tx, y + (h - 12.) / 2., prefix, 12., Font::Regular, p.muted);
+        tx += c.text_width(prefix, 12., Font::Regular) + 8.;
+    }
+    let avail = (x + width - tx - 8.).max(16.);
+    let font_sz = 13.5;
+    let ty = y + (h - font_sz) / 2.;
+    if let Some(e) = active_edit {
+        let shown = clipped(c, &e.text, avail, font_sz, Font::Semibold);
+        if e.select_all && !e.text.is_empty() {
+            let sw = c.text_width(&shown, font_sz, Font::Semibold).min(avail);
+            c.fill_rect(tx - 1., y + 6., sw + 2., h - 12., mix(p.panel, p.accent, 0.34));
+        }
+        c.text(tx, ty, &shown, font_sz, Font::Semibold, p.fg);
+        let cursor_pos = e.cursor.min(e.text.len());
+        let caret_dx = c
+            .text_width(&e.text[..cursor_pos], font_sz, Font::Semibold)
+            .min(avail);
+        c.fill_rect(tx + caret_dx, y + 6., 1.5, h - 12., p.accent);
+    } else if display_val.is_empty() {
+        let ph = clipped(c, placeholder, avail, 13., Font::Regular);
+        c.text(tx, y + (h - 13.) / 2., &ph, 13., Font::Regular, p.muted);
+    } else {
+        let shown = clipped(c, display_val, avail, font_sz, Font::Semibold);
+        c.text(tx, ty, &shown, font_sz, Font::Semibold, p.fg);
+    }
+}
+
+fn billing_kpi_box(
+    c: &mut Canvas,
+    r: BoxRect,
+    w: &Widgets,
+    summary: &MonthBillingSummary,
+    offset_secs: i64,
+    p: Paint,
+) {
+    let [x, y, width, _] = dims(r);
+    let cur = w.billing.currency;
+    let col_w = width / 3.;
+    let total_plan = summary.monthly_price.max(0.0001);
+    let you_pct = (summary.you_total / total_plan * 100.).clamp(0., 100.);
+    let fam_pct = (summary.family_total / total_plan * 100.).clamp(0., 100.);
+
+    // 3-column hero KPI strip separated by clean 1px hairlines (no nested boxes)
+    let kpi_h = 56.;
+    c.line(x + col_w, y + 2., x + col_w, y + kpi_h - 2., 1., p.line);
+    c.line(x + col_w * 2., y + 2., x + col_w * 2., y + kpi_h - 2., 1., p.line);
+
+    // Col 1: YOU PAY
+    c.text(x, y + 2., "YOU PAY", 11., Font::Semibold, p.muted);
+    let you_str = cur.format(summary.you_total);
+    c.text(x, y + 18., &you_str, 18., Font::Semibold, p.fg);
+    let you_sub = format!("{you_pct:.1}% of plan");
+    c.text(x, y + 41., &you_sub, 11., Font::Regular, p.muted);
+
+    // Col 2: FAMILY PAYS
+    let c2x = x + col_w + 12.;
+    c.text(c2x, y + 2., "FAMILY PAYS", 11., Font::Semibold, p.muted);
+    let fam_str = cur.format(summary.family_total);
+    c.text(c2x, y + 18., &fam_str, 18., Font::Semibold, p.family);
+    let fam_sub = format!("{fam_pct:.1}% of plan");
+    c.text(c2x, y + 41., &fam_sub, 11., Font::Regular, p.muted);
+
+    // Col 3: MONTH BALANCE
+    let c3x = x + col_w * 2. + 12.;
+    c.text(c3x, y + 2., "MONTH BALANCE", 11., Font::Semibold, p.muted);
+    let (bal_str, bal_col, bal_sub) = if summary.month_balance > 0.005 {
+        (
+            format!("Owes {}", cur.format(summary.month_balance)),
+            p.family,
+            format!("Paid {}", cur.format(summary.family_paid_month)),
+        )
+    } else if summary.month_balance < -0.005 {
+        (
+            format!("+{} credit", cur.format(-summary.month_balance)),
+            p.ok,
+            format!("Paid {}", cur.format(summary.family_paid_month)),
+        )
+    } else {
+        (
+            "Settled".into(),
+            p.ok,
+            format!("Paid {}", cur.format(summary.family_paid_month)),
+        )
+    };
+    let bal_clipped = clipped(c, &bal_str, col_w - 14., 17., Font::Semibold);
+    c.text(c3x, y + 19., &bal_clipped, 17., Font::Semibold, bal_col);
+    c.text(c3x, y + 41., &bal_sub, 11., Font::Regular, p.muted);
+
+    // Stacked flat split bar (y + 66, h = 16): You usage | 1/2 Shared (You) | Family usage | 1/2 Shared (Fam)
+    let bar_y = y + 66.;
+    let bar_h = 16.;
+    c.fill_rect(x, bar_y, width, bar_h, p.raised);
+    if summary.monthly_price > 0.001 {
+        let shared_half = summary.half_unused_cost + summary.untracked_cost * 0.5;
+        let w_you_u = (summary.you_usage_cost / total_plan * width as f64) as f32;
+        let w_you_s = (shared_half / total_plan * width as f64) as f32;
+        let w_fam_u = (summary.family_usage_cost / total_plan * width as f64) as f32;
+        let w_fam_s = (width - w_you_u - w_you_s - w_fam_u).max(0.);
+
+        let mut cx = x;
+        if w_you_u > 0.5 {
+            c.fill_rect(cx, bar_y, w_you_u, bar_h, p.accent);
+            cx += w_you_u;
+        }
+        if w_you_s > 0.5 {
+            c.fill_hatched_rect(
+                cx,
+                bar_y,
+                w_you_s,
+                bar_h,
+                mix(p.panel, p.accent, 0.28),
+                mix(p.panel, p.accent, 0.52),
+            );
+            cx += w_you_s;
+        }
+        if w_fam_u > 0.5 {
+            c.fill_rect(cx, bar_y, w_fam_u, bar_h, p.family);
+            cx += w_fam_u;
+        }
+        if w_fam_s > 0.5 {
+            c.fill_hatched_rect(
+                cx,
+                bar_y,
+                w_fam_s,
+                bar_h,
+                mix(p.panel, p.family, 0.28),
+                mix(p.panel, p.family, 0.52),
+            );
+        }
+    }
+    c.stroke_rect(x + 0.5, bar_y + 0.5, width - 1., bar_h - 1., 1., p.edge);
+
+    // 3 breakdown lines below bar
+    let p_start = time_util::format_date_short(summary.period.start_ts, offset_secs);
+    let p_end = time_util::format_date_short(summary.period.end_ts, offset_secs);
+    let l1 = format!(
+        "Family: usage {}  +  ½ unused/prior {}  +  ½ rest {}",
+        cur.format(summary.family_usage_cost),
+        cur.format(summary.half_unused_cost),
+        cur.format(summary.untracked_cost * 0.5),
+    );
+    let l2 = format!(
+        "Period: {p_start} – {p_end}  ·  Tracked {} of {}",
+        cur.format(summary.tracked_cost),
+        cur.format(summary.monthly_price),
+    );
+    let (l3, l3_col) = if summary.all_time_balance > 0.005 {
+        (
+            format!(
+                "All-time balance: Family owes {} (paid {} total)",
+                cur.format(summary.all_time_balance),
+                cur.format(summary.all_time_family_paid),
+            ),
+            p.family,
+        )
+    } else if summary.all_time_balance < -0.005 {
+        (
+            format!(
+                "All-time balance: Family credit {} (paid {} total)",
+                cur.format(-summary.all_time_balance),
+                cur.format(summary.all_time_family_paid),
+            ),
+            p.ok,
+        )
+    } else {
+        (
+            format!(
+                "All-time balance: Settled (paid {} total)",
+                cur.format(summary.all_time_family_paid),
+            ),
+            p.ok,
+        )
+    };
+    line_text(c, BoxRect::new(r.x, r.y + 90, r.w, 18), &l1, 11.5, Font::Regular, p.fg, false);
+    line_text(c, BoxRect::new(r.x, r.y + 110, r.w, 18), &l2, 11.5, Font::Regular, p.muted, false);
+    line_text(c, BoxRect::new(r.x, r.y + 130, r.w, 18), &l3, 11.5, Font::Semibold, l3_col, false);
+}
+
+fn billing_cycles_table(
+    c: &mut Canvas,
+    r: BoxRect,
+    w: &Widgets,
+    summary: &MonthBillingSummary,
+    offset_secs: i64,
+    p: Paint,
+) {
+    let [x, y, width, height] = dims(r);
+    let cur = w.billing.currency;
+    let header_h = 22.;
+    c.line(x, y + header_h, x + width, y + header_h, 1., p.line);
+
+    let cols = [
+        ("POOL", 0.00f32, false),
+        ("DATES", 0.17, false),
+        ("YOU", 0.45, true),
+        ("FAM", 0.58, true),
+        ("LEFT", 0.71, true),
+        ("FAM $", 0.87, true),
+        ("STATE", 1.00, true),
+    ];
+    for &(label, frac, right) in &cols {
+        let cx = x + frac * width;
+        let dx = if right {
+            cx - c.text_width(label, 10.5, Font::Semibold)
+        } else {
+            cx
+        };
+        c.text(dx, y + 5., label, 10.5, Font::Semibold, p.muted);
+    }
+
+    if summary.rows.is_empty() {
+        line_text(
+            c,
+            BoxRect::new(r.x, r.y + 44, r.w, 24),
+            "No tracked weekly cycles overlap this billing month (split defaults to 50/50).",
+            12.5,
+            Font::Regular,
+            p.muted,
+            true,
+        );
+        return;
+    }
+
+    let row_h = 25.;
+    let max_rows = ((height - header_h) / row_h).floor().max(1.) as usize;
+    for (idx, row) in summary.rows.iter().take(max_rows).enumerate() {
+        let ry = y + header_h + idx as f32 * row_h;
+        if idx > 0 {
+            c.line(x, ry, x + width, ry, 1., p.line);
+        }
+        let ty = ry + 6.;
+        let pool_col = if row.bucket == BucketId::GeminiWeekly {
+            p.accent
+        } else {
+            p.fg
+        };
+        c.text(x, ty, row.bucket.short_label(), 12., Font::Semibold, pool_col);
+
+        let dates = format!(
+            "{}–{}",
+            time_util::format_date_short(row.start_ts, offset_secs),
+            time_util::format_date_short(row.end_ts, offset_secs),
+        );
+        c.text(x + 0.17 * width, ty, &dates, 12., Font::Regular, p.muted);
+
+        let y_s = format!("{:.0}%", row.you_pct);
+        c.text(
+            x + 0.45 * width - c.text_width(&y_s, 12., Font::Regular),
+            ty,
+            &y_s,
+            12.,
+            Font::Regular,
+            p.fg,
+        );
+
+        let f_s = format!("{:.0}%", row.family_pct);
+        c.text(
+            x + 0.58 * width - c.text_width(&f_s, 12., Font::Semibold),
+            ty,
+            &f_s,
+            12.,
+            Font::Semibold,
+            if row.family_pct >= 0.5 { p.family } else { p.muted },
+        );
+
+        let u_s = format!("{:.0}%", row.unused_pct + row.prior_pct);
+        c.text(
+            x + 0.71 * width - c.text_width(&u_s, 12., Font::Regular),
+            ty,
+            &u_s,
+            12.,
+            Font::Regular,
+            p.muted,
+        );
+
+        let cost_s = cur.format(row.family_cost);
+        c.text(
+            x + 0.87 * width - c.text_width(&cost_s, 12., Font::Semibold),
+            ty,
+            &cost_s,
+            12.,
+            Font::Semibold,
+            p.family,
+        );
+
+        let (tag, tag_bg, tag_fg) = if row.closed {
+            ("LOCK", p.raised, p.muted)
+        } else {
+            ("LIVE", mix(p.panel, p.accent, 0.24), p.accent)
+        };
+        let bw = 38.;
+        let bx = x + width - bw;
+        c.fill_rect(bx, ry + 4., bw, 17., tag_bg);
+        c.stroke_rect(bx + 0.5, ry + 4.5, bw - 1., 16., 1., if row.closed { p.line } else { p.accent });
+        let tw = c.text_width(tag, 10., Font::Semibold);
+        c.text(bx + (bw - tw) / 2., ry + 7., tag, 10., Font::Semibold, tag_fg);
+    }
+}
+
+fn billing_transfers_list(
+    c: &mut Canvas,
+    r: BoxRect,
+    w: &Widgets,
+    offset_secs: i64,
+    p: Paint,
+) {
+    let [x, y, width, height] = dims(r);
+    let cur = w.billing.currency;
+    let header_h = 22.;
+    c.line(x, y + header_h, x + width, y + header_h, 1., p.line);
+
+    c.text(x, y + 5., "DATE", 10.5, Font::Semibold, p.muted);
+    c.text(x + 62., y + 5., "NOTE", 10.5, Font::Semibold, p.muted);
+    let amt_lbl = "AMOUNT";
+    c.text(
+        x + width - 34. - c.text_width(amt_lbl, 10.5, Font::Semibold),
+        y + 5.,
+        amt_lbl,
+        10.5,
+        Font::Semibold,
+        p.muted,
+    );
+
+    let list = w.month_transfers();
+    if list.is_empty() {
+        let empty = format!(
+            "No transfers recorded for {} yet.",
+            time_util::format_month_label(w.bill_year, w.bill_month)
+        );
+        line_text(
+            c,
+            BoxRect::new(r.x, r.y + 44, r.w, 24),
+            &empty,
+            12.5,
+            Font::Regular,
+            p.muted,
+            true,
+        );
+        return;
+    }
+
+    let row_h = 26.;
+    let max_rows = ((height - header_h) / row_h).floor().max(1.) as usize;
+    for (idx, tr) in list.iter().take(max_rows).enumerate() {
+        let ry = y + header_h + idx as f32 * row_h;
+        if idx > 0 {
+            c.line(x, ry, x + width, ry, 1., p.line);
+        }
+        let ty = ry + 6.;
+        let dt = time_util::format_date_short(tr.ts, offset_secs);
+        c.text(x, ty, &dt, 12., Font::Regular, p.muted);
+
+        let amt_s = cur.format(tr.amount);
+        let amt_w = c.text_width(&amt_s, 12.5, Font::Semibold);
+        let amt_x = x + width - 34. - amt_w;
+        c.text(amt_x, ty, &amt_s, 12.5, Font::Semibold, p.family);
+
+        let note_avail = (amt_x - (x + 62.) - 10.).max(20.);
+        let note_txt = if tr.note.is_empty() { "Transfer" } else { tr.note.as_str() };
+        let shown = clipped(c, note_txt, note_avail, 12., Font::Regular);
+        c.text(
+            x + 62.,
+            ty,
+            &shown,
+            12.,
+            Font::Regular,
+            if tr.note.is_empty() { p.muted } else { p.fg },
+        );
+
+        // Crisp [ x ] remove icon on right
+        let hovered = w.transfer_del_hover == Some(tr.id);
+        let bx = x + width - 24.;
+        let by = ry + 4.;
+        if hovered {
+            c.fill_rect(bx, by, 20., 18., p.danger);
+        }
+        let xcol = if hovered { 0xffffff } else { p.muted };
+        c.line(bx + 6., by + 5., bx + 14., by + 13., 1.4, xcol);
+        c.line(bx + 14., by + 5., bx + 6., by + 13., 1.4, xcol);
+    }
+}
+
 pub fn render(
     c: &mut Canvas,
     l: &Layout,
@@ -2078,6 +2480,17 @@ pub fn render(
     }
 
     let [b_5h, b_wk] = BucketId::for_group(w.settings.group);
+    let bill_summary = if w.page == Page::Billing {
+        Some(billing::compute_month_summary(
+            &w.billing,
+            snap,
+            w.bill_year,
+            w.bill_month,
+            offset_secs,
+        ))
+    } else {
+        None
+    };
 
     for &(id, r) in &l.controls {
         let [x, y, width, height] = dims(r);
@@ -2101,6 +2514,169 @@ pub fn render(
             ),
             SCALE_DOWN | SCALE_VALUE | SCALE_UP => scale_segment(c, w, p, id, r),
             THEME => dropdown(c, w, p, id, r, w.settings.theme.name()),
+            id if NAV_TAB.contains(&id) => {
+                let target = if id == NAV_TAB[0] {
+                    Page::Dashboard
+                } else {
+                    Page::Billing
+                };
+                let label = match target {
+                    Page::Dashboard => "Dashboard",
+                    Page::Billing => "Billing",
+                };
+                toggle(c, w, p, id, r, label, Some(w.page == target));
+            }
+            BILL_PLAN_HEAD => line_text(c, r, "Plan & settings", 18., Font::Semibold, p.fg, false),
+            BILL_PRICE_INPUT => {
+                let val = format!("{:.2}", w.billing.monthly_price);
+                let prefix = format!("Monthly ({})", w.billing.currency.symbol());
+                text_input(c, w, p, id, r, &prefix, &val, "20.00");
+            }
+            id if BILL_CURR.contains(&id) => {
+                let idx = BILL_CURR.iter().position(|&k| k == id).unwrap_or(0);
+                let cur = Currency::ALL[idx];
+                toggle(
+                    c,
+                    w,
+                    p,
+                    id,
+                    r,
+                    cur.symbol(),
+                    Some(w.billing.currency == cur),
+                );
+            }
+            BILL_DAY_DOWN => button(c, w, p, id, r, "−", false),
+            BILL_DAY_UP => button(c, w, p, id, r, "+", false),
+            BILL_DAY_VALUE => {
+                let lbl = format!("Billing day · {}", w.billing.billing_day);
+                button(c, w, p, id, r, &lbl, false);
+            }
+            BILL_WEIGHT_SLIDER => {
+                let g = w.billing.gemini_weight_pct.min(100);
+                let tp = 100 - g;
+                let val = format!("Gem {g}% · 3P {tp}%");
+                slider(c, w, p, id, r, "Pool split", &val, g as f32 / 100.);
+            }
+            BILL_PLAN_NOTE => {
+                line_text(
+                    c,
+                    BoxRect::new(r.x, r.y + 4, r.w, 16),
+                    "Split rule: You pay You · Family pays Family",
+                    11.5,
+                    Font::Semibold,
+                    p.fg,
+                    false,
+                );
+                line_text(
+                    c,
+                    BoxRect::new(r.x, r.y + 24, r.w, 16),
+                    "Unused quota before weekly reset & untracked days split 50/50.",
+                    11.,
+                    Font::Regular,
+                    p.muted,
+                    false,
+                );
+                line_text(
+                    c,
+                    BoxRect::new(r.x, r.y + 42, r.w, 16),
+                    "Saved in billing.ini · independent of Reset stats.",
+                    11.,
+                    Font::Regular,
+                    p.muted,
+                    false,
+                );
+            }
+            BILL_SUMMARY_HEAD => {
+                line_text(c, r, "Monthly split", 18., Font::Semibold, p.fg, false);
+            }
+            BILL_MONTH_PREV => button(c, w, p, id, r, "←", false),
+            BILL_MONTH_NEXT => button(c, w, p, id, r, "→", false),
+            BILL_MONTH_LABEL => {
+                let lbl = time_util::format_month_label(w.bill_year, w.bill_month);
+                button(c, w, p, id, r, &lbl, false);
+            }
+            BILL_KPI_BOX => {
+                if let Some(summary) = &bill_summary {
+                    billing_kpi_box(c, r, w, summary, offset_secs, p);
+                }
+            }
+            BILL_COPY => button(c, w, p, id, r, "Copy split summary", false),
+            BILL_PAY_HEAD => {
+                line_text(c, r, "Family transfers", 18., Font::Semibold, p.fg, false);
+                if let Some(summary) = &bill_summary {
+                    let right_lbl = format!(
+                        "Paid {}",
+                        w.billing.currency.format(summary.family_paid_month)
+                    );
+                    let rw = c.text_width(&right_lbl, 12.5, Font::Semibold);
+                    c.text(
+                        x + width - rw,
+                        y + (height - 12.5) / 2.,
+                        &right_lbl,
+                        12.5,
+                        Font::Semibold,
+                        p.family,
+                    );
+                }
+            }
+            BILL_PAY_AMOUNT => {
+                text_input(
+                    c,
+                    w,
+                    p,
+                    id,
+                    r,
+                    w.billing.currency.symbol(),
+                    &w.pay_amount_draft,
+                    "Amount",
+                );
+            }
+            BILL_PAY_NOTE => {
+                text_input(c, w, p, id, r, "", &w.pay_note_draft, "Note (optional)");
+            }
+            BILL_PAY_ADD => button(c, w, p, id, r, "+ Add", false),
+            BILL_PAY_LIST => billing_transfers_list(c, r, w, offset_secs, p),
+            BILL_PAY_FOOTER => line_text(
+                c,
+                r,
+                "Press Enter to log transfer · Click × to remove · Auto-saved",
+                11.,
+                Font::Regular,
+                p.muted,
+                false,
+            ),
+            BILL_CYCLES_HEAD => {
+                line_text(c, r, "Weekly cycles", 18., Font::Semibold, p.fg, false);
+                if let Some(summary) = &bill_summary {
+                    let meta = format!(
+                        "{} locked · {} live",
+                        summary.closed_count, summary.live_count
+                    );
+                    let mw = c.text_width(&meta, 12., Font::Regular);
+                    c.text(
+                        x + width - mw,
+                        y + (height - 12.) / 2.,
+                        &meta,
+                        12.,
+                        Font::Regular,
+                        p.muted,
+                    );
+                }
+            }
+            BILL_CYCLES_TABLE => {
+                if let Some(summary) = &bill_summary {
+                    billing_cycles_table(c, r, w, summary, offset_secs, p);
+                }
+            }
+            BILL_CYCLES_NOTE => line_text(
+                c,
+                r,
+                "Cycles lock on weekly reset · archived in weekly_cycles.tsv",
+                11.,
+                Font::Regular,
+                p.muted,
+                false,
+            ),
             SPLIT_HEAD => {
                 line_text(c, r, "Quota split", 18., Font::Semibold, p.fg, false);
                 let mut right = x + width;
@@ -2358,25 +2934,31 @@ mod tests {
         let now = 1_796_620_000i64;
         let offset = 3 * 3600;
         let snap = crate::tracker::demo_snapshot(now);
-        for (name, width, theme_idx, ui_scale, range, mode, menu) in [
-            ("dark-wide", 960, 0, 100u16, ChartRange::Week, ChartMode::Quota, None),
-            ("dark-context", 960, 0, 100, ChartRange::FiveHours, ChartMode::Context, None),
-            ("ocean-wide", 960, 4, 100, ChartRange::FiveHours, ChartMode::Quota, None),
-            ("violet-theme-menu", 960, 2, 100, ChartRange::Day, ChartMode::Quota, Some(Menu::Theme)),
-            ("dark-scale-menu", 960, 0, 125, ChartRange::Week, ChartMode::Quota, Some(Menu::Scale)),
-            ("light-compact", 520, 1, 100, ChartRange::Week, ChartMode::Context, None),
-            ("rose-wide", 960, 3, 80, ChartRange::FiveHours, ChartMode::Quota, None),
+        for (name, width, theme_idx, ui_scale, range, mode, page, menu) in [
+            ("dark-wide", 960, 0, 100u16, ChartRange::Week, ChartMode::Quota, Page::Dashboard, None),
+            ("dark-context", 960, 0, 100, ChartRange::FiveHours, ChartMode::Context, Page::Dashboard, None),
+            ("dark-billing", 960, 0, 100, ChartRange::Week, ChartMode::Quota, Page::Billing, None),
+            ("rose-billing", 960, 3, 100, ChartRange::Week, ChartMode::Quota, Page::Billing, None),
+            ("light-billing-compact", 520, 1, 100, ChartRange::Week, ChartMode::Quota, Page::Billing, None),
+            ("ocean-wide", 960, 4, 100, ChartRange::FiveHours, ChartMode::Quota, Page::Dashboard, None),
+            ("violet-theme-menu", 960, 2, 100, ChartRange::Day, ChartMode::Quota, Page::Dashboard, Some(Menu::Theme)),
+            ("dark-scale-menu", 960, 0, 125, ChartRange::Week, ChartMode::Quota, Page::Dashboard, Some(Menu::Scale)),
+            ("light-compact", 520, 1, 100, ChartRange::Week, ChartMode::Context, Page::Dashboard, None),
+            ("rose-wide", 960, 3, 80, ChartRange::FiveHours, ChartMode::Quota, Page::Dashboard, None),
         ] {
             let mut s = Settings::default();
             s.theme.index = theme_idx;
             s.ui_scale = ui_scale;
             s.range = range;
             s.chart_mode = mode;
-            let mut w = Widgets::new(s);
+            let mut billing = billing::BillingStore::default();
+            billing.add_transfer(2026, 12, now - 3600, 6.50, "SBP");
+            let mut w = Widgets::with_billing(s, billing, now, offset);
+            w.page = page;
             w.startup = Startup::Enabled(theme_idx % 2 == 0);
             w.popup = menu;
             w.notice = "Tracking live · Family spend subtracted automatically.".into();
-            let l = arrange(width);
+            let l = arrange(width, page);
             w.set_view(0., l.viewport_height as f32);
             let scale = s.ui_scale_factor();
             let px_w = (width as f32 * scale).ceil() as u32;

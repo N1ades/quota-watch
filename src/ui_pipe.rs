@@ -1,4 +1,5 @@
 use crate::antigravity::BucketId;
+use crate::billing::WeeklyCycleRecord;
 use crate::config::Settings;
 use crate::runtime::Collector;
 use crate::local_logs::{CacheMissEvent, ChatSummary, ContextSample};
@@ -126,6 +127,19 @@ fn encode_snapshot(snap: &DashboardSnapshot, startup_changed: bool) -> String {
         s.push_str(&format!(
             "M\t{}\t{}\t{}\t{}\n",
             m.ts, m.fresh_tokens, m.cache_tokens, safe_title
+        ));
+    }
+    for cyc in &snap.completed_cycles {
+        s.push_str(&format!(
+            "Y\t{}\t{}\t{}\t{}\t{:.5}\t{:.5}\t{:.5}\t{:.5}\n",
+            cyc.bucket.index(),
+            cyc.start_ts,
+            cyc.end_ts,
+            cyc.reset_ts,
+            cyc.you_pct,
+            cyc.family_pct,
+            cyc.prior_pct,
+            cyc.unused_pct,
         ));
     }
     let start_p = snap.timeline.len().saturating_sub(1200);
@@ -306,6 +320,39 @@ fn decode_snapshot(raw: &str) -> io::Result<(DashboardSnapshot, bool)> {
                         chat_title: p[4].to_owned(),
                         fresh_tokens,
                         cache_tokens,
+                    });
+                }
+            }
+            Some("Y") if p.len() >= 9 => {
+                if let (
+                    Some(bucket),
+                    Ok(start_ts),
+                    Ok(end_ts),
+                    Ok(reset_ts),
+                    Ok(you_pct),
+                    Ok(family_pct),
+                    Ok(prior_pct),
+                    Ok(unused_pct),
+                ) = (
+                    p[1].parse::<usize>().ok().and_then(BucketId::from_index),
+                    p[2].parse::<i64>(),
+                    p[3].parse::<i64>(),
+                    p[4].parse::<i64>(),
+                    p[5].parse::<f64>(),
+                    p[6].parse::<f64>(),
+                    p[7].parse::<f64>(),
+                    p[8].parse::<f64>(),
+                ) {
+                    snap.completed_cycles.push(WeeklyCycleRecord {
+                        bucket,
+                        start_ts,
+                        end_ts,
+                        reset_ts,
+                        you_pct,
+                        family_pct,
+                        prior_pct,
+                        unused_pct,
+                        closed: true,
                     });
                 }
             }
@@ -503,6 +550,7 @@ mod tests {
         assert_eq!(decoded.chat_telemetry.chats.len(), demo.chat_telemetry.chats.len());
         assert_eq!(decoded.chat_telemetry.ctx_points.len(), demo.chat_telemetry.ctx_points.len());
         assert_eq!(decoded.chat_telemetry.miss_events.len(), demo.chat_telemetry.miss_events.len());
+        assert_eq!(decoded.completed_cycles.len(), demo.completed_cycles.len());
         assert!((decoded.token_pricing[0].pct_per_1m_wk - demo.token_pricing[0].pct_per_1m_wk).abs() < 1e-4);
         for i in 0..4 {
             assert!((decoded.buckets[i].remaining_pct - demo.buckets[i].remaining_pct).abs() < 1e-3);

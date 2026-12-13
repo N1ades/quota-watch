@@ -184,7 +184,7 @@ pub fn run(settings: Settings, bridge: &mut WindowClient<impl Read, impl Write>)
     let offset_secs = startup::local_utc_offset_secs();
     let dpi = crate::tray::window_scale(std::ptr::null_mut()).clamp(0.5, 4.);
     let eff = (dpi * settings.ui_scale_factor()).clamp(0.5, 4.);
-    let initial_layout = layout::arrange(INITIAL_WIDTH as i32);
+    let initial_layout = layout::arrange(INITIAL_WIDTH as i32, layout::Page::Dashboard);
     let (work_w, work_h) = crate::tray::primary_work_area();
     let initial = (
         ((INITIAL_WIDTH as f32 * eff).ceil() as u32)
@@ -214,11 +214,17 @@ pub fn run(settings: Settings, bridge: &mut WindowClient<impl Read, impl Write>)
     let input = keyboard.events.clone();
     window.set_input_callback(Box::new(keyboard));
 
-    let mut model = Widgets::new(settings);
+    let mut model = Widgets::with_billing(
+        settings,
+        crate::billing::BillingStore::load(),
+        time_util::now_utc(),
+        offset_secs,
+    );
     startup_task.request(&mut model, None);
     let mut base_logical = (INITIAL_WIDTH as i32, initial_layout.viewport_height);
     let mut ignore_resize_until: Option<Instant> = None;
     let mut layout = initial_layout;
+    let mut layout_page = model.page;
     let mut scroll = 0i32;
     let mut was_active = window.is_active();
     let mut previous_point = None;
@@ -265,8 +271,12 @@ pub fn run(settings: Settings, bridge: &mut WindowClient<impl Read, impl Write>)
                 base_logical = (logical_width, logical_height);
             }
         }
-        if layout.viewport_width != logical_width {
-            layout = layout::arrange(logical_width);
+        if layout.viewport_width != logical_width || layout_page != model.page {
+            layout = layout::arrange(logical_width, model.page);
+            if layout_page != model.page {
+                layout_page = model.page;
+                scroll = 0;
+            }
             dirty = true;
         }
         let max_scroll = (layout.viewport_height - logical_height).max(0);
@@ -367,6 +377,7 @@ pub fn run(settings: Settings, bridge: &mut WindowClient<impl Read, impl Write>)
                 model.chart_hover_x,
                 model.weekly_hover_x,
                 model.chat_sort_hover,
+                model.transfer_del_hover,
             );
             if let Some((x, y)) = pointer {
                 action = model.pointer(&layout, x, y, left, now);
@@ -381,6 +392,7 @@ pub fn run(settings: Settings, bridge: &mut WindowClient<impl Read, impl Write>)
                         model.chart_hover_x,
                         model.weekly_hover_x,
                         model.chat_sort_hover,
+                        model.transfer_del_hover,
                     );
         }
         previous_point = pointer;
@@ -456,18 +468,26 @@ pub fn run(settings: Settings, bridge: &mut WindowClient<impl Read, impl Write>)
         }
 
         match action {
-            Action::Save => match model.settings.save() {
-                Ok(()) => {
-                    model.notice = "Settings saved.".into();
-                    dirty = true;
+            Action::Save => {
+                let b_res = model.billing.save();
+                model.billing_dirty = false;
+                match (model.settings.save(), b_res) {
+                    (Ok(()), Ok(())) => {
+                        model.notice = "Settings and billing saved.".into();
+                        dirty = true;
+                    }
+                    (Err(e), _) | (_, Err(e)) => {
+                        model.notice = format!("Could not save settings. {e}");
+                        dirty = true;
+                    }
                 }
-                Err(e) => {
-                    model.notice = format!("Could not save settings. {e}");
-                    dirty = true;
-                }
-            },
+            }
             Action::Hide => {
                 let _ = model.settings.save();
+                if model.billing_dirty {
+                    let _ = model.billing.save();
+                    model.billing_dirty = false;
+                }
                 return Ok(());
             }
             Action::ToggleStartup => {
@@ -497,6 +517,21 @@ pub fn run(settings: Settings, bridge: &mut WindowClient<impl Read, impl Write>)
                 }
                 dirty = true;
             }
+            Action::CopyBill => {
+                let summary = crate::billing::compute_month_summary(
+                    &model.billing,
+                    &snapshot,
+                    model.bill_year,
+                    model.bill_month,
+                    offset_secs,
+                );
+                let text = summary.format_receipt(&model.billing, offset_secs);
+                match arboard::Clipboard::new().and_then(|mut c| c.set_text(text)) {
+                    Ok(()) => model.notice = "Copied monthly split receipt to clipboard.".into(),
+                    Err(e) => model.notice = format!("Clipboard error: {e}"),
+                }
+                dirty = true;
+            }
             Action::OpenFolder => {
                 if let Ok(dir) = data_dir() {
                     let _ = std::fs::create_dir_all(&dir);
@@ -508,6 +543,12 @@ pub fn run(settings: Settings, bridge: &mut WindowClient<impl Read, impl Write>)
                 dirty = true;
             }
             Action::None => {}
+        }
+
+        if model.billing_dirty {
+            let _ = model.billing.save();
+            model.billing_dirty = false;
+            dirty = true;
         }
 
         if applied != model.settings {
