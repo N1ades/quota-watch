@@ -523,9 +523,10 @@ pub fn run(settings: Settings, bridge: &mut WindowClient<impl Read, impl Write>)
                     &snapshot,
                     model.bill_year,
                     model.bill_month,
+                    now_utc,
                     offset_secs,
                 );
-                let text = summary.format_receipt(&model.billing, offset_secs);
+                let text = summary.format_receipt(&model.billing, model.bill_scope, offset_secs);
                 match arboard::Clipboard::new().and_then(|mut c| c.set_text(text)) {
                     Ok(()) => model.notice = "Copied monthly split receipt to clipboard.".into(),
                     Err(e) => model.notice = format!("Clipboard error: {e}"),

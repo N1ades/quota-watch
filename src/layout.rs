@@ -142,7 +142,7 @@ impl Layout {
     }
 
     fn bill_plan_panel(&mut self, x: i32, y: i32, width: i32) -> i32 {
-        let panel = BoxRect::new(x, y, width, 252);
+        let panel = BoxRect::new(x, y, width, 286);
         self.panels.push(panel);
         let left = x + INSET;
         let inner = width - 2 * INSET;
@@ -158,24 +158,24 @@ impl Layout {
         }
         // Row 2: monthly billing day stepper [ - | Day 1 | + ]
         let step_w = 32;
-        self.add(BILL_DAY_DOWN, left, y + 90, step_w, CONTROL_HEIGHT);
+        self.add(BILL_DAY_DOWN, left, y + 92, step_w, CONTROL_HEIGHT);
         self.add(
             BILL_DAY_VALUE,
             left + step_w + 4,
-            y + 90,
+            y + 92,
             inner - step_w * 2 - 8,
             CONTROL_HEIGHT,
         );
-        self.add(BILL_DAY_UP, right - step_w, y + 90, step_w, CONTROL_HEIGHT);
+        self.add(BILL_DAY_UP, right - step_w, y + 92, step_w, CONTROL_HEIGHT);
         // Row 3: pool weight slider (Gemini % vs Claude/GPT %)
-        self.add(BILL_WEIGHT_SLIDER, left, y + 132, inner, CONTROL_HEIGHT);
+        self.add(BILL_WEIGHT_SLIDER, left, y + 136, inner, CONTROL_HEIGHT);
         // Rule summary footer
-        self.add(BILL_PLAN_NOTE, left, y + 174, inner, 64);
+        self.add(BILL_PLAN_NOTE, left, y + 180, inner, 92);
         panel.bottom()
     }
 
     fn bill_summary_panel(&mut self, x: i32, y: i32, width: i32) -> i32 {
-        let panel = BoxRect::new(x, y, width, 252);
+        let panel = BoxRect::new(x, y, width, 286);
         self.panels.push(panel);
         let left = x + INSET;
         let inner = width - 2 * INSET;
@@ -194,8 +194,12 @@ impl Layout {
         self.add(BILL_MONTH_PREV, nav_x, y + 12, nav_btn, 28);
         self.add(BILL_MONTH_LABEL, nav_x + nav_btn + 4, y + 12, lbl_w, 28);
         self.add(BILL_MONTH_NEXT, right - nav_btn, y + 12, nav_btn, 28);
-        self.add(BILL_KPI_BOX, left, y + 48, inner, 152);
-        self.add(BILL_COPY, left, y + 208, inner, CONTROL_HEIGHT);
+        // Scope toggle: To date (no future days) | Full month
+        let split = (inner - 6) / 2;
+        self.add(BILL_SCOPE[0], left, y + 48, split, 26);
+        self.add(BILL_SCOPE[1], left + split + 6, y + 48, inner - split - 6, 26);
+        self.add(BILL_KPI_BOX, left, y + 84, inner, 150);
+        self.add(BILL_COPY, left, y + 242, inner, CONTROL_HEIGHT);
         panel.bottom()
     }
 

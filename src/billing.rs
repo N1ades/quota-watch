@@ -336,6 +336,13 @@ pub fn shift_ym(year: i64, month: u32, delta_months: i32) -> (i64, u32) {
     (y, m)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BillingScope {
+    #[default]
+    ToDate,
+    FullMonth,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CycleBillingRow {
     pub bucket: BucketId,
@@ -352,15 +359,24 @@ pub struct CycleBillingRow {
     pub family_usage_cost: f64,
     pub half_unused_cost: f64,
     pub family_cost: f64,
+    /// Accrued up to `now` (excludes future days that have not occurred yet).
+    pub elapsed_days: f64,
+    pub to_date_cost: f64,
+    pub to_date_you_cost: f64,
+    pub to_date_half_unused_cost: f64,
+    pub to_date_family_cost: f64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MonthBillingSummary {
     pub period: BillingPeriod,
+    pub now_utc: i64,
+    pub elapsed_end_ts: i64,
     pub monthly_price: f64,
     pub rows: Vec<CycleBillingRow>,
     pub closed_count: usize,
     pub live_count: usize,
+    // Full-month totals (tracked + remaining/untracked days split 50/50)
     pub tracked_cost: f64,
     pub untracked_cost: f64,
     pub you_usage_cost: f64,
@@ -368,11 +384,21 @@ pub struct MonthBillingSummary {
     pub half_unused_cost: f64,
     pub you_total: f64,
     pub family_total: f64,
+    // To-date totals (strictly excluding future days after `now_utc`)
+    pub elapsed_plan_cost: f64,
+    pub to_date_total_cost: f64,
+    pub to_date_past_untracked_cost: f64,
+    pub to_date_half_unused_cost: f64,
+    pub to_date_you_total: f64,
+    pub to_date_family_total: f64,
+    pub future_excluded_cost: f64,
+    // Transfers & balances
     pub family_paid_month: f64,
-    pub month_balance: f64,
-    pub all_time_family_due: f64,
+    pub month_balance_full: f64,
+    pub month_balance_to_date: f64,
     pub all_time_family_paid: f64,
-    pub all_time_balance: f64,
+    pub all_time_balance_full: f64,
+    pub all_time_balance_to_date: f64,
 }
 
 /// Combines archived completed weekly cycles with the currently active live weekly buckets.
@@ -410,27 +436,44 @@ pub fn collect_cycles(snap: &DashboardSnapshot) -> Vec<WeeklyCycleRecord> {
     out
 }
 
+struct PeriodCalc {
+    rows: Vec<CycleBillingRow>,
+    closed_count: usize,
+    live_count: usize,
+    max_pool_days: f64,
+    tracked_cost: f64,
+    untracked_cost: f64,
+    you_usage_cost: f64,
+    family_usage_cost: f64,
+    half_unused_cost: f64,
+    you_total: f64,
+    family_total: f64,
+    elapsed_end_ts: i64,
+    elapsed_plan_cost: f64,
+    to_date_total_cost: f64,
+    to_date_past_untracked_cost: f64,
+    to_date_half_unused_cost: f64,
+    to_date_you_total: f64,
+    to_date_family_total: f64,
+    future_excluded_cost: f64,
+}
+
 fn compute_single_period(
     store: &BillingStore,
     cycles: &[WeeklyCycleRecord],
     period: BillingPeriod,
-) -> (
-    Vec<CycleBillingRow>,
-    usize,
-    usize,
-    f64,
-    f64,
-    f64,
-    f64,
-    f64,
-    f64,
-    f64,
-) {
+    now_utc: i64,
+) -> PeriodCalc {
     let period_secs = period.duration_secs() as f64;
+    let elapsed_end_ts = now_utc.clamp(period.start_ts, period.end_ts);
+    let elapsed_secs = (elapsed_end_ts - period.start_ts).max(0) as f64;
+    let elapsed_plan_cost = store.monthly_price * (elapsed_secs / period_secs);
+
     let mut rows = Vec::new();
     let mut closed_count = 0usize;
     let mut live_count = 0usize;
     let mut pool_covered_secs = [0.0f64; 2];
+    let mut pool_covered_elapsed_secs = [0.0f64; 2];
 
     for c in cycles {
         let weight = store.pool_weight(c.bucket);
@@ -452,19 +495,46 @@ fn compute_single_period(
         }
         pool_covered_secs[pool_idx] += overlap_secs;
 
+        let el_start = c.start_ts.max(period.start_ts);
+        let el_end = c.end_ts.min(elapsed_end_ts);
+        let raw_el_overlap = (el_end - el_start).max(0) as f64;
+        let avail_el_secs = (elapsed_secs - pool_covered_elapsed_secs[pool_idx]).max(0.0);
+        let el_overlap_secs = raw_el_overlap.min(avail_el_secs).min(overlap_secs);
+        pool_covered_elapsed_secs[pool_idx] += el_overlap_secs;
+
         let pool_monthly = store.monthly_price * weight;
         let cycle_cost = pool_monthly * (overlap_secs / period_secs);
         let total_pct = (c.you_pct + c.family_pct + c.prior_pct + c.unused_pct).max(0.0001);
         let norm = 100.0 / total_pct;
         let y_pct = c.you_pct * norm;
         let f_pct = c.family_pct * norm;
-        let shared_pct = (c.unused_pct + c.prior_pct) * norm;
+        let p_pct = c.prior_pct * norm;
+        let u_pct = c.unused_pct * norm;
+        let shared_pct = u_pct + p_pct;
 
+        // Full-month cycle split
         let you_usage = cycle_cost * (y_pct / 100.0);
         let fam_usage = cycle_cost * (f_pct / 100.0);
         let half_unused = cycle_cost * (shared_pct / 200.0);
         let you_cost = you_usage + half_unused;
         let family_cost = fam_usage + half_unused;
+
+        // To-date cycle split (excludes future unelapsed days of active live weeks)
+        let (to_date_you_cost, to_date_half_unused_cost, to_date_family_cost) =
+            if c.closed || elapsed_end_ts >= overlap_end {
+                (you_cost, half_unused, family_cost)
+            } else if el_overlap_secs <= 0.0 {
+                (0.0, 0.0, 0.0)
+            } else {
+                // Quota already consumed is owed immediately; only the elapsed portion of the
+                // cycle beyond what was already consumed counts as elapsed unused (split 50/50).
+                let el_frac = (el_overlap_secs / overlap_secs).clamp(0.0, 1.0);
+                let used_frac = ((y_pct + f_pct + p_pct) / 100.0).clamp(0.0, 1.0);
+                let elapsed_unused_frac = (el_frac - used_frac).max(0.0);
+                let td_half = cycle_cost * ((p_pct / 100.0 + elapsed_unused_frac) * 0.5);
+                (you_usage + td_half, td_half, fam_usage + td_half)
+            };
+        let to_date_cost = to_date_you_cost + to_date_family_cost;
 
         if c.closed {
             closed_count += 1;
@@ -478,14 +548,19 @@ fn compute_single_period(
             closed: c.closed,
             you_pct: y_pct,
             family_pct: f_pct,
-            prior_pct: c.prior_pct * norm,
-            unused_pct: c.unused_pct * norm,
+            prior_pct: p_pct,
+            unused_pct: u_pct,
             overlap_days: overlap_secs / 86400.0,
             cycle_cost,
             you_cost,
             family_usage_cost: fam_usage,
             half_unused_cost: half_unused,
             family_cost,
+            elapsed_days: el_overlap_secs / 86400.0,
+            to_date_cost,
+            to_date_you_cost,
+            to_date_half_unused_cost,
+            to_date_family_cost,
         });
     }
 
@@ -495,6 +570,7 @@ fn compute_single_period(
             .then_with(|| a.bucket.index().cmp(&b.bucket.index()))
     });
 
+    // Full-month aggregates
     let tracked_cost: f64 = rows.iter().map(|r| r.cycle_cost).sum();
     let untracked_cost = (store.monthly_price - tracked_cost).max(0.0);
     let you_usage_cost: f64 = rows.iter().map(|r| r.you_cost - r.half_unused_cost).sum();
@@ -503,10 +579,29 @@ fn compute_single_period(
     let you_total = you_usage_cost + half_unused_cost + untracked_cost * 0.5;
     let family_total = family_usage_cost + half_unused_cost + untracked_cost * 0.5;
 
-    (
+    // To-date aggregates (strictly past untracked time per pool + elapsed/consumed live cycles)
+    let gem_w = store.pool_weight(BucketId::GeminiWeekly);
+    let tp_w = store.pool_weight(BucketId::ThirdPartyWeekly);
+    let past_untracked_gem =
+        store.monthly_price * gem_w * ((elapsed_secs - pool_covered_elapsed_secs[0]).max(0.0) / period_secs);
+    let past_untracked_tp =
+        store.monthly_price * tp_w * ((elapsed_secs - pool_covered_elapsed_secs[1]).max(0.0) / period_secs);
+    let to_date_past_untracked_cost = (past_untracked_gem + past_untracked_tp).max(0.0);
+
+    let to_date_half_unused_cost: f64 = rows.iter().map(|r| r.to_date_half_unused_cost).sum();
+    let to_date_you_cycles: f64 = rows.iter().map(|r| r.to_date_you_cost).sum();
+    let to_date_fam_cycles: f64 = rows.iter().map(|r| r.to_date_family_cost).sum();
+    let to_date_you_total = to_date_you_cycles + to_date_past_untracked_cost * 0.5;
+    let to_date_family_total = to_date_fam_cycles + to_date_past_untracked_cost * 0.5;
+    let to_date_total_cost = to_date_you_total + to_date_family_total;
+    let future_excluded_cost = (store.monthly_price - to_date_total_cost).max(0.0);
+    let max_pool_days = pool_covered_secs[0].max(pool_covered_secs[1]) / 86400.0;
+
+    PeriodCalc {
         rows,
         closed_count,
         live_count,
+        max_pool_days,
         tracked_cost,
         untracked_cost,
         you_usage_cost,
@@ -514,7 +609,15 @@ fn compute_single_period(
         half_unused_cost,
         you_total,
         family_total,
-    )
+        elapsed_end_ts,
+        elapsed_plan_cost,
+        to_date_total_cost,
+        to_date_past_untracked_cost,
+        to_date_half_unused_cost,
+        to_date_you_total,
+        to_date_family_total,
+        future_excluded_cost,
+    }
 }
 
 pub fn compute_month_summary(
@@ -522,22 +625,12 @@ pub fn compute_month_summary(
     snap: &DashboardSnapshot,
     year: i64,
     month: u32,
+    now_utc: i64,
     offset_secs: i64,
 ) -> MonthBillingSummary {
     let cycles = collect_cycles(snap);
     let period = BillingPeriod::from_ym(year, month, store.billing_day, offset_secs);
-    let (
-        rows,
-        closed_count,
-        live_count,
-        tracked_cost,
-        untracked_cost,
-        you_usage_cost,
-        family_usage_cost,
-        half_unused_cost,
-        you_total,
-        family_total,
-    ) = compute_single_period(store, &cycles, period);
+    let calc = compute_single_period(store, &cycles, period, now_utc);
 
     let family_paid_month: f64 = store
         .transfers
@@ -545,7 +638,8 @@ pub fn compute_month_summary(
         .filter(|t| t.period_year == year && t.period_month == month)
         .map(|t| t.amount)
         .sum();
-    let month_balance = family_total - family_paid_month;
+    let month_balance_full = calc.family_total - family_paid_month;
+    let month_balance_to_date = calc.to_date_family_total - family_paid_month;
 
     // Collect every distinct billing month touched by either tracked cycles or transfers.
     let mut months: BTreeSet<(i64, u32)> = BTreeSet::new();
@@ -560,95 +654,120 @@ pub fn compute_month_summary(
         months.insert((p_end.year, p_end.month));
     }
 
-    let mut all_time_family_due = 0.0;
+    let mut all_time_due_full = 0.0;
+    let mut all_time_due_to_date = 0.0;
     for &(my, mm) in &months {
         let p = BillingPeriod::from_ym(my, mm, store.billing_day, offset_secs);
-        let (m_rows, _, _, m_tracked, _, _, _, _, _, m_fam) =
-            compute_single_period(store, &cycles, p);
+        let mc = compute_single_period(store, &cycles, p, now_utc);
         let has_transfer = store
             .transfers
             .iter()
             .any(|t| t.period_year == my && t.period_month == mm);
         let is_selected = my == year && mm == month;
-        let tracked_days: f64 = m_rows.iter().map(|r| r.overlap_days).sum();
         // Avoid inventing a full untracked past/future month just because a single week
         // straddled a month boundary by a couple of days with zero transfers.
-        if is_selected || has_transfer || tracked_days >= 10.0 || m_tracked >= store.monthly_price * 0.35 {
-            all_time_family_due += m_fam;
+        if is_selected || has_transfer || mc.max_pool_days >= 10.0 || mc.tracked_cost >= store.monthly_price * 0.35 {
+            all_time_due_full += mc.family_total;
+            if p.start_ts < now_utc || has_transfer {
+                all_time_due_to_date += mc.to_date_family_total;
+            }
         }
     }
     let all_time_family_paid: f64 = store.transfers.iter().map(|t| t.amount).sum();
-    let all_time_balance = all_time_family_due - all_time_family_paid;
 
     MonthBillingSummary {
         period,
+        now_utc,
+        elapsed_end_ts: calc.elapsed_end_ts,
         monthly_price: store.monthly_price,
-        rows,
-        closed_count,
-        live_count,
-        tracked_cost,
-        untracked_cost,
-        you_usage_cost,
-        family_usage_cost,
-        half_unused_cost,
-        you_total,
-        family_total,
+        rows: calc.rows,
+        closed_count: calc.closed_count,
+        live_count: calc.live_count,
+        tracked_cost: calc.tracked_cost,
+        untracked_cost: calc.untracked_cost,
+        you_usage_cost: calc.you_usage_cost,
+        family_usage_cost: calc.family_usage_cost,
+        half_unused_cost: calc.half_unused_cost,
+        you_total: calc.you_total,
+        family_total: calc.family_total,
+        elapsed_plan_cost: calc.elapsed_plan_cost,
+        to_date_total_cost: calc.to_date_total_cost,
+        to_date_past_untracked_cost: calc.to_date_past_untracked_cost,
+        to_date_half_unused_cost: calc.to_date_half_unused_cost,
+        to_date_you_total: calc.to_date_you_total,
+        to_date_family_total: calc.to_date_family_total,
+        future_excluded_cost: calc.future_excluded_cost,
         family_paid_month,
-        month_balance,
-        all_time_family_due,
+        month_balance_full,
+        month_balance_to_date,
         all_time_family_paid,
-        all_time_balance,
+        all_time_balance_full: all_time_due_full - all_time_family_paid,
+        all_time_balance_to_date: all_time_due_to_date - all_time_family_paid,
     }
 }
 
 impl MonthBillingSummary {
-    pub fn format_receipt(&self, store: &BillingStore, offset_secs: i64) -> String {
+    pub fn format_receipt(&self, store: &BillingStore, scope: BillingScope, offset_secs: i64) -> String {
         let cur = store.currency;
         let label = time_util::format_month_label(self.period.year, self.period.month);
         let p_start = time_util::format_date_short(self.period.start_ts, offset_secs);
         let p_end = time_util::format_date_short(self.period.end_ts, offset_secs);
+        let el_end = time_util::format_date_short(self.elapsed_end_ts, offset_secs);
         let mut out = format!(
             "Antigravity Subscription Split — {label} ({p_start}–{p_end})\n\
              Plan: {} / mo (Gemini {}% · Claude/GPT {}%)\n\
-             - You pay:    {}\n\
-             - Family:     {} (usage {} + ½ unused/prior {} + ½ untracked {})\n\
-             - Transferred: {}\n",
+             \n\
+             To date ({p_start}–{el_end}, future days excluded):\n\
+             - You so far:    {}\n\
+             - Family so far: {} (usage {} + ½ unused/prior {} + ½ past untracked {})\n\
+             - Transferred:   {}\n",
             cur.format(self.monthly_price),
             store.gemini_weight_pct,
             100u8.saturating_sub(store.gemini_weight_pct),
-            cur.format(self.you_total),
-            cur.format(self.family_total),
+            cur.format(self.to_date_you_total),
+            cur.format(self.to_date_family_total),
             cur.format(self.family_usage_cost),
-            cur.format(self.half_unused_cost),
-            cur.format(self.untracked_cost * 0.5),
+            cur.format(self.to_date_half_unused_cost),
+            cur.format(self.to_date_past_untracked_cost * 0.5),
             cur.format(self.family_paid_month),
         );
-        if self.month_balance > 0.005 {
-            out.push_str(&format!(
-                "- Month balance: Family owes {}\n",
-                cur.format(self.month_balance)
-            ));
-        } else if self.month_balance < -0.005 {
-            out.push_str(&format!(
-                "- Month balance: Family credit {}\n",
-                cur.format(-self.month_balance)
-            ));
+        let bal = match scope {
+            BillingScope::ToDate => self.month_balance_to_date,
+            BillingScope::FullMonth => self.month_balance_full,
+        };
+        let bal_tag = match scope {
+            BillingScope::ToDate => "Due so far",
+            BillingScope::FullMonth => "Full month balance",
+        };
+        if bal > 0.005 {
+            out.push_str(&format!("- {bal_tag}: Family owes {}\n", cur.format(bal)));
+        } else if bal < -0.005 {
+            out.push_str(&format!("- {bal_tag}: Family credit {}\n", cur.format(-bal)));
         } else {
-            out.push_str("- Month balance: Settled\n");
+            out.push_str(&format!("- {bal_tag}: Settled\n"));
         }
+        out.push_str(&format!(
+            "\nFull month ({p_start}–{p_end}): You {} · Family {}\n",
+            cur.format(self.you_total),
+            cur.format(self.family_total),
+        ));
         if !self.rows.is_empty() {
             out.push_str("\nWeekly cycles:\n");
             for r in &self.rows {
                 let s = time_util::format_date_short(r.start_ts, offset_secs);
                 let e = time_util::format_date_short(r.end_ts, offset_secs);
                 let tag = if r.closed { "locked" } else { "live" };
+                let fam_amt = match scope {
+                    BillingScope::ToDate => r.to_date_family_cost,
+                    BillingScope::FullMonth => r.family_cost,
+                };
                 out.push_str(&format!(
-                    "- {:<7} {s}–{e} [{tag}] You {:4.1}% | Fam {:4.1}% | Unused {:4.1}% -> Fam {}\n",
+                    "- {:<7} {s}–{e} [{tag}] You {:4.1}% | Fam {:4.1}% | 50/50 {:4.1}% -> Fam {}\n",
                     r.bucket.short_label(),
                     r.you_pct,
                     r.family_pct,
-                    r.unused_pct,
-                    cur.format(r.family_cost),
+                    r.unused_pct + r.prior_pct,
+                    cur.format(fam_amt),
                 ));
             }
         }
@@ -670,6 +789,7 @@ mod tests {
             ..BillingStore::default()
         };
         let dec1 = time_util::parse_iso_utc("2026-12-01T00:00:00Z").unwrap();
+        let jan1 = time_util::parse_iso_utc("2027-01-01T00:00:00Z").unwrap();
         let mut snap = DashboardSnapshot::disconnected("ok");
         // Full 7-day Gemini week: You 60%, Family 20%, Unused 20% -> You share 70%, Family share 30%.
         snap.completed_cycles.push(WeeklyCycleRecord {
@@ -697,11 +817,14 @@ mod tests {
         });
 
         store.add_transfer(2026, 12, dec1 + 3 * 86400, 5.0, "SBP");
-        let summary = compute_month_summary(&store, &snap, 2026, 12, 0);
+        let summary = compute_month_summary(&store, &snap, 2026, 12, jan1, 0);
 
-        // Exact conservation: You + Family == monthly_price ($20.00)
+        // Exact conservation at month end: ToDate == FullMonth == $20.00
         assert!((summary.you_total + summary.family_total - 20.0).abs() < 1e-6);
-        // Gemini week cost = $10 * 7/31 = $2.25806; Family share = 30% -> $0.67742
+        assert!((summary.to_date_you_total - summary.you_total).abs() < 1e-6);
+        assert!((summary.to_date_family_total - summary.family_total).abs() < 1e-6);
+        assert!(summary.future_excluded_cost.abs() < 1e-6);
+
         let gem_row = summary
             .rows
             .iter()
@@ -712,7 +835,6 @@ mod tests {
         assert!((gem_row.family_cost - expected_week_cost * 0.30).abs() < 1e-5);
         assert!((gem_row.you_cost - expected_week_cost * 0.70).abs() < 1e-5);
 
-        // 3P week (100% unused) splits 50/50
         let tp_row = summary
             .rows
             .iter()
@@ -720,9 +842,55 @@ mod tests {
             .unwrap();
         assert!((tp_row.family_cost - tp_row.you_cost).abs() < 1e-6);
 
-        // Transfer subtracts from balance
         assert!((summary.family_paid_month - 5.0).abs() < 1e-6);
-        assert!((summary.month_balance - (summary.family_total - 5.0)).abs() < 1e-6);
+        assert!((summary.month_balance_full - (summary.family_total - 5.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn to_date_excludes_future_days_and_future_unused_live_week() {
+        let store = BillingStore {
+            monthly_price: 200.0,
+            currency: Currency::Usd,
+            billing_day: 1,
+            gemini_weight_pct: 50,
+            ..BillingStore::default()
+        };
+        let dec1 = time_util::parse_iso_utc("2026-12-01T00:00:00Z").unwrap();
+        let dec8 = dec1 + 7 * 86400; // Exactly 7 days into 31-day December ($45.16 elapsed)
+        let mut snap = DashboardSnapshot::disconnected("ok");
+        // Live 3P week Dec 07..Dec 14 (1 day elapsed = 14.29% of week), You already burned 25%, Family 0%:
+        snap.buckets[BucketId::ThirdPartyWeekly.index()] = crate::tracker::BucketSnapshot {
+            bucket: BucketId::ThirdPartyWeekly,
+            available: true,
+            remaining_pct: 75.0,
+            reset_ts: Some(dec1 + 13 * 86400),
+            you_pct: 25.0,
+            family_pct: 0.0,
+            prior_pct: 0.0,
+            local_turns: 10,
+            local_tokens: 100_000,
+            calibrated: false,
+            last_sample_ts: dec8,
+            recent_burn_pct_per_hr: 0.0,
+            recent_burn_weight: 0.0,
+        };
+
+        let s = compute_month_summary(&store, &snap, 2026, 12, dec8, 0);
+        let tp_row = s
+            .rows
+            .iter()
+            .find(|r| r.bucket == BucketId::ThirdPartyWeekly)
+            .unwrap();
+        // Since You already burned 25% (> 14.3% elapsed) and Family burned 0%, Family owes $0.00 so far on that live week!
+        assert!(tp_row.to_date_family_cost.abs() < 1e-6);
+        assert!((tp_row.to_date_you_cost - (100.0 * 7.0 / 31.0 * 0.25)).abs() < 1e-4);
+        // Future 24 days (Dec 08..Jan 01) must be excluded from to_date_total_cost!
+        assert!(s.to_date_total_cost < 55.0);
+        assert!(s.future_excluded_cost > 145.0);
+        // Future month (Jan 2027) while today is Dec 08 must show $0.00 due so far!
+        let jan = compute_month_summary(&store, &snap, 2027, 1, dec8, 0);
+        assert!(jan.to_date_family_total.abs() < 1e-6);
+        assert!(jan.to_date_you_total.abs() < 1e-6);
     }
 
     #[test]

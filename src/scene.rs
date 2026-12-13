@@ -1,5 +1,5 @@
 use crate::antigravity::BucketId;
-use crate::billing::{self, Currency, MonthBillingSummary};
+use crate::billing::{self, BillingScope, Currency, MonthBillingSummary};
 use crate::canvas::{Canvas, Font};
 use crate::config::{ChartMode, ChartRange, ChatSort, ModelGroup, UI_SCALE_MAX, UI_SCALE_MIN};
 use crate::ids::*;
@@ -2118,42 +2118,98 @@ fn billing_kpi_box(
     let [x, y, width, _] = dims(r);
     let cur = w.billing.currency;
     let col_w = width / 3.;
+    let to_date = w.bill_scope == BillingScope::ToDate;
     let total_plan = summary.monthly_price.max(0.0001);
-    let you_pct = (summary.you_total / total_plan * 100.).clamp(0., 100.);
-    let fam_pct = (summary.family_total / total_plan * 100.).clamp(0., 100.);
+
+    let (you_val, fam_val, bal_val, all_bal_val, denom) = if to_date {
+        (
+            summary.to_date_you_total,
+            summary.to_date_family_total,
+            summary.month_balance_to_date,
+            summary.all_time_balance_to_date,
+            summary.to_date_total_cost.max(0.0001),
+        )
+    } else {
+        (
+            summary.you_total,
+            summary.family_total,
+            summary.month_balance_full,
+            summary.all_time_balance_full,
+            total_plan,
+        )
+    };
+    let you_pct = if you_val + fam_val > 0.001 {
+        (you_val / denom * 100.).clamp(0., 100.)
+    } else {
+        0.0
+    };
+    let fam_pct = if you_val + fam_val > 0.001 {
+        (fam_val / denom * 100.).clamp(0., 100.)
+    } else {
+        0.0
+    };
 
     // 3-column hero KPI strip separated by clean 1px hairlines (no nested boxes)
     let kpi_h = 56.;
     c.line(x + col_w, y + 2., x + col_w, y + kpi_h - 2., 1., p.line);
     c.line(x + col_w * 2., y + 2., x + col_w * 2., y + kpi_h - 2., 1., p.line);
 
-    // Col 1: YOU PAY
-    c.text(x, y + 2., "YOU PAY", 11., Font::Semibold, p.muted);
-    let you_str = cur.format(summary.you_total);
+    // Col 1: YOU PAY / YOU SO FAR
+    c.text(
+        x,
+        y + 2.,
+        if to_date { "YOU SO FAR" } else { "YOU PAY" },
+        11.,
+        Font::Semibold,
+        p.muted,
+    );
+    let you_str = cur.format(you_val);
     c.text(x, y + 18., &you_str, 18., Font::Semibold, p.fg);
-    let you_sub = format!("{you_pct:.1}% of plan");
+    let you_sub = if to_date {
+        format!("{you_pct:.1}% of accrued")
+    } else {
+        format!("{you_pct:.1}% of plan")
+    };
     c.text(x, y + 41., &you_sub, 11., Font::Regular, p.muted);
 
-    // Col 2: FAMILY PAYS
+    // Col 2: FAMILY PAYS / FAMILY SO FAR
     let c2x = x + col_w + 12.;
-    c.text(c2x, y + 2., "FAMILY PAYS", 11., Font::Semibold, p.muted);
-    let fam_str = cur.format(summary.family_total);
+    c.text(
+        c2x,
+        y + 2.,
+        if to_date { "FAMILY SO FAR" } else { "FAMILY PAYS" },
+        11.,
+        Font::Semibold,
+        p.muted,
+    );
+    let fam_str = cur.format(fam_val);
     c.text(c2x, y + 18., &fam_str, 18., Font::Semibold, p.family);
-    let fam_sub = format!("{fam_pct:.1}% of plan");
+    let fam_sub = if to_date {
+        format!("{fam_pct:.1}% of accrued")
+    } else {
+        format!("{fam_pct:.1}% of plan")
+    };
     c.text(c2x, y + 41., &fam_sub, 11., Font::Regular, p.muted);
 
-    // Col 3: MONTH BALANCE
+    // Col 3: BALANCE
     let c3x = x + col_w * 2. + 12.;
-    c.text(c3x, y + 2., "MONTH BALANCE", 11., Font::Semibold, p.muted);
-    let (bal_str, bal_col, bal_sub) = if summary.month_balance > 0.005 {
+    c.text(
+        c3x,
+        y + 2.,
+        if to_date { "DUE SO FAR" } else { "MONTH BALANCE" },
+        11.,
+        Font::Semibold,
+        p.muted,
+    );
+    let (bal_str, bal_col, bal_sub) = if bal_val > 0.005 {
         (
-            format!("Owes {}", cur.format(summary.month_balance)),
+            format!("Owes {}", cur.format(bal_val)),
             p.family,
             format!("Paid {}", cur.format(summary.family_paid_month)),
         )
-    } else if summary.month_balance < -0.005 {
+    } else if bal_val < -0.005 {
         (
-            format!("+{} credit", cur.format(-summary.month_balance)),
+            format!("+{} credit", cur.format(-bal_val)),
             p.ok,
             format!("Paid {}", cur.format(summary.family_paid_month)),
         )
@@ -2168,42 +2224,59 @@ fn billing_kpi_box(
     c.text(c3x, y + 19., &bal_clipped, 17., Font::Semibold, bal_col);
     c.text(c3x, y + 41., &bal_sub, 11., Font::Regular, p.muted);
 
-    // Stacked flat split bar (y + 66, h = 16): You usage | 1/2 Shared (You) | Family usage | 1/2 Shared (Fam)
+    // Stacked flat split bar scaled against full monthly plan:
+    // In To-date mode, future unelapsed portion stays empty on the right so progress is visible.
     let bar_y = y + 66.;
     let bar_h = 16.;
     c.fill_rect(x, bar_y, width, bar_h, p.raised);
     if summary.monthly_price > 0.001 {
-        let shared_half = summary.half_unused_cost + summary.untracked_cost * 0.5;
-        let w_you_u = (summary.you_usage_cost / total_plan * width as f64) as f32;
-        let w_you_s = (shared_half / total_plan * width as f64) as f32;
-        let w_fam_u = (summary.family_usage_cost / total_plan * width as f64) as f32;
-        let w_fam_s = (width - w_you_u - w_you_s - w_fam_u).max(0.);
+        let (you_u, you_s, fam_u, fam_s) = if to_date {
+            let sh = summary.to_date_half_unused_cost + summary.to_date_past_untracked_cost * 0.5;
+            (
+                (summary.to_date_you_total - sh).max(0.0),
+                sh,
+                (summary.to_date_family_total - sh).max(0.0),
+                sh,
+            )
+        } else {
+            let sh = summary.half_unused_cost + summary.untracked_cost * 0.5;
+            (summary.you_usage_cost, sh, summary.family_usage_cost, sh)
+        };
+        let w_you_u = (you_u / total_plan * width as f64) as f32;
+        let w_you_s = (you_s / total_plan * width as f64) as f32;
+        let w_fam_u = (fam_u / total_plan * width as f64) as f32;
+        let w_fam_s = (fam_s / total_plan * width as f64) as f32;
 
         let mut cx = x;
-        if w_you_u > 0.5 {
-            c.fill_rect(cx, bar_y, w_you_u, bar_h, p.accent);
-            cx += w_you_u;
+        let cap_w = |cur_x: f32, seg: f32| seg.min((x + width - cur_x).max(0.));
+        let s1 = cap_w(cx, w_you_u);
+        if s1 > 0.5 {
+            c.fill_rect(cx, bar_y, s1, bar_h, p.accent);
+            cx += s1;
         }
-        if w_you_s > 0.5 {
+        let s2 = cap_w(cx, w_you_s);
+        if s2 > 0.5 {
             c.fill_hatched_rect(
                 cx,
                 bar_y,
-                w_you_s,
+                s2,
                 bar_h,
                 mix(p.panel, p.accent, 0.28),
                 mix(p.panel, p.accent, 0.52),
             );
-            cx += w_you_s;
+            cx += s2;
         }
-        if w_fam_u > 0.5 {
-            c.fill_rect(cx, bar_y, w_fam_u, bar_h, p.family);
-            cx += w_fam_u;
+        let s3 = cap_w(cx, w_fam_u);
+        if s3 > 0.5 {
+            c.fill_rect(cx, bar_y, s3, bar_h, p.family);
+            cx += s3;
         }
-        if w_fam_s > 0.5 {
+        let s4 = cap_w(cx, w_fam_s);
+        if s4 > 0.5 {
             c.fill_hatched_rect(
                 cx,
                 bar_y,
-                w_fam_s,
+                s4,
                 bar_h,
                 mix(p.panel, p.family, 0.28),
                 mix(p.panel, p.family, 0.52),
@@ -2215,31 +2288,53 @@ fn billing_kpi_box(
     // 3 breakdown lines below bar
     let p_start = time_util::format_date_short(summary.period.start_ts, offset_secs);
     let p_end = time_util::format_date_short(summary.period.end_ts, offset_secs);
-    let l1 = format!(
-        "Family: usage {}  +  ½ unused/prior {}  +  ½ rest {}",
-        cur.format(summary.family_usage_cost),
-        cur.format(summary.half_unused_cost),
-        cur.format(summary.untracked_cost * 0.5),
-    );
-    let l2 = format!(
-        "Period: {p_start} – {p_end}  ·  Tracked {} of {}",
-        cur.format(summary.tracked_cost),
-        cur.format(summary.monthly_price),
-    );
-    let (l3, l3_col) = if summary.all_time_balance > 0.005 {
+    let el_end = time_util::format_date_short(summary.elapsed_end_ts, offset_secs);
+    let (l1, l2) = if to_date {
         (
             format!(
-                "All-time balance: Family owes {} (paid {} total)",
-                cur.format(summary.all_time_balance),
+                "Family so far: usage {} + ½ unused/prior {} + ½ past {}",
+                cur.format((summary.to_date_family_total - summary.to_date_half_unused_cost - summary.to_date_past_untracked_cost * 0.5).max(0.0)),
+                cur.format(summary.to_date_half_unused_cost),
+                cur.format(summary.to_date_past_untracked_cost * 0.5),
+            ),
+            format!(
+                "Accrued ({p_start}–{el_end}): {} of {} · Future {} excluded",
+                cur.format(summary.to_date_total_cost),
+                cur.format(summary.monthly_price),
+                cur.format(summary.future_excluded_cost),
+            ),
+        )
+    } else {
+        (
+            format!(
+                "Family: usage {} + ½ unused/prior {} + ½ rest {}",
+                cur.format(summary.family_usage_cost),
+                cur.format(summary.half_unused_cost),
+                cur.format(summary.untracked_cost * 0.5),
+            ),
+            format!(
+                "Period: {p_start}–{p_end} · Accrued so far: Fam {} ({} of {})",
+                cur.format(summary.to_date_family_total),
+                cur.format(summary.to_date_total_cost),
+                cur.format(summary.monthly_price),
+            ),
+        )
+    };
+    let all_tag = if to_date { "to date" } else { "full mo" };
+    let (l3, l3_col) = if all_bal_val > 0.005 {
+        (
+            format!(
+                "All-time ({all_tag}): Family owes {} (paid {} total)",
+                cur.format(all_bal_val),
                 cur.format(summary.all_time_family_paid),
             ),
             p.family,
         )
-    } else if summary.all_time_balance < -0.005 {
+    } else if all_bal_val < -0.005 {
         (
             format!(
-                "All-time balance: Family credit {} (paid {} total)",
-                cur.format(-summary.all_time_balance),
+                "All-time ({all_tag}): Family credit {} (paid {} total)",
+                cur.format(-all_bal_val),
                 cur.format(summary.all_time_family_paid),
             ),
             p.ok,
@@ -2247,7 +2342,7 @@ fn billing_kpi_box(
     } else {
         (
             format!(
-                "All-time balance: Settled (paid {} total)",
+                "All-time ({all_tag}): Settled (paid {} total)",
                 cur.format(summary.all_time_family_paid),
             ),
             p.ok,
@@ -2268,6 +2363,7 @@ fn billing_cycles_table(
 ) {
     let [x, y, width, height] = dims(r);
     let cur = w.billing.currency;
+    let to_date = w.bill_scope == BillingScope::ToDate;
     let header_h = 22.;
     c.line(x, y + header_h, x + width, y + header_h, 1., p.line);
 
@@ -2276,7 +2372,7 @@ fn billing_cycles_table(
         ("DATES", 0.17, false),
         ("YOU", 0.45, true),
         ("FAM", 0.58, true),
-        ("LEFT", 0.71, true),
+        ("50/50", 0.71, true),
         ("FAM $", 0.87, true),
         ("STATE", 1.00, true),
     ];
@@ -2355,14 +2451,19 @@ fn billing_cycles_table(
             p.muted,
         );
 
-        let cost_s = cur.format(row.family_cost);
+        let fam_cost = if to_date {
+            row.to_date_family_cost
+        } else {
+            row.family_cost
+        };
+        let cost_s = cur.format(fam_cost);
         c.text(
             x + 0.87 * width - c.text_width(&cost_s, 12., Font::Semibold),
             ty,
             &cost_s,
             12.,
             Font::Semibold,
-            p.family,
+            if fam_cost >= 0.005 { p.family } else { p.muted },
         );
 
         let (tag, tag_bg, tag_fg) = if row.closed {
@@ -2486,6 +2587,7 @@ pub fn render(
             snap,
             w.bill_year,
             w.bill_month,
+            now_utc,
             offset_secs,
         ))
     } else {
@@ -2558,6 +2660,15 @@ pub fn render(
                 slider(c, w, p, id, r, "Pool split", &val, g as f32 / 100.);
             }
             BILL_PLAN_NOTE => {
+                let cur = w.billing.currency;
+                let gem_m = w.billing.monthly_price * w.billing.pool_weight(BucketId::GeminiWeekly);
+                let tp_m =
+                    w.billing.monthly_price * w.billing.pool_weight(BucketId::ThirdPartyWeekly);
+                let alloc = format!(
+                    "Pool budgets: Gemini {} · Claude/GPT {} / mo",
+                    cur.format(gem_m),
+                    cur.format(tp_m),
+                );
                 line_text(
                     c,
                     BoxRect::new(r.x, r.y + 4, r.w, 16),
@@ -2570,7 +2681,7 @@ pub fn render(
                 line_text(
                     c,
                     BoxRect::new(r.x, r.y + 24, r.w, 16),
-                    "Unused quota before weekly reset & untracked days split 50/50.",
+                    "Unused quota before reset & untracked days split 50/50.",
                     11.,
                     Font::Regular,
                     p.muted,
@@ -2578,7 +2689,16 @@ pub fn render(
                 );
                 line_text(
                     c,
-                    BoxRect::new(r.x, r.y + 42, r.w, 16),
+                    BoxRect::new(r.x, r.y + 44, r.w, 16),
+                    &alloc,
+                    11.,
+                    Font::Regular,
+                    p.muted,
+                    false,
+                );
+                line_text(
+                    c,
+                    BoxRect::new(r.x, r.y + 64, r.w, 16),
                     "Saved in billing.ini · independent of Reset stats.",
                     11.,
                     Font::Regular,
@@ -2588,6 +2708,18 @@ pub fn render(
             }
             BILL_SUMMARY_HEAD => {
                 line_text(c, r, "Monthly split", 18., Font::Semibold, p.fg, false);
+            }
+            id if BILL_SCOPE.contains(&id) => {
+                let target = if id == BILL_SCOPE[0] {
+                    BillingScope::ToDate
+                } else {
+                    BillingScope::FullMonth
+                };
+                let label = match target {
+                    BillingScope::ToDate => "To date (no future)",
+                    BillingScope::FullMonth => "Full month",
+                };
+                toggle(c, w, p, id, r, label, Some(w.bill_scope == target));
             }
             BILL_MONTH_PREV => button(c, w, p, id, r, "←", false),
             BILL_MONTH_NEXT => button(c, w, p, id, r, "→", false),
@@ -2671,7 +2803,7 @@ pub fn render(
             BILL_CYCLES_NOTE => line_text(
                 c,
                 r,
-                "Cycles lock on weekly reset · archived in weekly_cycles.tsv",
+                "50/50 = unused before reset + untracked prior · archived in weekly_cycles.tsv",
                 11.,
                 Font::Regular,
                 p.muted,

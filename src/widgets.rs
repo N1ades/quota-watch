@@ -1,4 +1,4 @@
-use crate::billing::{self, BillingPeriod, BillingStore, Currency};
+use crate::billing::{self, BillingPeriod, BillingScope, BillingStore, Currency};
 use crate::config::{
     ChartMode, ChartRange, ChatSort, ModelGroup, Settings, UI_SCALE_MAX, UI_SCALE_MIN,
     UI_SCALE_STOPS,
@@ -102,6 +102,7 @@ pub struct Widgets {
     pub settings: Settings,
     pub page: Page,
     pub billing: BillingStore,
+    pub bill_scope: BillingScope,
     pub bill_year: i64,
     pub bill_month: u32,
     pub pay_amount_draft: String,
@@ -171,6 +172,7 @@ fn interactive(id: u16) -> bool {
         || RANGE_TAB.contains(&id)
         || CHART_MODE.contains(&id)
         || BILL_CURR.contains(&id)
+        || BILL_SCOPE.contains(&id)
 }
 
 pub fn chat_column_at(r: BoxRect, x: f32, y: f32) -> Option<ChatSort> {
@@ -245,6 +247,7 @@ impl Widgets {
             settings,
             page: Page::Dashboard,
             billing,
+            bill_scope: BillingScope::ToDate,
             bill_year: cur.year,
             bill_month: cur.month,
             pay_amount_draft: String::new(),
@@ -723,6 +726,14 @@ impl Widgets {
             }
             BILL_PRICE_INPUT | BILL_PAY_AMOUNT | BILL_PAY_NOTE => {
                 self.begin_edit_field(id);
+                Action::None
+            }
+            id if BILL_SCOPE.contains(&id) => {
+                self.bill_scope = if id == BILL_SCOPE[0] {
+                    BillingScope::ToDate
+                } else {
+                    BillingScope::FullMonth
+                };
                 Action::None
             }
             id if BILL_CURR.contains(&id) => {

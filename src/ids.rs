@@ -57,6 +57,7 @@ pub const BILL_MONTH_LABEL: u16 = 82;
 pub const BILL_MONTH_NEXT: u16 = 83;
 pub const BILL_KPI_BOX: u16 = 84;
 pub const BILL_COPY: u16 = 85;
+pub const BILL_SCOPE: [u16; 2] = [89, 96];
 
 pub const BILL_CYCLES_HEAD: u16 = 86;
 pub const BILL_CYCLES_TABLE: u16 = 87;
