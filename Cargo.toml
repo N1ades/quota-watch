@@ -5,6 +5,13 @@ edition = "2024"
 description = "Lightweight native Windows tray monitor for shared Google Antigravity quotas"
 publish = false
 
+# cargo build --profile dev-lean
+[profile.dev-lean]
+inherits = "dev"
+debug = 0
+opt-level = 2
+strip = "symbols"
+
 [profile.release]
 opt-level = "s"
 lto = true
