@@ -230,7 +230,9 @@ pub fn run(
             && !surface.constraints.solid
             && !surface.constraints.high_contrast
             && ui.settings.theme.background_opacity < 100;
-        if !surface.dirty && !surface.minimized() && surface.poll_desktop_dirty(want_live_refract) {
+        if surface.minimized() {
+            surface.poll_desktop_dirty(false, false);
+        } else if !surface.dirty && surface.poll_desktop_dirty(want_live_refract, focused) {
             surface.dirty = true;
         }
 
@@ -241,6 +243,13 @@ pub fn run(
             let [bg, _, _, _] = ui.settings.theme.palette();
             canvas.begin(wpx as u32, hpx as u32, scale, bg);
             let draw_act = ui.draw(&mut canvas, &snapshot, inp, surface.layered, now_utc);
+            surface.set_drag_region(
+                scale,
+                crate::ui::HEADER_H,
+                &ui.header_controls,
+                ui.overlay != crate::ui::Overlay::None,
+                ui.modal_drag,
+            );
             if draw_act != UiAction::None && action == UiAction::None {
                 action = draw_act;
             }

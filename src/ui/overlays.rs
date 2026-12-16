@@ -42,6 +42,9 @@ pub fn draw(
         Overlay::None => return UiAction::None,
     };
     let modal = Rect::new((lw - mw) * 0.5, (lh - mh) * 0.5, mw, mh);
+    // Allow dragging the entire Quota Watch window smoothly by any open modal's title strip
+    // (excluding the modal's top-right close button).
+    ui.modal_drag = Some(Rect::new(modal.x, modal.y, (modal.w - 54.0).max(0.0), 56.0));
 
     // Click outside modal dismisses cleanly (never dismiss while dragging a color/slider).
     if inp.clicked && ui.drag_slider.is_none() && !modal.contains(inp.mx, inp.my) {
@@ -736,9 +739,9 @@ fn draw_appearance(
     } else if ui.settings.theme.background_opacity >= 100 {
         "Lower opacity below 100% to see desktop refraction and blur."
     } else if ui.settings.theme.live_desktop_refraction {
-        "GPU refracting live desktop · Turn off for OBS/Snipping or press Ctrl+Shift+S."
+        "GPU refracting live desktop · Visible in Discord, OBS & screenshots (Ctrl+Shift+S)."
     } else {
-        "Capture-visible blur mode (OBS/Snipping Tool compatible)."
+        "Classic DWM frosted blur mode (live optical refraction off)."
     };
     cv.text(Font::Regular, 10.5, rx, ry, p.muted, blur_note);
     ry += 18.0;

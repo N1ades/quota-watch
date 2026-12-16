@@ -6,8 +6,8 @@ pub mod compositor;
 pub mod desktop_capture;
 pub mod host_glass;
 
-use crate::canvas::{Accessibility, Canvas};
-use std::cell::RefCell;
+use crate::canvas::{Accessibility, Canvas, Rect};
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::mem::zeroed;
 use std::time::{Duration, Instant};
@@ -16,6 +16,7 @@ pub const LOGICAL_W: f32 = 1160.0;
 pub const LOGICAL_H: f32 = 700.0;
 pub const TITLE: &str = "Quota Watch";
 const CLASS_NAME: &str = "Nyades.QuotaWatch.Liquid";
+const DRAG_TIMER_ID: usize = 1;
 
 type H = isize;
 const WS_POPUP: u32 = 0x8000_0000;
@@ -162,10 +163,12 @@ unsafe extern "system" {
     fn ReleaseDC(hwnd: H, dc: H) -> i32;
     fn GetForegroundWindow() -> H;
     fn GetKeyState(key: i32) -> i16;
-    fn GetAsyncKeyState(key: i32) -> i16;
     fn SetCapture(hwnd: H) -> H;
     fn GetCapture() -> H;
     fn ReleaseCapture() -> i32;
+    fn SendMessageW(hwnd: H, msg: u32, w: usize, l: isize) -> isize;
+    fn SetTimer(hwnd: H, id: usize, elapse_ms: u32, func: usize) -> usize;
+    fn KillTimer(hwnd: H, id: usize) -> i32;
     fn OpenClipboard(hwnd: H) -> i32;
     fn EmptyClipboard() -> i32;
     fn SetClipboardData(fmt: u32, hmem: isize) -> isize;
@@ -290,8 +293,59 @@ enum Event {
     Close,
 }
 
+#[derive(Clone, Debug)]
+struct DragRegion {
+    scale: f32,
+    header_h: f32,
+    exclusions: Vec<Rect>,
+    modal_drag: Option<Rect>,
+    modal_open: bool,
+}
+
+impl Default for DragRegion {
+    fn default() -> Self {
+        Self {
+            scale: 1.0,
+            header_h: 64.0,
+            exclusions: Vec::new(),
+            modal_drag: None,
+            modal_open: false,
+        }
+    }
+}
+
 thread_local! {
     static EVENTS: RefCell<VecDeque<Event>> = const { RefCell::new(VecDeque::new()) };
+    static ACTIVE_SCENE: Cell<*mut compositor::Scene> = const { Cell::new(std::ptr::null_mut()) };
+    static IN_SIZEMOVE: Cell<bool> = const { Cell::new(false) };
+    static DRAG_REGION: RefCell<DragRegion> = RefCell::new(DragRegion::default());
+}
+
+fn with_active_scene<F: FnOnce(&mut compositor::Scene)>(f: F) {
+    let ptr = ACTIVE_SCENE.with(|c| c.replace(std::ptr::null_mut()));
+    if !ptr.is_null() {
+        // Pointer is cleared from TLS during execution so nested re-entrancy can never alias `&mut`.
+        unsafe { f(&mut *ptr) };
+        ACTIVE_SCENE.with(|c| c.set(ptr));
+    }
+}
+
+struct SceneHookGuard {
+    prev: *mut compositor::Scene,
+}
+
+impl SceneHookGuard {
+    fn install(scene: Option<&mut compositor::Scene>) -> Self {
+        let ptr = scene.map_or(std::ptr::null_mut(), |s| s as *mut compositor::Scene);
+        let prev = ACTIVE_SCENE.with(|c| c.replace(ptr));
+        Self { prev }
+    }
+}
+
+impl Drop for SceneHookGuard {
+    fn drop(&mut self) {
+        ACTIVE_SCENE.with(|c| c.set(self.prev));
+    }
 }
 
 fn post(e: Event) {
@@ -335,7 +389,60 @@ unsafe extern "system" fn window_proc(h: H, msg: u32, w: usize, l: isize) -> isi
     let x = i32::from(l as i16);
     let y = i32::from((l >> 16) as i16);
     match msg {
-        0x0003 | 0x0047 => {
+        0x0084 => {
+            // Native Windows HTCAPTION hit-testing for frameless header & modal title bars:
+            // gives OS-native first-click drag, Snap Layouts, and Per-Monitor DPI movement.
+            let mut pt = Point { x, y };
+            if unsafe { ScreenToClient(h, &raw mut pt) } != 0 {
+                let hit_caption = DRAG_REGION.with(|r| {
+                    let reg = r.borrow();
+                    let sc = reg.scale.max(0.5);
+                    let lx = pt.x as f32 / sc;
+                    let ly = pt.y as f32 / sc;
+                    if reg.modal_open {
+                        reg.modal_drag.is_some_and(|mr| mr.contains(lx, ly))
+                    } else {
+                        ly >= 0.0
+                            && ly < reg.header_h
+                            && lx >= 0.0
+                            && !reg.exclusions.iter().any(|er| er.contains(lx, ly))
+                    }
+                });
+                if hit_caption {
+                    return 2; // HTCAPTION
+                }
+            }
+            return 1; // HTCLIENT
+        }
+        0x00a3 => return 0, // Ignore double-click maximize on fixed-aspect WS_POPUP window
+        0x0231 => {
+            // WM_ENTERSIZEMOVE: drive smooth GPU backdrop refraction while Windows drags natively
+            IN_SIZEMOVE.with(|c| c.set(true));
+            unsafe {
+                let _ = SetTimer(h, DRAG_TIMER_ID, 12, 0);
+            }
+        }
+        0x0232 => {
+            // WM_EXITSIZEMOVE
+            unsafe {
+                let _ = KillTimer(h, DRAG_TIMER_ID);
+            }
+            IN_SIZEMOVE.with(|c| c.set(false));
+            with_active_scene(|s| s.sync_backdrop_with_host(true, true));
+            post(Event::Repaint);
+        }
+        0x0113 if w == DRAG_TIMER_ID => {
+            with_active_scene(|s| {
+                let _ = s.repaint_backdrop_during_drag();
+            });
+        }
+        0x0047 => {
+            let res = unsafe { DefWindowProcW(h, msg, w, l) };
+            with_active_scene(|s| s.sync_backdrop_with_host(true, true));
+            post(Event::Repaint);
+            return res;
+        }
+        0x0003 => {
             post(Event::Repaint);
             return unsafe { DefWindowProcW(h, msg, w, l) };
         }
@@ -406,6 +513,7 @@ unsafe extern "system" fn window_proc(h: H, msg: u32, w: usize, l: isize) -> isi
                         info.work.right - info.work.left,
                         info.work.bottom - info.work.top,
                     );
+                    DRAG_REGION.with(|reg| reg.borrow_mut().scale = sc.max(0.5));
                     let ww = (LOGICAL_W * sc).round() as i32;
                     let hh = (LOGICAL_H * sc).round() as i32;
                     (
@@ -536,7 +644,6 @@ pub struct Surface {
     dib: Dib,
     scene: Option<compositor::Scene>,
     down: bool,
-    dragging: Option<(i32, i32, i32, i32)>,
     high_surrogate: Option<u16>,
     visible: bool,
 }
@@ -609,11 +716,15 @@ impl Surface {
             dib,
             scene,
             down: false,
-            dragging: None,
             high_surrogate: None,
             visible: false,
         };
         s.apply_frame_chrome(crate::theme::Theme::default());
+        DRAG_REGION.with(|r| {
+            let mut reg = r.borrow_mut();
+            reg.scale = sc;
+            reg.header_h = 64.0;
+        });
         Ok(s)
     }
 
@@ -683,28 +794,48 @@ impl Surface {
         }
     }
 
-    /// Non-blocking live window drag so the refracted Windows 11 desktop updates at 60–144 FPS
-    /// smoothly while dragging Quota Watch across text, browsers, and images.
+    /// Updates the native `WM_NCHITTEST` `HTCAPTION` hit-test geometry from the latest UI layout.
+    pub fn set_drag_region(
+        &self,
+        scale: f32,
+        header_h: f32,
+        exclusions: &[Rect],
+        modal_open: bool,
+        modal_drag: Option<Rect>,
+    ) {
+        DRAG_REGION.with(|r| {
+            let mut reg = r.borrow_mut();
+            reg.scale = scale.max(0.5);
+            reg.header_h = header_h;
+            reg.exclusions.clear();
+            reg.exclusions.extend_from_slice(exclusions);
+            reg.modal_open = modal_open;
+            reg.modal_drag = modal_drag;
+        });
+    }
+
+    /// Initiates a native Windows `HTCAPTION` move while keeping live GPU glass refraction active
+    /// via `WM_WINDOWPOSCHANGED` + `WM_TIMER` inside the OS move loop.
     pub fn begin_drag(&mut self) {
-        let mut pt = Point::default();
-        let mut wr = WorkArea::default();
+        self.down = false;
+        let _guard = SceneHookGuard::install(self.scene.as_mut());
         unsafe {
-            if GetCursorPos(&raw mut pt) != 0 && GetWindowRect(self.hwnd, &raw mut wr) != 0 {
-                let _ = SetCapture(self.hwnd);
-                self.dragging = Some((pt.x, pt.y, wr.left, wr.top));
-            }
+            let _ = ReleaseCapture();
+            let _ = SendMessageW(self.hwnd, 0x00A1, 2, 0); // WM_NCLBUTTONDOWN, HTCAPTION
         }
+        self.dirty = true;
     }
 
     pub fn is_dragging(&self) -> bool {
-        self.dragging.is_some()
+        IN_SIZEMOVE.with(|c| c.get())
     }
 
-    /// Checks whether live desktop content behind Quota Watch changed (zero GPU repaint when idle).
-    pub fn poll_desktop_dirty(&mut self, want_live: bool) -> bool {
-        let active = want_live && !self.minimized();
+    /// Checks whether a fresh capture-safe WGC `HostBackdropBrush` desktop frame has arrived.
+    pub fn poll_desktop_dirty(&mut self, want_live: bool, focused: bool) -> bool {
+        let active = want_live && !self.minimized() && self.visible;
+        let dragging = self.is_dragging();
         if let Some(scene) = self.scene.as_mut() {
-            scene.poll_desktop_dirty(active)
+            scene.poll_desktop_dirty(active, focused, dragging)
         } else {
             false
         }
@@ -723,6 +854,9 @@ impl Surface {
 
     pub fn minimize(&mut self) {
         self.down = false;
+        if let Some(scene) = self.scene.as_mut() {
+            scene.deactivate_backdrop();
+        }
         unsafe {
             let _ = ShowWindow(self.hwnd, 6); // SW_MINIMIZE
         }
@@ -763,13 +897,19 @@ impl Surface {
         if w != self.dib.w || h != self.dib.h {
             self.dib = Dib::new(w, h)?;
         }
+        let focused = self.focused();
+        let dragging = self.is_dragging();
         if let Some(scene) = self.scene.as_mut() {
-            if scene.present(cv, live_desktop_refraction).is_ok() {
+            if scene
+                .present(cv, live_desktop_refraction, focused, dragging)
+                .is_ok()
+            {
                 if !self.visible {
                     unsafe {
                         let _ = ShowWindow(self.hwnd, 5);
                     }
                     self.visible = true;
+                    scene.sync_backdrop_with_host(live_desktop_refraction, true);
                 }
                 return Ok(());
             }
@@ -810,15 +950,18 @@ impl Surface {
         editing_text: bool,
     ) -> Option<(InputState, Vec<Key>, Vec<char>)> {
         let mut msg: Msg = unsafe { zeroed() };
-        unsafe {
-            while PeekMessageW(&raw mut msg, 0, 0, 0, 1) != 0 {
-                if msg.code == 0x0012 {
-                    return None;
+        {
+            let _guard = SceneHookGuard::install(self.scene.as_mut());
+            unsafe {
+                while PeekMessageW(&raw mut msg, 0, 0, 0, 1) != 0 {
+                    if msg.code == 0x0012 {
+                        return None;
+                    }
+                    if msg.code != 0x0100 || msg.w != 32 || editing_text {
+                        let _ = TranslateMessage(&raw const msg);
+                    }
+                    let _ = DispatchMessageW(&raw const msg);
                 }
-                if msg.code != 0x0100 || msg.w != 32 || editing_text {
-                    let _ = TranslateMessage(&raw const msg);
-                }
-                let _ = DispatchMessageW(&raw const msg);
             }
         }
         let focus = self.focused();
@@ -842,34 +985,8 @@ impl Surface {
 
         if !focus {
             self.down = false;
-            self.dragging = None;
             input.down = false;
             self.high_surrogate = None;
-        }
-
-        // Update non-blocking live drag smoothly every frame so desktop glass refracts at 144Hz mid-drag
-        if let Some((cx0, cy0, wx0, wy0)) = self.dragging {
-            let still_down = unsafe { GetAsyncKeyState(1) < 0 };
-            if !still_down {
-                self.dragging = None;
-                self.down = false;
-                input.down = false;
-                unsafe {
-                    if GetCapture() == self.hwnd {
-                        let _ = ReleaseCapture();
-                    }
-                }
-            } else {
-                let mut cur = Point::default();
-                if unsafe { GetCursorPos(&raw mut cur) } != 0 {
-                    let nx = wx0 + (cur.x - cx0);
-                    let ny = wy0 + (cur.y - cy0);
-                    unsafe {
-                        let _ = SetWindowPos(self.hwnd, 0, nx, ny, 0, 0, 0x0015);
-                    }
-                    self.dirty = true;
-                }
-            }
         }
 
         while let Some(ev) = EVENTS.with(|q| q.borrow_mut().pop_front()) {
@@ -882,7 +999,6 @@ impl Surface {
                 Event::Close => return None,
                 Event::Blur | Event::LostCapture => {
                     self.down = false;
-                    self.dragging = None;
                     input.down = false;
                     self.high_surrogate = None;
                 }
@@ -891,12 +1007,6 @@ impl Surface {
                     input.mx = x as f32 / scale;
                     input.my = y as f32 / scale;
                     let is_down = matches!(ev, Event::Down(..));
-                    if !is_down && self.dragging.is_some() {
-                        self.dragging = None;
-                        self.down = false;
-                        input.down = false;
-                        break;
-                    }
                     input.pressed = is_down && !self.down;
                     input.clicked = !is_down && self.down;
                     self.down = is_down;
@@ -996,5 +1106,104 @@ fn copy_bgra_to_clipboard(hwnd: H, w: u32, h: u32, bgra: &[u8]) -> Result<(), St
             return Err("SetClipboardData failed".into());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn pump_pending_messages_for_test() {
+    let mut msg: Msg = unsafe { zeroed() };
+    unsafe {
+        while PeekMessageW(&raw mut msg, 0, 0, 0, 1) != 0 {
+            let _ = TranslateMessage(&raw const msg);
+            let _ = DispatchMessageW(&raw const msg);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetWindowDisplayAffinity(hwnd: H, aff: *mut u32) -> i32;
+    }
+
+    #[test]
+    fn nchittest_returns_htcaption_for_header_and_modal_and_keeps_wda_none() {
+        let cls = wide("Nyades.QuotaWatch.HitTest");
+        let empty = wide("");
+        let inst = unsafe { GetModuleHandleW(std::ptr::null()) };
+        let wc = WndClassW {
+            style: 0,
+            proc: window_proc,
+            cls_extra: 0,
+            wnd_extra: 0,
+            inst,
+            icon: 0,
+            cursor: 0,
+            bg: 0,
+            menu: std::ptr::null(),
+            name: cls.as_ptr(),
+        };
+        let hwnd = unsafe {
+            let _ = RegisterClassW(&raw const wc);
+            CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP,
+                cls.as_ptr(),
+                empty.as_ptr(),
+                WS_POPUP | WS_MINIMIZEBOX,
+                -2400,
+                920,
+                1160,
+                700,
+                0,
+                0,
+                inst,
+                0,
+            )
+        };
+        assert_ne!(hwnd, 0);
+
+        // Display affinity MUST stay WDA_NONE (0) so Discord screenshare & screenshots always see it.
+        let mut aff = 0xFFu32;
+        assert_ne!(unsafe { GetWindowDisplayAffinity(hwnd, &raw mut aff) }, 0);
+        assert_eq!(aff, 0, "Window display affinity must be WDA_NONE (0)");
+
+        let btn = Rect::new(900.0, 14.0, 180.0, 36.0);
+        DRAG_REGION.with(|r| {
+            let mut reg = r.borrow_mut();
+            reg.scale = 1.0;
+            reg.header_h = 64.0;
+            reg.exclusions = vec![btn];
+            reg.modal_open = false;
+            reg.modal_drag = None;
+        });
+
+        let pack = |sx: i32, sy: i32| -> isize { ((sy as u16 as usize) << 16 | (sx as u16 as usize)) as isize };
+        // Header empty area -> HTCAPTION (2)
+        let ht_hdr = unsafe { SendMessageW(hwnd, 0x0084, 0, pack(-2400 + 280, 920 + 28)) };
+        assert_eq!(ht_hdr, 2, "Empty header bar must return HTCAPTION (2)");
+        // Header button exclusion -> HTCLIENT (1)
+        let ht_btn = unsafe { SendMessageW(hwnd, 0x0084, 0, pack(-2400 + 960, 920 + 28)) };
+        assert_eq!(ht_btn, 1, "Header buttons must remain HTCLIENT (1)");
+        // Body below header -> HTCLIENT (1)
+        let ht_body = unsafe { SendMessageW(hwnd, 0x0084, 0, pack(-2400 + 400, 920 + 300)) };
+        assert_eq!(ht_body, 1, "Window body must remain HTCLIENT (1)");
+
+        // Modal open: modal title strip -> HTCAPTION (2), outside modal -> HTCLIENT (1) so click dismisses
+        DRAG_REGION.with(|r| {
+            let mut reg = r.borrow_mut();
+            reg.modal_open = true;
+            reg.modal_drag = Some(Rect::new(172.0, 28.0, 760.0, 56.0));
+        });
+        let ht_modal_hdr = unsafe { SendMessageW(hwnd, 0x0084, 0, pack(-2400 + 300, 920 + 48)) };
+        assert_eq!(ht_modal_hdr, 2, "Open modal title strip must return HTCAPTION (2)");
+        let ht_modal_out = unsafe { SendMessageW(hwnd, 0x0084, 0, pack(-2400 + 40, 920 + 28)) };
+        assert_eq!(ht_modal_out, 1, "Outside modal must remain HTCLIENT (1)");
+
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
     }
 }

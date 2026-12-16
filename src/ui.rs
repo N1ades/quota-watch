@@ -218,6 +218,7 @@ pub struct UiState {
     pub focus_idx: Option<usize>,
     pub by_keyboard: bool,
     pub header_controls: Vec<Rect>,
+    pub modal_drag: Option<Rect>,
     pub last_hover_ibeam: bool,
     pub last_hover_hand: bool,
     pub activity_scroll: f32,
@@ -262,6 +263,7 @@ impl UiState {
             focus_idx: None,
             by_keyboard: false,
             header_controls: Vec::new(),
+            modal_drag: None,
             last_hover_ibeam: false,
             last_hover_hand: false,
             activity_scroll: 0.0,
@@ -848,6 +850,7 @@ impl UiState {
         }
 
         // ── Active Modal Overlay (Appearance / Options / Updates) ──
+        self.modal_drag = None;
         if modal_open {
             let ov_act = overlays::draw(cv, p, self, snap, lw, lh, inp);
             if ov_act != UiAction::None {

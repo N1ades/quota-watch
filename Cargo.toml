@@ -1,6 +1,6 @@
 [package]
 name = "quota-watch"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 description = "Native Windows Liquid Glass tray monitor, peer sync, and billing split for Google Antigravity quotas"
 license = "MIT"
@@ -26,6 +26,9 @@ windows-collections = "=0.3.2"
 windows = { version = "0.62.2", default-features = false, features = [
     "Foundation",
     "Foundation_Collections",
+    "Graphics_Capture",
+    "Graphics_DirectX",
+    "Graphics_DirectX_Direct3D11",
     "Graphics_Effects",
     "System",
     "UI_Composition",
@@ -40,5 +43,7 @@ windows = { version = "0.62.2", default-features = false, features = [
     "Win32_Graphics_Gdi",
     "Win32_System_WinRT",
     "Win32_System_WinRT_Composition",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
     "Win32_System_WinRT_Graphics_Direct2D",
 ] }

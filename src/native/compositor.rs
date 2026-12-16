@@ -1,7 +1,7 @@
-//! Windows.UI.Composition + D3D11 zero-copy DXGI Output Duplication + 5-level bicubic mipmap
+//! Windows.UI.Composition + D3D11 capture-safe WGC HostBackdrop lens + 5-level bicubic mipmap
 //! pyramid + MasterKPG/rust-glass optical pixel shader swap chain.
 
-use super::desktop_capture::{DesktopCapture, ScreenRect};
+use super::desktop_capture::DesktopCapture;
 use super::host_glass::{self, HostOptics};
 use crate::canvas::{Canvas, GlassElement, MAX_GLASS_ELEMENTS};
 use std::cell::OnceCell;
@@ -34,18 +34,7 @@ use windows::{
 };
 
 const USE_HOST_BRUSH: u32 = 17;
-const WDA_NONE: u32 = 0x0000_0000;
-const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
 const PYR_MIPS: u32 = 6; // mip 0 (full) + 5 tent-downsample levels (matches rust-glass)
-
-#[repr(C)]
-#[derive(Default)]
-struct WinRect {
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
-}
 
 #[link(name = "dwmapi")]
 unsafe extern "system" {
@@ -55,13 +44,6 @@ unsafe extern "system" {
         val: *const std::ffi::c_void,
         size: u32,
     ) -> i32;
-}
-
-#[link(name = "user32")]
-unsafe extern "system" {
-    fn SetWindowDisplayAffinity(hwnd: isize, dw_affinity: u32) -> i32;
-    fn GetWindowRect(hwnd: isize, lp_rect: *mut WinRect) -> i32;
-    fn MonitorFromWindow(hwnd: isize, dw_flags: u32) -> isize;
 }
 
 struct Dispatcher(DispatcherQueueController);
@@ -97,27 +79,7 @@ fn request_host_brush(host: isize) -> Result<()> {
     .ok()
 }
 
-fn query_window_screen_rect(hwnd: isize) -> (isize, ScreenRect) {
-    let mut r = WinRect::default();
-    let ok = unsafe { GetWindowRect(hwnd, &raw mut r) } != 0;
-    let mon = unsafe { MonitorFromWindow(hwnd, 2) };
-    if ok {
-        (
-            mon,
-            ScreenRect {
-                left: r.left,
-                top: r.top,
-                right: r.right,
-                bottom: r.bottom,
-            },
-        )
-    } else {
-        (mon, ScreenRect::default())
-    }
-}
-
 pub struct Scene {
-    hwnd: isize,
     target: DesktopWindowTarget,
     layer: ContainerVisual,
     backdrop: SpriteVisual,
@@ -128,7 +90,10 @@ pub struct Scene {
     composer: Compositor,
     pipeline: Pass,
     capture: Option<DesktopCapture>,
-    affinity_excluded: bool,
+    live_active: bool,
+    has_painted: bool,
+    last_uniforms: [f32; 32],
+    last_has_overlay_bg: bool,
     host_strength: f32,
     softness: host_glass::Backdrop,
     bands: Option<host_glass::EdgeBands>,
@@ -197,10 +162,9 @@ impl Scene {
         let tone = host_glass::Tone::new(&composer, &children)?;
         children.InsertAtTop(&content)?;
 
-        let capture = DesktopCapture::new(&dev, w, h).ok();
+        let capture = DesktopCapture::new(host, &composer, &dev, w, h).ok();
         let pipeline = Pass::new(dev, w, h)?;
         let scene = Self {
-            hwnd: host,
             target,
             layer,
             backdrop,
@@ -211,7 +175,10 @@ impl Scene {
             composer,
             pipeline,
             capture,
-            affinity_excluded: false,
+            live_active: false,
+            has_painted: false,
+            last_uniforms: [0.0; 32],
+            last_has_overlay_bg: false,
             host_strength: -1.0,
             softness,
             bands,
@@ -232,39 +199,76 @@ impl Scene {
         self.content.SetSize(size)
     }
 
-    fn set_capture_exclusion(&mut self, exclude: bool) {
-        if self.affinity_excluded != exclude {
-            let mode = if exclude {
-                WDA_EXCLUDEFROMCAPTURE
-            } else {
-                WDA_NONE
-            };
-            if unsafe { SetWindowDisplayAffinity(self.hwnd, mode) } != 0 {
-                self.affinity_excluded = exclude;
-            }
+    /// Synchronizes the hidden `HostBackdropBrush` lens immediately below the main window.
+    /// Invoked from `WM_WINDOWPOSCHANGED` and after initial `ShowWindow` so dragging and
+    /// Z-order changes keep the lens locked in place with zero Discord/screenshot invisibility.
+    pub fn sync_backdrop_with_host(&mut self, active: bool, force_nudge: bool) {
+        if let Some(cap) = self.capture.as_mut() {
+            let _ = cap.sync_with_host(active && self.live_active, force_nudge);
         }
     }
 
-    /// Non-blocking check whether the real desktop behind Quota Watch changed or the window moved.
-    /// Costs < 0.02 ms when desktop is static so idle GPU usage remains ~0%.
-    pub fn poll_desktop_dirty(&mut self, want_live: bool) -> bool {
-        if !want_live {
-            self.set_capture_exclusion(false);
-            if let Some(cap) = self.capture.as_mut() {
-                cap.release_duplicator();
-            }
-            return false;
-        }
-        self.set_capture_exclusion(true);
-        if !self.affinity_excluded {
-            return false;
-        }
-        let (mon, rect) = query_window_screen_rect(self.hwnd);
+    pub fn deactivate_backdrop(&mut self) {
+        self.live_active = false;
         if let Some(cap) = self.capture.as_mut() {
-            cap.update(&self.ctx, mon, rect).unwrap_or(false)
+            cap.deactivate();
+        }
+    }
+
+    /// Non-blocking check whether a fresh WGC `HostBackdropBrush` desktop frame has arrived.
+    pub fn poll_desktop_dirty(&mut self, want_live: bool, focused: bool, dragging: bool) -> bool {
+        if !want_live {
+            self.deactivate_backdrop();
+            return false;
+        }
+        self.live_active = true;
+        if let Some(cap) = self.capture.as_mut() {
+            cap.update(&self.ctx, focused, dragging)
         } else {
             false
         }
+    }
+
+    /// Fast GPU-only backdrop re-refraction during native Win32 `HTCAPTION` window dragging
+    /// (`WM_TIMER` inside `WM_ENTERSIZEMOVE..WM_EXITSIZEMOVE`): re-runs only the mipmap pyramid
+    /// and `rust-glass` pixel shader (< 0.5 ms GPU) without touching CPU UI layout/rasterization.
+    pub fn repaint_backdrop_during_drag(&mut self) -> bool {
+        if !self.live_active || !self.has_painted {
+            return false;
+        }
+        let Some(cap) = self.capture.as_mut() else {
+            return false;
+        };
+        let fresh = cap.update(&self.ctx, true, true);
+        if !fresh || !cap.has_valid_frame() {
+            return false;
+        }
+        let (w, h) = self.size;
+        let desktop_tex = (&cap.crop_tex, cap.crop_srv.as_ref());
+        unsafe {
+            let Ok(buffer) = self.swap.GetBuffer::<ID3D11Texture2D>(0) else {
+                return false;
+            };
+            if self
+                .pipeline
+                .repaint_desktop(
+                    &self.ctx,
+                    &buffer,
+                    w,
+                    h,
+                    &self.last_uniforms,
+                    self.last_has_overlay_bg,
+                    desktop_tex,
+                )
+                .is_err()
+            {
+                return false;
+            }
+            self.ctx
+                .CopyResource(&self.pipeline.textures.last_frame, &buffer);
+            let _ = self.swap.Present(0, Dxgi::DXGI_PRESENT(0));
+        }
+        true
     }
 
     /// Reads back the latest rendered GPU glass frame (including real refracted Windows desktop)
@@ -308,7 +312,13 @@ impl Scene {
         }
     }
 
-    pub fn present(&mut self, cv: &Canvas, want_live_desktop: bool) -> Result<()> {
+    pub fn present(
+        &mut self,
+        cv: &Canvas,
+        want_live_desktop: bool,
+        focused: bool,
+        dragging: bool,
+    ) -> Result<()> {
         let (w, h) = cv.size();
         let (w, h) = (w as u32, h as u32);
         if self.size != (w, h) {
@@ -337,19 +347,13 @@ impl Scene {
 
         let mut desktop_active = false;
         if live_wanted {
-            self.set_capture_exclusion(true);
-            if self.affinity_excluded
-                && let Some(cap) = self.capture.as_mut()
-            {
-                let (mon, rect) = query_window_screen_rect(self.hwnd);
-                let _ = cap.update(&self.ctx, mon, rect);
+            self.live_active = true;
+            if let Some(cap) = self.capture.as_mut() {
+                let _ = cap.update(&self.ctx, focused, dragging);
                 desktop_active = cap.has_valid_frame();
             }
         } else {
-            self.set_capture_exclusion(false);
-            if let Some(cap) = self.capture.as_mut() {
-                cap.release_duplicator();
-            }
+            self.deactivate_backdrop();
         }
 
         let opt = HostOptics {
@@ -401,6 +405,12 @@ impl Scene {
             None
         };
 
+        let mut cached_u = *params;
+        cached_u[27] = cv.glass_elements.len().min(MAX_GLASS_ELEMENTS) as f32;
+        cached_u[28] = if desktop_active { 1.0 } else { 0.0 };
+        self.last_uniforms = cached_u;
+        self.last_has_overlay_bg = cv.has_overlay_bg && cv.overlay_bg.len() == (w as usize) * (h as usize);
+
         unsafe {
             let buffer: ID3D11Texture2D = self.swap.GetBuffer(0)?;
             self.pipeline
@@ -409,13 +419,14 @@ impl Scene {
                 .CopyResource(&self.pipeline.textures.last_frame, &buffer);
             self.swap.Present(0, Dxgi::DXGI_PRESENT(0)).ok()?;
         }
+        self.has_painted = true;
         Ok(())
     }
 }
 
 impl Drop for Scene {
     fn drop(&mut self) {
-        self.set_capture_exclusion(false);
+        self.capture = None;
         let _ = self.target.Close();
         let _ = self.composer.Close();
     }
@@ -812,6 +823,102 @@ impl Pass {
             let mut u = *u_in;
             u[27] = count as f32;
             u[28] = if has_desktop { 1.0 } else { 0.0 };
+            let constant = self.uniforms[0]
+                .as_ref()
+                .ok_or_else(|| Error::from_hresult(E_FAIL))?;
+            ctx.UpdateSubresource(constant, 0, None, u.as_ptr().cast(), 0, 0);
+            ctx.OMSetRenderTargets(Some(&[rt]), None);
+            ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                Width: w as f32,
+                Height: h as f32,
+                MaxDepth: 1.0,
+                ..Default::default()
+            }]));
+            ctx.PSSetShader(&self.p_main, None);
+            ctx.PSSetConstantBuffers(0, Some(&self.uniforms));
+            let srvs = [
+                t.back_full_srv.clone(),
+                t.ink_srv.clone(),
+                t.fills_srv.clone(),
+                self.elem_srv.clone(),
+            ];
+            ctx.PSSetShaderResources(0, Some(&srvs));
+            ctx.Draw(3, 0);
+            ctx.PSSetShaderResources(0, Some(&[None, None, None, None]));
+            ctx.OMSetRenderTargets(None, None);
+        }
+        Ok(())
+    }
+
+    /// Re-runs ONLY the desktop copy/compose, 5-level tent blur pyramid, and optical glass shader
+    /// using the already-uploaded UI ink/fills/overlay textures & `GlassElement` buffer.
+    #[allow(clippy::too_many_arguments)]
+    fn repaint_desktop(
+        &self,
+        ctx: &ID3D11DeviceContext,
+        buffer: &ID3D11Texture2D,
+        w: u32,
+        h: u32,
+        u_cached: &[f32; 32],
+        has_overlay_bg: bool,
+        desktop_tex: (&ID3D11Texture2D, Option<&ID3D11ShaderResourceView>),
+    ) -> Result<()> {
+        let mut rt = None;
+        unsafe {
+            self.dev
+                .CreateRenderTargetView(buffer, None, Some(&raw mut rt))?;
+            let t = &self.textures;
+            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx.VSSetShader(&self.v, None);
+            ctx.PSSetSamplers(0, Some(&self.sampler));
+
+            let (crop_tex, crop_srv) = desktop_tex;
+            if has_overlay_bg {
+                ctx.PSSetShaderResources(0, Some(&[None, None]));
+                ctx.OMSetRenderTargets(Some(&[t.mip0_rtv.clone()]), None);
+                ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                    Width: w as f32,
+                    Height: h as f32,
+                    MaxDepth: 1.0,
+                    ..Default::default()
+                }]));
+                ctx.PSSetShader(&self.p_compose, None);
+                ctx.PSSetShaderResources(0, Some(&[crop_srv.cloned(), t.overlay_srv.clone()]));
+                ctx.Draw(3, 0);
+                ctx.PSSetShaderResources(0, Some(&[None, None]));
+                ctx.OMSetRenderTargets(None, None);
+            } else {
+                ctx.CopySubresourceRegion(&t.back_pyr, 0, 0, 0, 0, crop_tex, 0, None);
+            }
+
+            let is_solid = u_cached[21] > 0.5 || u_cached[4] >= 0.999;
+            if !is_solid && let Some(blur_cb) = self.blur_cb[0].as_ref() {
+                ctx.PSSetShader(&self.p_blur, None);
+                ctx.PSSetConstantBuffers(1, Some(&self.blur_cb));
+                for lvl in 0..5usize {
+                    let sw = (t.w >> lvl).max(1) as f32;
+                    let sh = (t.h >> lvl).max(1) as f32;
+                    let dw = (t.w >> (lvl + 1)).max(1) as f32;
+                    let dh = (t.h >> (lvl + 1)).max(1) as f32;
+                    let info = [1.0 / sw, 1.0 / sh, 1.0 / dw, 1.0 / dh];
+                    ctx.UpdateSubresource(blur_cb, 0, None, info.as_ptr().cast(), 0, 0);
+                    ctx.PSSetShaderResources(0, Some(&[None]));
+                    ctx.OMSetRenderTargets(Some(&[t.mip_rtvs[lvl].clone()]), None);
+                    ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                        Width: dw,
+                        Height: dh,
+                        MaxDepth: 1.0,
+                        ..Default::default()
+                    }]));
+                    ctx.PSSetShaderResources(0, Some(&[t.mip_srvs[lvl].clone()]));
+                    ctx.Draw(3, 0);
+                    ctx.PSSetShaderResources(0, Some(&[None]));
+                    ctx.OMSetRenderTargets(None, None);
+                }
+            }
+
+            let mut u = *u_cached;
+            u[28] = 1.0;
             let constant = self.uniforms[0]
                 .as_ref()
                 .ok_or_else(|| Error::from_hresult(E_FAIL))?;

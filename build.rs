@@ -121,7 +121,7 @@ fn main() {
     resource(&mut res, 14, 1, &icons);
     let manifest = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-<assemblyIdentity name="Nyades.QuotaWatch" version="0.3.1.0" type="win32" processorArchitecture="amd64"/>
+<assemblyIdentity name="Nyades.QuotaWatch" version="0.3.2.0" type="win32" processorArchitecture="amd64"/>
 <application xmlns="urn:schemas-microsoft-com:asm.v3"><windowsSettings><dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true</dpiAware><dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness><heapType xmlns="http://schemas.microsoft.com/SMI/2020/WindowsSettings">SegmentHeap</heapType></windowsSettings></application>
 </assembly>"#;
     resource(&mut res, 24, 1, manifest.as_bytes());
