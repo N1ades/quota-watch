@@ -256,6 +256,21 @@ impl Settings {
                         s.theme.background_blur = n.min(100);
                     }
                 }
+                "glass_refraction" => {
+                    if let Ok(n) = v.parse::<u8>() {
+                        s.theme.glass_refraction = n.min(100);
+                    }
+                }
+                "glass_dispersion" => {
+                    if let Ok(n) = v.parse::<u8>() {
+                        s.theme.glass_dispersion = n.min(100);
+                    }
+                }
+                "glass_depth" => {
+                    if let Ok(n) = v.parse::<u8>() {
+                        s.theme.glass_depth = n.min(100);
+                    }
+                }
                 "reduce_motion" => s.theme.reduce_motion = v == "true" || v == "1",
                 "reduce_transparency" => s.theme.reduce_transparency = v == "true" || v == "1",
                 "poll_secs" => {
@@ -314,11 +329,14 @@ impl Settings {
     pub fn encode(&self) -> String {
         let [a, b, c, d] = self.theme.custom;
         format!(
-            "theme={}\ncustom={a:06X} {b:06X} {c:06X} {d:06X}\nhue_shift={}\nbg_opacity={}\nbg_blur={}\nreduce_motion={}\nreduce_transparency={}\npoll_secs={}\ngrace_secs={}\ngroup={}\nrange={}\nchart_mode={}\nchat_sort={}\nchat_sort_asc={}\nfamily_only={}\nui_scale={}\n",
+            "theme={}\ncustom={a:06X} {b:06X} {c:06X} {d:06X}\nhue_shift={}\nbg_opacity={}\nbg_blur={}\nglass_refraction={}\nglass_dispersion={}\nglass_depth={}\nreduce_motion={}\nreduce_transparency={}\npoll_secs={}\ngrace_secs={}\ngroup={}\nrange={}\nchart_mode={}\nchat_sort={}\nchat_sort_asc={}\nfamily_only={}\nui_scale={}\n",
             self.theme.index,
             self.theme.hue_shift,
             self.theme.background_opacity,
             self.theme.background_blur,
+            self.theme.glass_refraction,
+            self.theme.glass_dispersion,
+            self.theme.glass_depth,
             self.theme.reduce_motion,
             self.theme.reduce_transparency,
             self.poll_secs,
@@ -354,6 +372,9 @@ mod tests {
                 hue_shift: 45,
                 background_opacity: 35,
                 background_blur: 80,
+                glass_refraction: 88,
+                glass_dispersion: 64,
+                glass_depth: 70,
                 reduce_motion: true,
                 reduce_transparency: true,
                 custom: [0x101010, 0x202020, 0xf0f0f0, 0x73caff],
@@ -370,7 +391,7 @@ mod tests {
         };
         assert_eq!(Settings::parse(&s.encode()), s);
         let bad = Settings::parse(
-            "poll_secs=1\ngrace_secs=999\ntheme=99\nui_scale=999\nhue_shift=999\nbg_opacity=250\nbg_blur=250\n",
+            "poll_secs=1\ngrace_secs=999\ntheme=99\nui_scale=999\nhue_shift=999\nbg_opacity=250\nbg_blur=250\nglass_refraction=250\nglass_dispersion=250\nglass_depth=250\n",
         );
         assert_eq!(bad.poll_secs, 5);
         assert_eq!(bad.grace_secs, 120);
@@ -378,6 +399,9 @@ mod tests {
         assert_eq!(bad.theme.hue_shift, 180);
         assert_eq!(bad.theme.background_opacity, 100);
         assert_eq!(bad.theme.background_blur, 100);
+        assert_eq!(bad.theme.glass_refraction, 100);
+        assert_eq!(bad.theme.glass_dispersion, 100);
+        assert_eq!(bad.theme.glass_depth, 100);
         assert_eq!(bad.ui_scale, UI_SCALE_MAX);
     }
 }

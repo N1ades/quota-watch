@@ -48,6 +48,51 @@ pub struct Accessibility {
     pub high_contrast: bool,
 }
 
+pub const MAX_GLASS_ELEMENTS: usize = 128;
+
+/// Apple continuous curvature corner type matching `MasterKPG/rust-glass`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlassCorner {
+    /// Continuous squircle (`n = 2.83`, `want = r * 1.35`).
+    Squircle = 0,
+    /// Continuous capsule (`n = 2.18`, `want = half_min * 1.16`).
+    Capsule = 1,
+    /// Pure circular lens (`n = 2.0`).
+    Circle = 2,
+}
+
+/// Optical Liquid Glass material profile matching `MasterKPG/rust-glass` v0.4.0 presets.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlassKind {
+    Card = 0,
+    Sidebar = 1,
+    ActiveBlob = 2,
+    Capsule = 3,
+    Button = 4,
+    PrimaryBtn = 5,
+    Segment = 6,
+    Input = 7,
+    Toggle = 8,
+    Modal = 9,
+    Loupe = 10,
+}
+
+/// 64-byte GPU-aligned optical glass element uploaded to D3D11 `StructuredBuffer<GlassElement>`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GlassElement {
+    /// Logical `(x, y, w, h)`.
+    pub rect: [f32; 4],
+    /// `(corner_radius, corner_kind, material_kind, z_layer)`.
+    pub shape: [f32; 4],
+    /// Normalized sRGB tint `(r, g, b, tint_strength 0..1)`.
+    pub tint: [f32; 4],
+    /// `(hover 0..1, pressed 0..1, active 0..1, bevel_scale)`.
+    pub state: [f32; 4],
+}
+
 struct Glyph {
     left: i32,
     top: i32,
@@ -147,8 +192,10 @@ pub struct Canvas {
     pub split_planes: bool,
     pub window_active: bool,
     pub accessibility: Accessibility,
-    /// Shader uniform block `[f32; 24]` shared with DirectComposition + D3D11 Liquid Glass.
-    pub glass: [f32; 24],
+    /// Shader uniform block `[f32; 28]` shared with DirectComposition + D3D11 Liquid Glass.
+    pub glass: [f32; 28],
+    /// Optical Liquid Glass UI elements evaluated by the D3D11 `rust-glass` shader.
+    pub glass_elements: Vec<GlassElement>,
     pub controls: Vec<Rect>,
     fonts: [FontRef<'static>; 5],
     glyphs: HashMap<(usize, u32, GlyphId), Glyph>,
@@ -175,7 +222,8 @@ impl Canvas {
             split_planes: false,
             window_active: true,
             accessibility: Accessibility::default(),
-            glass: [0.0; 24],
+            glass: [0.0; 28],
+            glass_elements: Vec::with_capacity(64),
             controls: Vec::new(),
             fonts: [reg, semi, bold, sym, mono],
             glyphs: HashMap::new(),
@@ -193,7 +241,8 @@ impl Canvas {
         self.origin_x = 0.0;
         self.origin_y = 0.0;
         self.split_planes = false;
-        self.glass = [0.0; 24];
+        self.glass = [0.0; 28];
+        self.glass_elements.clear();
         self.controls.clear();
         let len = (self.w as usize) * (self.h as usize);
         self.pixels.resize(len, bg | 0xFF00_0000);
@@ -227,6 +276,128 @@ impl Canvas {
             r.w,
             r.h,
         ));
+    }
+
+    /// Registers an interactive or structural UI surface for `MasterKPG/rust-glass` D3D11 optics.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_glass(
+        &mut self,
+        r: Rect,
+        radius: f32,
+        corner: GlassCorner,
+        kind: GlassKind,
+        z_layer: u8,
+        tint_rgb: u32,
+        tint_strength: f32,
+        hover: f32,
+        pressed: f32,
+        active: f32,
+        bevel_scale: f32,
+    ) {
+        if r.w <= 1.0 || r.h <= 1.0 || self.glass_elements.len() >= MAX_GLASS_ELEMENTS {
+            return;
+        }
+        let ch = |shift: u32| f32::from(((tint_rgb >> shift) & 0xFF) as u8) / 255.0;
+        self.glass_elements.push(GlassElement {
+            rect: [r.x + self.origin_x, r.y + self.origin_y, r.w, r.h],
+            shape: [
+                radius.max(0.0),
+                f32::from(corner as u8),
+                f32::from(kind as u8),
+                f32::from(z_layer),
+            ],
+            tint: [ch(16), ch(8), ch(0), tint_strength.clamp(0.0, 1.0)],
+            state: [
+                hover.clamp(0.0, 1.0),
+                pressed.clamp(0.0, 1.0),
+                active.clamp(0.0, 1.0),
+                bevel_scale.clamp(0.25, 2.5),
+            ],
+        });
+    }
+
+    /// Composites the currently rendered dashboard (`content` + `surfaces` + `pixels`) into `content`
+    /// so elevated Liquid Glass sheets (modals) refract and prism-disperse the live UI behind them.
+    pub fn snapshot_backdrop(&mut self) {
+        let len = self.content.len().min(self.pixels.len()).min(self.surfaces.len());
+        let surf_alpha_scale = self.glass[4].clamp(0.18, 0.85);
+        for i in 0..len {
+            let mut c = self.content[i] | 0xFF00_0000;
+            let s = self.surfaces[i];
+            let sa = (((s >> 24) as f32) * surf_alpha_scale).round().clamp(0.0, 255.0) as u8;
+            if sa > 0 {
+                c = blend_px(c, s, sa);
+            }
+            let ink = self.pixels[i];
+            let ia = (ink >> 24) as u8;
+            if ia == 255 {
+                c = ink;
+            } else if ia > 0 {
+                c = blend_px(c, ink, ia);
+            }
+            self.content[i] = c | 0xFF00_0000;
+        }
+    }
+
+    /// Composites a rectangular region of `pixels` into `content` so the chart magnifying loupe
+    /// refracts and magnifies live curves, drop bars, and grid lines.
+    pub fn snapshot_rect_to_content(&mut self, r: Rect) {
+        let x0 = self.sx(r.x + self.origin_x).clamp(0, self.w as i32) as usize;
+        let y0 = self.sx(r.y + self.origin_y).clamp(0, self.h as i32) as usize;
+        let x1 = self.sx(r.x + r.w + self.origin_x).clamp(0, self.w as i32) as usize;
+        let y1 = self.sx(r.y + r.h + self.origin_y).clamp(0, self.h as i32) as usize;
+        let w = self.w as usize;
+        for y in y0..y1 {
+            let row = y * w;
+            for x in x0..x1 {
+                let idx = row + x;
+                let ink = self.pixels[idx];
+                let ia = (ink >> 24) as u8;
+                if ia > 0 {
+                    let base = self.content[idx] | 0xFF00_0000;
+                    self.content[idx] = if ia == 255 {
+                        ink | 0xFF00_0000
+                    } else {
+                        blend_px(base, ink, ia) | 0xFF00_0000
+                    };
+                }
+            }
+        }
+    }
+
+    /// Soft ambient luminance glow drawn into the underlay `content` buffer so every curved glass
+    /// element has subtle internal light to refract even on quiet dark/light pages.
+    pub fn ambient_wash(&mut self, cx: f32, cy: f32, radius: f32, rgb: u32, max_alpha: u8) {
+        if radius <= 1.0 || max_alpha == 0 {
+            return;
+        }
+        let sc = self.scale;
+        let pcx = (cx + self.origin_x) * sc;
+        let pcy = (cy + self.origin_y) * sc;
+        let pr = radius * sc;
+        let inv_r2 = 1.0 / (pr * pr).max(1.0);
+        let x0 = (pcx - pr).floor().clamp(0.0, self.w as f32) as usize;
+        let y0 = (pcy - pr).floor().clamp(0.0, self.h as f32) as usize;
+        let x1 = (pcx + pr).ceil().clamp(0.0, self.w as f32) as usize;
+        let y1 = (pcy + pr).ceil().clamp(0.0, self.h as f32) as usize;
+        let w = self.w as usize;
+        let a_max = f32::from(max_alpha);
+        for y in y0..y1 {
+            let dy = (y as f32 + 0.5) - pcy;
+            let dy2 = dy * dy;
+            let row = y * w;
+            for x in x0..x1 {
+                let dx = (x as f32 + 0.5) - pcx;
+                let d2 = (dx * dx + dy2) * inv_r2;
+                if d2 < 1.0 {
+                    let f = 1.0 - d2;
+                    let a = (f * f * a_max).round() as u8;
+                    if a > 0 {
+                        self.pixels[row + x] = blend_px(self.pixels[row + x], rgb, a);
+                    }
+                }
+            }
+        }
     }
 
     fn sx(&self, v: f32) -> i32 {
@@ -338,16 +509,6 @@ impl Canvas {
             std::mem::swap(&mut self.pixels, &mut self.surfaces);
             self.rect_layer(r, radius, 0.0, rgb, alpha);
             std::mem::swap(&mut self.pixels, &mut self.surfaces);
-            // Keep unfilled controls clearly outlined at low glass opacity (Apple HIG 2026).
-            if self.glass[4] < 0.36 && r.h >= 12.0 && r.h < 72.0 && r.w >= 16.0 && alpha >= 150 {
-                let edge = if self.glass[3] > 0.5 {
-                    0xf6_f7ff
-                } else {
-                    0x19_1a25
-                };
-                let a = ((1.0 - self.glass[4] / 0.36) * 110.0).round() as u8;
-                self.rect_layer(r, radius, 1.0, edge, a);
-            }
             return;
         }
         self.rect_layer(r, radius, 0.0, rgb, alpha);
@@ -802,75 +963,80 @@ impl Canvas {
     #[cfg(test)]
     pub fn save_png(&self, path: &std::path::Path, bg: u32) -> Result<(), String> {
         let flat = self.flatten_opaque(bg);
-        let w = self.w as usize;
-        let h = self.h as usize;
-        let mut raw = Vec::with_capacity(h * (1 + w * 3));
-        for y in 0..h {
-            raw.push(0); // filter type 0 (None)
-            for x in 0..w {
-                let px = flat[y * w + x];
-                raw.push(((px >> 16) & 0xFF) as u8);
-                raw.push(((px >> 8) & 0xFF) as u8);
-                raw.push((px & 0xFF) as u8);
-            }
-        }
-        let mut zlib = Vec::with_capacity(raw.len() + (raw.len() / 65535 + 1) * 5 + 6);
-        zlib.push(0x78);
-        zlib.push(0x01);
-        let mut offset = 0usize;
-        while offset < raw.len() {
-            let chunk_len = (raw.len() - offset).min(65535);
-            let is_last = offset + chunk_len >= raw.len();
-            zlib.push(u8::from(is_last));
-            zlib.extend_from_slice(&(chunk_len as u16).to_le_bytes());
-            zlib.extend_from_slice(&(!(chunk_len as u16)).to_le_bytes());
-            zlib.extend_from_slice(&raw[offset..offset + chunk_len]);
-            offset += chunk_len;
-        }
-        let mut a = 1u32;
-        let mut b = 0u32;
-        for &byte in &raw {
-            a = (a + u32::from(byte)) % 65521;
-            b = (b + a) % 65521;
-        }
-        zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
-
-        fn crc32(kind: &[u8; 4], data: &[u8]) -> u32 {
-            let mut crc = 0xFFFF_FFFFu32;
-            for &byte in kind.iter().chain(data.iter()) {
-                crc ^= u32::from(byte);
-                for _ in 0..8 {
-                    crc = if crc & 1 != 0 {
-                        (crc >> 1) ^ 0xEDB8_8320
-                    } else {
-                        crc >> 1
-                    };
-                }
-            }
-            !crc
-        }
-        fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
-            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-            out.extend_from_slice(kind);
-            out.extend_from_slice(data);
-            out.extend_from_slice(&crc32(kind, data).to_be_bytes());
-        }
-
-        let mut png = Vec::with_capacity(zlib.len() + 64);
-        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
-        let mut ihdr = [0u8; 13];
-        ihdr[0..4].copy_from_slice(&self.w.to_be_bytes());
-        ihdr[4..8].copy_from_slice(&self.h.to_be_bytes());
-        ihdr[8] = 8; // 8-bit RGB
-        ihdr[9] = 2; // truecolor
-        push_chunk(&mut png, b"IHDR", &ihdr);
-        push_chunk(&mut png, b"IDAT", &zlib);
-        push_chunk(&mut png, b"IEND", &[]);
-        if let Some(p) = path.parent() {
-            let _ = std::fs::create_dir_all(p);
-        }
-        std::fs::write(path, png).map_err(|e| e.to_string())
+        write_rgb_png(path, self.w, self.h, &flat)
     }
+}
+
+#[cfg(test)]
+pub fn write_rgb_png(path: &std::path::Path, width: u32, height: u32, pixels: &[u32]) -> Result<(), String> {
+    let w = width as usize;
+    let h = height as usize;
+    let mut raw = Vec::with_capacity(h * (1 + w * 3));
+    for y in 0..h {
+        raw.push(0); // filter type 0 (None)
+        for x in 0..w {
+            let px = pixels[y * w + x];
+            raw.push(((px >> 16) & 0xFF) as u8);
+            raw.push(((px >> 8) & 0xFF) as u8);
+            raw.push((px & 0xFF) as u8);
+        }
+    }
+    let mut zlib = Vec::with_capacity(raw.len() + (raw.len() / 65535 + 1) * 5 + 6);
+    zlib.push(0x78);
+    zlib.push(0x01);
+    let mut offset = 0usize;
+    while offset < raw.len() {
+        let chunk_len = (raw.len() - offset).min(65535);
+        let is_last = offset + chunk_len >= raw.len();
+        zlib.push(u8::from(is_last));
+        zlib.extend_from_slice(&(chunk_len as u16).to_le_bytes());
+        zlib.extend_from_slice(&(!(chunk_len as u16)).to_le_bytes());
+        zlib.extend_from_slice(&raw[offset..offset + chunk_len]);
+        offset += chunk_len;
+    }
+    let mut a = 1u32;
+    let mut b = 0u32;
+    for &byte in &raw {
+        a = (a + u32::from(byte)) % 65521;
+        b = (b + a) % 65521;
+    }
+    zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
+
+    fn crc32(kind: &[u8; 4], data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in kind.iter().chain(data.iter()) {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+    fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&crc32(kind, data).to_be_bytes());
+    }
+
+    let mut png = Vec::with_capacity(zlib.len() + 64);
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = 8; // 8-bit RGB
+    ihdr[9] = 2; // truecolor
+    push_chunk(&mut png, b"IHDR", &ihdr);
+    push_chunk(&mut png, b"IDAT", &zlib);
+    push_chunk(&mut png, b"IEND", &[]);
+    if let Some(p) = path.parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
+    std::fs::write(path, png).map_err(|e| e.to_string())
 }
 
 fn rasterize_glyph<F: ab_glyph::Font>(fref: &F, use_gid: GlyphId, spx: f32) -> Glyph {

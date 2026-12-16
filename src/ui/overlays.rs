@@ -6,10 +6,10 @@ use super::{
     EditField, Overlay, Paint, Startup, UiAction, UiState, draw_btn, draw_input, draw_segment,
     draw_slider, draw_toggle, scale_stop_labels,
 };
-use crate::canvas::{Canvas, Font, Rect};
+use crate::canvas::{Canvas, Font, GlassCorner, GlassKind, Rect};
 use crate::config::UI_SCALE_STOPS;
 use crate::native::InputState;
-use crate::theme::{self, NAMES, PRESETS, Theme};
+use crate::theme::{self, GLASS_PRESETS, NAMES, PRESETS, Theme};
 use crate::tracker::DashboardSnapshot;
 use crate::updater::{self, UpdateStatus};
 use std::time::Duration;
@@ -36,7 +36,7 @@ pub fn draw(
     inp: InputState,
 ) -> UiAction {
     let (mw, mh) = match ui.overlay {
-        Overlay::Appearance => (796.0, 560.0),
+        Overlay::Appearance => (816.0, 622.0),
         Overlay::Options => (496.0, 444.0),
         Overlay::Updates => (496.0, 344.0),
         Overlay::None => return UiAction::None,
@@ -51,9 +51,9 @@ pub fn draw(
         return UiAction::None;
     }
 
-    // Exact Nyades Pulse translucent modal architecture:
-    // Clear underlying ink strictly inside `modal` (no opaque black full-window scrim!),
-    // then paint the modal container onto `surfaces` so Background Opacity & Blur preview live!
+    // Elevated Apple Liquid Glass modal sheet:
+    // Clear underlying sharp ink strictly inside `modal` (while `content` already holds the
+    // live dashboard snapshot for bicubic refraction & Cauchy dispersion around the curved rim!).
     cv.cut_ink(modal, 18.0);
     let sheet_bg = if p.dark {
         theme::blend(p.panel, p.bg, 0.18)
@@ -61,13 +61,23 @@ pub fn draw(
         0xfd_fdff
     };
     cv.rounded(modal, 18.0, sheet_bg, 255);
-    cv.ring_alpha(
-        modal,
-        18.0,
-        1.15,
-        p.edge,
-        if p.solid { 255 } else { 215 },
-    );
+    if p.solid {
+        cv.ring_alpha(modal, 18.0, 1.15, p.edge, 255);
+    } else {
+        cv.push_glass(
+            modal,
+            18.0,
+            GlassCorner::Squircle,
+            GlassKind::Modal,
+            3,
+            sheet_bg,
+            0.54,
+            0.0,
+            0.0,
+            0.0,
+            1.15,
+        );
+    }
 
     match ui.overlay {
         Overlay::Appearance => draw_appearance(cv, p, ui, modal, inp),
@@ -137,7 +147,7 @@ fn draw_appearance(
         p,
         modal,
         &format!("Appearance  ·  {preset_name}"),
-        "Windows 11 Liquid Glass translucency, HostBackdrop blur, and visual palette studio",
+        "Apple Liquid Glass refraction, Cauchy RGB prism dispersion, blur, and visual palette studio",
         inp,
     ) {
         ui.commit_edit();
@@ -177,13 +187,29 @@ fn draw_appearance(
             p.raised
         };
         cv.rounded(r, 8.5, fill, 255);
-        cv.ring_alpha(
-            r,
-            8.5,
-            if active { 1.6 } else { 1.0 },
-            if active { p.accent } else { p.line },
-            if active { 255 } else { 170 },
-        );
+        if p.solid {
+            cv.ring_alpha(
+                r,
+                8.5,
+                if active { 1.6 } else { 1.0 },
+                if active { p.accent } else { p.line },
+                if active { 255 } else { 170 },
+            );
+        } else {
+            cv.push_glass(
+                r,
+                8.5,
+                GlassCorner::Squircle,
+                if active { GlassKind::ActiveBlob } else { GlassKind::Button },
+                4,
+                fill,
+                if active { 0.58 } else { 0.44 },
+                if hov { 1.0 } else { 0.0 },
+                if hov && inp.down { 1.0 } else { 0.0 },
+                if active { 1.0 } else { 0.0 },
+                0.8,
+            );
+        }
         // 4-color mini swatch strip (always in crisp ink)
         let pr = PRESETS[usize::from(i)];
         for (si, &sw_col) in pr.iter().enumerate() {
@@ -254,13 +280,29 @@ fn draw_appearance(
             p.raised
         };
         cv.rounded(r, 8.0, fill, 255);
-        cv.ring_alpha(
-            r,
-            8.0,
-            if sel { 1.6 } else { 1.0 },
-            if sel { p.accent } else { p.line },
-            if sel { 255 } else { 170 },
-        );
+        if p.solid {
+            cv.ring_alpha(
+                r,
+                8.0,
+                if sel { 1.6 } else { 1.0 },
+                if sel { p.accent } else { p.line },
+                if sel { 255 } else { 170 },
+            );
+        } else {
+            cv.push_glass(
+                r,
+                8.0,
+                GlassCorner::Squircle,
+                if sel { GlassKind::ActiveBlob } else { GlassKind::Button },
+                4,
+                fill,
+                if sel { 0.56 } else { 0.42 },
+                if hov { 1.0 } else { 0.0 },
+                if hov && inp.down { 1.0 } else { 0.0 },
+                if sel { 1.0 } else { 0.0 },
+                0.75,
+            );
+        }
         let col = ui.settings.theme.custom[i];
         cv.dot(r.x + 13.0, r.y + 15.0, 5.5, col);
         cv.ring_alpha(Rect::new(r.x + 7.5, r.y + 9.5, 11.0, 11.0), 5.5, 0.9, p.edge, 210);
@@ -293,7 +335,7 @@ fn draw_appearance(
     };
 
     // ── 2D Saturation × Brightness Color Canvas ──
-    let sv_r = Rect::new(lx, slots_y + 38.0, col_w, 116.0);
+    let sv_r = Rect::new(lx, slots_y + 38.0, col_w, 128.0);
     cv.register(sv_r);
     cv.hsv_square(sv_r, hue_deg, 10.0);
     cv.ring_alpha(sv_r, 10.0, 1.0, p.edge, 210);
@@ -418,7 +460,28 @@ fn draw_appearance(
         true,
     );
 
-    // ── Right Column: Nyades Pulse Hue Shift, Glass Opacity & Blur, Scale, Accessibility ──
+    // ── UI Scale cleanly anchored at bottom of Left Column ──
+    let scale_y = hex_y + 44.0;
+    cv.fill_ink(Rect::new(lx, scale_y - 8.0, col_w, 1.0), p.line, 150);
+    cv.text(Font::Semibold, 11.5, lx, scale_y + 2.0, p.muted, "UI SCALE (CTRL + WHEEL)");
+    let labels = scale_stop_labels();
+    let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let cur_sc = UI_SCALE_STOPS
+        .iter()
+        .position(|&s| s == ui.settings.ui_scale)
+        .unwrap_or(3);
+    if let Some(idx) = draw_segment(
+        cv,
+        p,
+        Rect::new(lx, scale_y + 20.0, col_w, 30.0),
+        &label_refs,
+        cur_sc,
+        inp,
+    ) {
+        ui.settings.ui_scale = UI_SCALE_STOPS[idx];
+    }
+
+    // ── Right Column: Accent Hue Shift + Apple Liquid Glass Optical Studio + Accessibility ──
     let mut ry = top_y;
     let shift = ui.settings.theme.hue_shift;
     cv.text(Font::Semibold, 12.5, rx, ry + 3.0, p.muted, "Accent hue");
@@ -446,12 +509,12 @@ fn draw_appearance(
     ) {
         ui.settings.theme.hue_shift = 0;
     }
-    ry += 30.0;
+    ry += 28.0;
 
     // Full rainbow Accent Hue Shift rail (matching Nyades Pulse)
-    let shift_r = Rect::new(rx, ry, col_w, 24.0);
+    let shift_r = Rect::new(rx, ry, col_w, 22.0);
     cv.register(shift_r);
-    let bar_r = Rect::new(rx, ry + 7.0, col_w, 10.0);
+    let bar_r = Rect::new(rx, ry + 6.0, col_w, 10.0);
     let base_acc = ui.settings.theme.original()[3];
     let (base_h, _, _) = theme::rgb_to_hsv(if base_acc == 0 || base_acc == 0xffffff {
         0x6d_dbd9
@@ -470,14 +533,29 @@ fn draw_appearance(
         let frac = ((inp.mx - bar_r.x) / bar_r.w.max(1.0)).clamp(0.0, 1.0);
         ui.settings.theme.hue_shift = (frac * 360.0 - 180.0).round().clamp(-180.0, 180.0) as i16;
     }
-    ry += 34.0;
+    ry += 30.0;
 
     cv.fill_ink(Rect::new(rx, ry, col_w, 1.0), p.line, 160);
-    ry += 12.0;
-    cv.text(Font::Semibold, 11.5, rx, ry, p.muted, "GLASS & EFFECTS");
-    ry += 20.0;
+    ry += 10.0;
+    cv.text(Font::Semibold, 11.5, rx, ry, p.muted, "APPLE LIQUID GLASS OPTICS");
+    ry += 18.0;
 
-    // Background opacity (0..100%) — pauses when Reduce transparency / OS solid is active
+    // 4 one-click Apple Liquid Glass optical presets (Clear | Frost | Prism | Subtle)
+    let g_names: [&str; 4] = [
+        GLASS_PRESETS[0].name,
+        GLASS_PRESETS[1].name,
+        GLASS_PRESETS[2].name,
+        GLASS_PRESETS[3].name,
+    ];
+    let active_gp = ui.settings.theme.active_glass_preset().unwrap_or(usize::MAX);
+    if let Some(idx) = draw_segment(cv, p, Rect::new(rx, ry, col_w, 28.0), &g_names, active_gp, inp)
+    {
+        ui.appearance_undo = Some(ui.settings.theme);
+        ui.settings.theme.apply_glass_preset(idx);
+    }
+    ry += 36.0;
+
+    // Background opacity (0..100%)
     if p.solid {
         cv.text(
             Font::Semibold,
@@ -498,7 +576,7 @@ fn draw_appearance(
             cv,
             p,
             "bg_opacity",
-            Rect::new(rx, ry, col_w, 38.0),
+            Rect::new(rx, ry, col_w, 36.0),
             "Background opacity",
             &op_txt,
             &mut opacity,
@@ -509,11 +587,11 @@ fn draw_appearance(
             ui.settings.theme.background_opacity = opacity.round().clamp(0.0, 100.0) as u8;
         }
     }
-    ry += 46.0;
+    ry += 42.0;
 
-    // Background blur (0..100%) — pauses at 100% opacity or Reduce transparency (exact Nyades Pulse)
-    let blur_paused = p.solid || ui.settings.theme.background_opacity >= 100;
-    if blur_paused {
+    // Background blur (0..100%)
+    let optics_paused = p.solid || ui.settings.theme.background_opacity >= 100;
+    if optics_paused {
         cv.text(Font::Semibold, 12.5, rx, ry + 8.0, p.muted, "Background blur");
         cv.text_right(
             Font::Semibold,
@@ -531,7 +609,7 @@ fn draw_appearance(
             cv,
             p,
             "bg_blur",
-            Rect::new(rx, ry, col_w, 38.0),
+            Rect::new(rx, ry, col_w, 36.0),
             "Background blur",
             &blur_txt,
             &mut blur,
@@ -544,55 +622,135 @@ fn draw_appearance(
     }
     ry += 42.0;
 
-    // Honest Nyades Pulse dynamic blur/transparency hint
+    // Optical Lens Refraction (0..100%)
+    if optics_paused {
+        cv.text(Font::Semibold, 12.5, rx, ry + 8.0, p.muted, "Refraction");
+        cv.text_right(
+            Font::Semibold,
+            12.5,
+            rx + col_w,
+            ry + 8.0,
+            p.muted,
+            &format!("Paused ({}%)", ui.settings.theme.glass_refraction),
+        );
+    } else {
+        let mut refr = f32::from(ui.settings.theme.glass_refraction);
+        let refr_txt = format!("{}%", ui.settings.theme.glass_refraction);
+        if draw_slider(
+            ui,
+            cv,
+            p,
+            "glass_refraction",
+            Rect::new(rx, ry, col_w, 36.0),
+            "Refraction",
+            &refr_txt,
+            &mut refr,
+            0.0,
+            100.0,
+            inp,
+        ) {
+            ui.settings.theme.glass_refraction = refr.round().clamp(0.0, 100.0) as u8;
+        }
+    }
+    ry += 42.0;
+
+    // Cauchy RGB Chromatic Dispersion (0..100%)
+    if optics_paused {
+        cv.text(Font::Semibold, 12.5, rx, ry + 8.0, p.muted, "Dispersion (RGB prism)");
+        cv.text_right(
+            Font::Semibold,
+            12.5,
+            rx + col_w,
+            ry + 8.0,
+            p.muted,
+            &format!("Paused ({}%)", ui.settings.theme.glass_dispersion),
+        );
+    } else {
+        let mut disp = f32::from(ui.settings.theme.glass_dispersion);
+        let disp_txt = format!("{}%", ui.settings.theme.glass_dispersion);
+        if draw_slider(
+            ui,
+            cv,
+            p,
+            "glass_dispersion",
+            Rect::new(rx, ry, col_w, 36.0),
+            "Dispersion (RGB prism)",
+            &disp_txt,
+            &mut disp,
+            0.0,
+            100.0,
+            inp,
+        ) {
+            ui.settings.theme.glass_dispersion = disp.round().clamp(0.0, 100.0) as u8;
+        }
+    }
+    ry += 42.0;
+
+    // Glass Depth, Bevel Thickness & Specular Rim (0..100%)
+    if optics_paused {
+        cv.text(Font::Semibold, 12.5, rx, ry + 8.0, p.muted, "Glass depth & rim");
+        cv.text_right(
+            Font::Semibold,
+            12.5,
+            rx + col_w,
+            ry + 8.0,
+            p.muted,
+            &format!("Paused ({}%)", ui.settings.theme.glass_depth),
+        );
+    } else {
+        let mut depth = f32::from(ui.settings.theme.glass_depth);
+        let depth_txt = format!("{}%", ui.settings.theme.glass_depth);
+        if draw_slider(
+            ui,
+            cv,
+            p,
+            "glass_depth",
+            Rect::new(rx, ry, col_w, 36.0),
+            "Glass depth & rim",
+            &depth_txt,
+            &mut depth,
+            0.0,
+            100.0,
+            inp,
+        ) {
+            ui.settings.theme.glass_depth = depth.round().clamp(0.0, 100.0) as u8;
+        }
+    }
+    ry += 40.0;
+
+    // Truthful live optical status note
     let blur_note = if cv.accessibility.high_contrast {
-        "Windows high contrast active. Glass effects are paused."
+        "Windows high contrast active. Glass optics are paused."
     } else if cv.accessibility.solid {
         "Transparency effects are turned off in Windows settings."
     } else if p.solid && !ui.settings.theme.reduce_transparency {
         "Desktop glass compositor unavailable. Preferences are saved."
     } else if p.solid {
-        "Turn off Reduce transparency to adjust opacity and blur."
+        "Turn off Reduce transparency to enable Liquid Glass optics."
     } else if ui.settings.theme.background_opacity >= 100 {
-        "Lower opacity below 100% to see HostBackdrop blur behind the window."
-    } else if ui.settings.theme.background_blur == 0 {
-        "Windows behind Quota Watch stay sharp (0% blur)."
-    } else if ui.settings.theme.background_opacity == 0 {
-        "Zero fill — only desktop HostBackdrop blur is active."
+        "Lower opacity below 100% to see desktop refraction and blur."
+    } else if ui.settings.theme.glass_refraction == 0 && ui.settings.theme.glass_dispersion == 0 {
+        "Refraction at 0% — flat frosted blur without lens bending."
     } else {
-        "Blur softens windows behind Quota Watch, never text or gauges."
+        "Live desktop lens refraction + curved squircle glass & RGB prism on every control."
     };
     cv.text(Font::Regular, 11.0, rx, ry, p.muted, blur_note);
-    ry += 24.0;
+    ry += 22.0;
 
     cv.fill_ink(Rect::new(rx, ry, col_w, 1.0), p.line, 160);
-    ry += 12.0;
-
-    cv.text(Font::Semibold, 11.5, rx, ry, p.muted, "UI SCALE (CTRL + WHEEL)");
-    ry += 18.0;
-    let labels = scale_stop_labels();
-    let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
-    let cur_sc = UI_SCALE_STOPS
-        .iter()
-        .position(|&s| s == ui.settings.ui_scale)
-        .unwrap_or(3);
-    if let Some(idx) = draw_segment(cv, p, Rect::new(rx, ry, col_w, 30.0), &label_refs, cur_sc, inp)
-    {
-        ui.settings.ui_scale = UI_SCALE_STOPS[idx];
-    }
-    ry += 42.0;
+    ry += 10.0;
 
     if draw_toggle(
         cv,
         p,
-        Rect::new(rx, ry, col_w, 30.0),
+        Rect::new(rx, ry, col_w, 28.0),
         "Reduce transparency",
         ui.settings.theme.reduce_transparency,
         inp,
     ) {
         ui.settings.theme.reduce_transparency = !ui.settings.theme.reduce_transparency;
     }
-    ry += 38.0;
+    ry += 34.0;
     let motion_lbl = if cv.accessibility.still || cv.accessibility.high_contrast {
         "Reduce motion · Windows"
     } else {
@@ -601,7 +759,7 @@ fn draw_appearance(
     if draw_toggle(
         cv,
         p,
-        Rect::new(rx, ry, col_w, 30.0),
+        Rect::new(rx, ry, col_w, 28.0),
         motion_lbl,
         ui.settings.theme.reduce_motion,
         inp,
@@ -857,7 +1015,23 @@ fn draw_updates(
     let w = modal.w - pad * 2.0;
     let status_r = Rect::new(x, modal.y + 80.0, w, 118.0);
     cv.rounded(status_r, 12.0, p.raised, 255);
-    cv.ring_alpha(status_r, 12.0, 1.0, p.line, 180);
+    if p.solid {
+        cv.ring_alpha(status_r, 12.0, 1.0, p.line, 180);
+    } else {
+        cv.push_glass(
+            status_r,
+            12.0,
+            GlassCorner::Squircle,
+            GlassKind::Card,
+            4,
+            p.raised,
+            0.48,
+            0.0,
+            0.0,
+            0.0,
+            0.9,
+        );
+    }
 
     let (headline, detail, col) = match &snap.update {
         UpdateStatus::Idle => (

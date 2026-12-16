@@ -4,7 +4,7 @@
 
 use super::{Paint, UiAction, UiState, draw_btn, draw_card, draw_segment, group_index, group_tabs, mode_index, range_index};
 use crate::antigravity::BucketId;
-use crate::canvas::{Canvas, Font, Rect};
+use crate::canvas::{Canvas, Font, GlassCorner, GlassKind, Rect};
 use crate::config::{ChartMode, ChartRange, ModelGroup};
 use crate::native::InputState;
 use crate::sync;
@@ -509,7 +509,7 @@ fn draw_timeline(
             );
         }
 
-        // Interactive Liquid Glass Magnifying Loupe on hover
+        // Interactive Liquid Glass Magnifying Loupe on hover (MasterKPG/rust-glass Material::LENS)
         if plot.contains(inp.mx, inp.my) && !p5.is_empty() {
             if let Some(&(nx, ny, rem, ts)) = p5
                 .iter()
@@ -518,9 +518,23 @@ fn draw_timeline(
                 cv.fill_ink(Rect::new(nx, plot.y, 1.0, plot.h), p.fg, 70);
                 cv.dot(nx, ny, 5.0, p.accent);
                 if !p.still && !p.solid {
+                    cv.snapshot_rect_to_content(plot.inflate(32.0));
                     cv.glass[12] = nx;
                     cv.glass[13] = ny;
-                    cv.glass[14] = 26.0;
+                    cv.glass[14] = 28.0;
+                    cv.push_glass(
+                        Rect::new(nx - 28.0, ny - 28.0, 56.0, 56.0),
+                        28.0,
+                        GlassCorner::Circle,
+                        GlassKind::Loupe,
+                        4,
+                        p.fg,
+                        0.04,
+                        1.0,
+                        if inp.down { 1.0 } else { 0.0 },
+                        1.0,
+                        1.0,
+                    );
                 }
                 let tip = format!(
                     "{} · 5h {:.1}%",
@@ -528,10 +542,30 @@ fn draw_timeline(
                     rem
                 );
                 let tw = cv.measure(Font::Semibold, 11.5, &tip) + 16.0;
-                let tx = (nx + 12.0).min(plot.x + plot.w - tw - 4.0);
-                let tr = Rect::new(tx, plot.y + 6.0, tw, 22.0);
-                cv.rounded_ink(tr, 11.0, p.panel, 235);
-                cv.ring_alpha(tr, 11.0, 1.0, p.accent, 170);
+                let tx = if nx + 34.0 + tw <= plot.x + plot.w - 4.0 {
+                    nx + 34.0
+                } else {
+                    (nx - tw - 34.0).max(plot.x + 4.0)
+                };
+                let tr = Rect::new(tx, (ny - 11.0).clamp(plot.y + 4.0, plot.y + plot.h - 26.0), tw, 22.0);
+                if p.solid {
+                    cv.rounded_ink(tr, 11.0, p.panel, 235);
+                    cv.ring_alpha(tr, 11.0, 1.0, p.accent, 170);
+                } else {
+                    cv.push_glass(
+                        tr,
+                        11.0,
+                        GlassCorner::Capsule,
+                        GlassKind::Capsule,
+                        4,
+                        p.panel,
+                        0.68,
+                        0.0,
+                        0.0,
+                        1.0,
+                        0.85,
+                    );
+                }
                 cv.text_clip(Font::Semibold, 11.5, tr, p.fg, &tip, true);
             }
         }
@@ -602,14 +636,26 @@ fn draw_pools_strip(
             || (!bucket_id.is_gemini() && ui.settings.group == ModelGroup::ThirdParty);
         let hov = cell.contains(inp.mx, inp.my);
         if selected || hov {
-            cv.rounded(
-                cell,
-                11.0,
-                theme::blend(p.raised, p.accent, if selected { 0.14 } else { 0.06 }),
-                255,
-            );
-            if selected {
-                cv.ring_alpha(cell, 11.0, 1.0, p.accent, 140);
+            let tint = theme::blend(p.raised, p.accent, if selected { 0.16 } else { 0.06 });
+            cv.rounded(cell, 11.0, tint, 255);
+            if p.solid {
+                if selected {
+                    cv.ring_alpha(cell, 11.0, 1.0, p.accent, 140);
+                }
+            } else {
+                cv.push_glass(
+                    cell,
+                    11.0,
+                    GlassCorner::Squircle,
+                    if selected { GlassKind::ActiveBlob } else { GlassKind::Button },
+                    2,
+                    tint,
+                    if selected { 0.52 } else { 0.34 },
+                    if hov { 1.0 } else { 0.0 },
+                    if hov && inp.down { 1.0 } else { 0.0 },
+                    if selected { 1.0 } else { 0.0 },
+                    0.85,
+                );
             }
         }
         cv.text(

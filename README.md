@@ -1,6 +1,6 @@
 # Quota Watch
 
-![Platform: Windows 11](docs/badge-platform.svg) ![Rust: 2024](docs/badge-rust.svg) ![Binary Size: ~1.1 MB](docs/badge-binary.svg) ![Idle Tray RAM: ~1–2 MiB](docs/badge-ram.svg) ![License: MIT](docs/badge-license.svg)
+![Platform: Windows 11](docs/badge-platform.svg) ![Rust: 2024](docs/badge-rust.svg) ![Binary Size: ~1.2 MB](docs/badge-binary.svg) ![Idle Tray RAM: ~1–2 MiB](docs/badge-ram.svg) ![License: MIT](docs/badge-license.svg)
 
 Lightweight native Windows 11 **Liquid Glass** desktop utility and system-tray monitor for shared **Google Antigravity** quotas (`Gemini` and `Claude/GPT`, 5-hour & weekly pools).
 
@@ -14,10 +14,10 @@ Tracks how much quota **you** used on this PC vs **other devices**, syncs live p
 
 ## Features
 
-### Native Windows 11 Liquid Glass UI
-- **Real DWM HostBackdrop blur & optical glass**: Frameless rounded window (`DWMWCP_ROUND`), Windows `HostBackdropBrush` + Direct2D `GaussianBlur`, adaptive neutral tint, and a D3D11 premultiplied Fresnel/specular/loupe HLSL shader with automatic GDI fallback.
-- **Full Appearance Studio**: 6 curated presets (`Dark`, `Light`, `Violet`, `Rose`, `Ocean`, `Forest`), Custom 4-color RGB/Hex editor, Accent Hue Shift (`-180°..+180°`), Background Opacity (`0%–100%`), Background Blur (`0%–100%`), UI Scale (`75%–150%` or `Ctrl + Mouse Wheel`), **Reduce Transparency**, and **Reduce Motion** (automatically respecting Windows accessibility settings).
-- **Minimal footprint**: Single ~1.1 MB native Windows x64 executable with zero external runtime dependencies. The GPU/UI child process exits completely when closed to the system tray, leaving the background tray daemon at ~1–4 MiB RAM and 0% idle CPU.
+### Native Windows 11 Apple Liquid Glass UI
+- **Mathematically faithful optical refraction**: Frameless rounded Windows 11 window (`DWMWCP_ROUND`) combining DWM `HostBackdropBrush` convex magnification & thin perimeter desktop refraction strips with a D3D11 5-level bicubic mipmap pyramid and full Liquid Glass optical pixel shader (continuous Apple squircle/capsule SDFs, quarter-circle bevel + outer ring + raised-shoulder pinch, Cauchy RGB spectral chromatic dispersion with 8-step supersampling, directional caustics, dual-profile specular rims, tinted drop shadows, live modal dashboard refraction, and a crystal-clear chart magnifying loupe) — with zero screen-capture hacks and automatic GDI fallback.
+- **Configurable Appearance & Optics Studio**: 6 theme presets (`Dark`, `Light`, `Violet`, `Rose`, `Ocean`, `Forest`), 2D HSV Saturation×Brightness color picker + rainbow Hue spectrum + 12 quick swatches + Hex/WCAG readout, Accent Hue Shift (`-180°..+180°`), 4 one-click optical presets (`Clear`, `Frost`, `Prism`, `Subtle`), live sliders for **Background opacity**, **Background blur**, **Refraction**, **Dispersion (RGB prism)**, and **Glass depth & rim**, UI Scale (`75%–150%` or `Ctrl + Mouse Wheel`), **Reduce Transparency**, and **Reduce Motion**.
+- **Minimal footprint**: Single ~1.2 MB native Windows x64 executable with zero external runtime dependencies. The GPU/UI child process exits completely when closed to the system tray, leaving the background tray daemon at ~1–4 MiB RAM and 0% idle CPU.
 
 ### Zero-Knowledge Multi-PC Team Sync
 - **Live per-member visibility**: Install Quota Watch on multiple PCs sharing a plan and enter the same **Group code** (`QW-XXXX-XXXX-XXXX-XXXX`). Everyone immediately sees each member's live 5h & weekly usage, burn rate, tokens, online presence, and reconciled pool breakdown.
@@ -42,7 +42,8 @@ Tracks how much quota **you** used on this PC vs **other devices**, syncs live p
 - Stages a helper binary that performs an atomic `ReplaceFileW` swap, verifies `--update-identity` and live `--update-health` startup acknowledgement, and **automatically rolls back** if anything fails.
 
 <p align="center">
-  <img src="docs/preview-overview-light.png" alt="Quota Watch — Light Porcelain Theme" width="100%"/>
+  <img src="docs/preview-overview-light.png" alt="Quota Watch — Light Clear Apple Liquid Glass" width="49%"/>
+  <img src="docs/preview-appearance.png" alt="Quota Watch — Appearance & Apple Liquid Glass Optics Studio" width="49%"/>
 </p>
 
 ---

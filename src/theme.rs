@@ -26,13 +26,65 @@ const FAMILY_PRESETS: [u32; 6] = [
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GlassPreset {
+    pub name: &'static str,
+    pub opacity: u8,
+    pub blur: u8,
+    pub refraction: u8,
+    pub dispersion: u8,
+    pub depth: u8,
+}
+
+/// Curated Apple Liquid Glass optical profiles (Clear, Frost, Crystal Prism, Subtle).
+pub const GLASS_PRESETS: [GlassPreset; 4] = [
+    GlassPreset {
+        name: "Clear",
+        opacity: 8,
+        blur: 26,
+        refraction: 84,
+        dispersion: 60,
+        depth: 64,
+    },
+    GlassPreset {
+        name: "Frost",
+        opacity: 9,
+        blur: 69,
+        refraction: 72,
+        dispersion: 52,
+        depth: 58,
+    },
+    GlassPreset {
+        name: "Prism",
+        opacity: 6,
+        blur: 14,
+        refraction: 96,
+        dispersion: 94,
+        depth: 76,
+    },
+    GlassPreset {
+        name: "Subtle",
+        opacity: 22,
+        blur: 78,
+        refraction: 32,
+        dispersion: 16,
+        depth: 36,
+    },
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Theme {
     pub index: u8,
     pub hue_shift: i16,
-    /// `0..=100` (default `18` for clear Apple Liquid Glass translucency with desktop blur).
+    /// `0..=100` (default `9` matching Nyades Pulse clear Liquid Glass translucency).
     pub background_opacity: u8,
-    /// `0..=100` (default `68` smooth Windows D2D HostBackdrop Gaussian blur).
+    /// `0..=100` (default `69` smooth Windows D2D HostBackdrop Gaussian blur).
     pub background_blur: u8,
+    /// `0..=100` (default `72` Apple Liquid Glass curved bevel & lens refraction strength).
+    pub glass_refraction: u8,
+    /// `0..=100` (default `52` Cauchy RGB spectral chromatic dispersion strength).
+    pub glass_dispersion: u8,
+    /// `0..=100` (default `58` optical glass thickness, bevel width, caustics & specular rim).
+    pub glass_depth: u8,
     pub reduce_motion: bool,
     pub reduce_transparency: bool,
     /// Background, panel, text and accent as 0xRRGGBB.
@@ -46,6 +98,9 @@ impl Default for Theme {
             hue_shift: 0,
             background_opacity: 9,
             background_blur: 69,
+            glass_refraction: 72,
+            glass_dispersion: 52,
+            glass_depth: 58,
             reduce_motion: false,
             reduce_transparency: false,
             custom: PRESETS[0],
@@ -54,6 +109,29 @@ impl Default for Theme {
 }
 
 impl Theme {
+    pub fn apply_glass_preset(&mut self, idx: usize) {
+        if let Some(p) = GLASS_PRESETS.get(idx) {
+            self.background_opacity = p.opacity;
+            self.background_blur = p.blur;
+            self.glass_refraction = p.refraction;
+            self.glass_dispersion = p.dispersion;
+            self.glass_depth = p.depth;
+            self.reduce_transparency = false;
+        }
+    }
+
+    pub fn active_glass_preset(self) -> Option<usize> {
+        if self.reduce_transparency {
+            return None;
+        }
+        GLASS_PRESETS.iter().position(|p| {
+            p.opacity == self.background_opacity
+                && p.blur == self.background_blur
+                && p.refraction == self.glass_refraction
+                && p.dispersion == self.glass_dispersion
+                && p.depth == self.glass_depth
+        })
+    }
     pub fn original(self) -> [u32; 4] {
         if self.index == 6 {
             self.custom

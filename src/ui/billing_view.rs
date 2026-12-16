@@ -7,7 +7,7 @@ use super::{
 };
 use crate::antigravity::BucketId;
 use crate::billing::{self, BillingScope, Currency};
-use crate::canvas::{Canvas, Font, Rect};
+use crate::canvas::{Canvas, Font, GlassCorner, GlassKind, Rect};
 use crate::native::InputState;
 use crate::sync;
 use crate::theme;
@@ -46,7 +46,23 @@ pub fn draw(
         ui.bill_month = m;
     }
     cv.rounded(lbl_r, 10.0, p.raised, 255);
-    cv.ring_alpha(lbl_r, 10.0, 1.0, p.line, 160);
+    if p.solid {
+        cv.ring_alpha(lbl_r, 10.0, 1.0, p.line, 160);
+    } else {
+        cv.push_glass(
+            lbl_r,
+            10.0,
+            GlassCorner::Capsule,
+            GlassKind::Capsule,
+            2,
+            p.raised,
+            0.44,
+            0.0,
+            0.0,
+            0.0,
+            0.85,
+        );
+    }
     cv.text_clip(
         Font::Semibold,
         13.0,
@@ -403,7 +419,23 @@ pub fn draw(
     // You KPI box
     let you_box = Rect::new(kx, box_y, box_w, box_h);
     cv.rounded(you_box, 12.0, p.raised, 255);
-    cv.ring_alpha(you_box, 12.0, 1.0, p.accent, 110);
+    if p.solid {
+        cv.ring_alpha(you_box, 12.0, 1.0, p.accent, 110);
+    } else {
+        cv.push_glass(
+            you_box,
+            12.0,
+            GlassCorner::Squircle,
+            GlassKind::Card,
+            2,
+            p.raised,
+            0.44,
+            0.0,
+            0.0,
+            0.55,
+            0.9,
+        );
+    }
     cv.text(
         Font::Semibold,
         11.0,
@@ -443,7 +475,23 @@ pub fn draw(
         ("SETTLED", p.ok)
     };
     cv.rounded(fam_box, 12.0, p.raised, 255);
-    cv.ring_alpha(fam_box, 12.0, 1.0, bal_col, 110);
+    if p.solid {
+        cv.ring_alpha(fam_box, 12.0, 1.0, bal_col, 110);
+    } else {
+        cv.push_glass(
+            fam_box,
+            12.0,
+            GlassCorner::Squircle,
+            GlassKind::Card,
+            2,
+            p.raised,
+            0.44,
+            0.0,
+            0.0,
+            0.35,
+            0.9,
+        );
+    }
     cv.text(
         Font::Semibold,
         11.0,

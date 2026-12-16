@@ -9,7 +9,7 @@ pub mod overview;
 pub mod team;
 
 use crate::billing::{BillingPeriod, BillingScope, BillingStore};
-use crate::canvas::{Accessibility, Canvas, Font, Rect};
+use crate::canvas::{Accessibility, Canvas, Font, GlassCorner, GlassKind, Rect};
 use crate::config::{ChartMode, ChartRange, ChatSort, ModelGroup, Settings, UI_SCALE_STOPS};
 use crate::native::{InputState, Key};
 use crate::sync::SyncConfig;
@@ -668,9 +668,19 @@ impl UiState {
             if p.solid { 1.0 } else { 0.0 },
             pill_x + pill_w * 0.5,
             pill_w * 0.5,
+            f32::from(self.settings.theme.glass_refraction) / 100.0,
+            f32::from(self.settings.theme.glass_dispersion) / 100.0,
+            f32::from(self.settings.theme.glass_depth) / 100.0,
+            0.0,
         ];
 
-        // Pass 1: Underlay chart wash (so optical glass & loupe have real visual content beneath).
+        // Pass 1: Underlay ambient light + chart wash (gives curved glass bevels internal luminance
+        // to refract alongside the real Windows 11 HostBackdropBrush desktop).
+        if !p.solid {
+            cv.ambient_wash(140.0, 120.0, 360.0, p.accent, if p.dark { 22 } else { 14 });
+            cv.ambient_wash(lw - 180.0, lh - 120.0, 420.0, p.family, if p.dark { 18 } else { 11 });
+            cv.ambient_wash(lw * 0.55, 80.0, 300.0, p.accent, if p.dark { 12 } else { 8 });
+        }
         if self.page == Page::Overview {
             overview::draw_underlay(cv, p, self, snap, now_utc);
         }
@@ -678,7 +688,23 @@ impl UiState {
         // Switch to split surface + crisp semantic ink pass.
         cv.begin_ink_layer(!p.solid);
 
-        // Draw subtle opaque sidebar/toolbar backing when in solid/fallback mode.
+        // Register primary architectural Liquid Glass chrome (floating sidebar rail + active liquid pill).
+        let modal_open = self.overlay != Overlay::None;
+        let bg_inp = if modal_open {
+            InputState {
+                mx: -999.0,
+                my: -999.0,
+                pressed: false,
+                down: false,
+                clicked: false,
+                wheel: 0.0,
+                ctrl: false,
+                now: inp.now,
+            }
+        } else {
+            inp
+        };
+
         if p.solid {
             let rail_bg = if p.dark {
                 theme::blend(p.bg, p.fg, 0.05)
@@ -714,6 +740,43 @@ impl UiState {
                 255,
             );
         } else {
+            let rail_tint = if p.dark {
+                theme::blend(p.bg, p.panel, 0.65)
+            } else {
+                0xf5_f7fc
+            };
+            let rail_r = Rect::new(-14.0, 0.0, RAIL_W + 14.0, lh);
+            let rail_hov = if bg_inp.mx >= 0.0 && bg_inp.mx <= RAIL_W { 0.45 } else { 0.0 };
+            cv.push_glass(
+                rail_r,
+                20.0,
+                GlassCorner::Squircle,
+                GlassKind::Sidebar,
+                0,
+                rail_tint,
+                0.42,
+                rail_hov,
+                0.0,
+                0.0,
+                1.0,
+            );
+
+            let blob_r = Rect::new(12.0, self.lens_y - 17.0, RAIL_W - 24.0, 34.0);
+            let blob_hov = if blob_r.contains(bg_inp.mx, bg_inp.my) { 1.0 } else { 0.0 };
+            let blob_tint = theme::blend(rail_tint, p.accent, if p.dark { 0.34 } else { 0.24 });
+            cv.push_glass(
+                blob_r,
+                11.0,
+                GlassCorner::Capsule,
+                GlassKind::ActiveBlob,
+                1,
+                blob_tint,
+                0.56,
+                blob_hov,
+                if blob_hov > 0.5 && bg_inp.down { 1.0 } else { 0.0 },
+                1.0,
+                1.0,
+            );
             // Subtle accent pip beside active nav item so selection remains visible even at 0% opacity.
             cv.line(
                 10.0,
@@ -724,22 +787,6 @@ impl UiState {
                 p.accent,
             );
         }
-
-        let modal_open = self.overlay != Overlay::None;
-        let bg_inp = if modal_open {
-            InputState {
-                mx: -999.0,
-                my: -999.0,
-                pressed: false,
-                down: false,
-                clicked: false,
-                wheel: 0.0,
-                ctrl: false,
-                now: inp.now,
-            }
-        } else {
-            inp
-        };
 
         let mut action = UiAction::None;
 
@@ -772,13 +819,34 @@ impl UiState {
         if !self.notice.is_empty() && !modal_open {
             let tw = (cv.measure(Font::Semibold, 12.5, &self.notice) + 28.0).clamp(140.0, 480.0);
             let toast = Rect::new(lw - tw - 24.0, lh - 42.0, tw, 28.0);
-            cv.rounded_ink(toast, 14.0, p.panel, 238);
-            cv.ring_alpha(toast, 14.0, 1.0, p.accent, 180);
+            if p.solid {
+                cv.rounded_ink(toast, 14.0, p.panel, 238);
+                cv.ring_alpha(toast, 14.0, 1.0, p.accent, 180);
+            } else {
+                cv.push_glass(
+                    toast,
+                    14.0,
+                    GlassCorner::Capsule,
+                    GlassKind::Capsule,
+                    3,
+                    p.panel,
+                    0.62,
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                );
+            }
             cv.text_clip(Font::Semibold, 12.5, toast, p.fg, &self.notice, true);
         }
 
         // ── Active Modal Overlay (Appearance / Options / Updates) ──
         if modal_open {
+            if !p.solid {
+                // Snapshot the live dashboard into `content` so the elevated Liquid Glass modal
+                // refracts, bicubic-blurs, and Cauchy-disperses the real live dashboard behind it!
+                cv.snapshot_backdrop();
+            }
             let ov_act = overlays::draw(cv, p, self, snap, lw, lh, inp);
             if ov_act != UiAction::None {
                 action = ov_act;
@@ -828,7 +896,23 @@ impl UiState {
             let hover = r.contains(inp.mx, inp.my);
             let active = self.page == page;
             if hover && !active {
-                cv.rounded(r, 10.0, ink, if inp.down { 32 } else { 15 });
+                if p.solid {
+                    cv.rounded(r, 10.0, ink, if inp.down { 32 } else { 15 });
+                } else {
+                    cv.push_glass(
+                        r,
+                        10.0,
+                        GlassCorner::Squircle,
+                        GlassKind::Button,
+                        1,
+                        p.raised,
+                        0.32,
+                        1.0,
+                        if inp.down { 1.0 } else { 0.0 },
+                        0.0,
+                        0.85,
+                    );
+                }
             }
             let icon_col = if active {
                 theme::blend(p.accent, ink, 0.22)
@@ -982,10 +1066,29 @@ impl UiState {
         let start_ctrl = cv.controls.len();
 
         // Context status pill (shows live weekly % or synced PCs)
+        let cap_tint = if p.dark {
+            theme::blend(p.panel, p.fg, 0.04)
+        } else {
+            0xf6_f8fd
+        };
         let pill_r = Rect::new(pill_x, 14.0, pill_w, 36.0);
         cv.register(pill_r);
         let pill_hov = pill_r.contains(inp.mx, inp.my);
-        if pill_hov {
+        if !p.solid {
+            cv.push_glass(
+                pill_r,
+                18.0,
+                GlassCorner::Capsule,
+                GlassKind::Capsule,
+                1,
+                cap_tint,
+                0.38,
+                if pill_hov { 1.0 } else { 0.0 },
+                if pill_hov && inp.down { 1.0 } else { 0.0 },
+                0.0,
+                1.0,
+            );
+        } else if pill_hov {
             cv.rounded_ink(pill_r, 18.0, ink, if inp.down { 32 } else { 15 });
         }
         let gwk = snap.bucket(crate::antigravity::BucketId::GeminiWeekly);
@@ -1011,6 +1114,23 @@ impl UiState {
         }
 
         // Floating toolbar capsule: Options | Appearance
+        let toolbar_r = Rect::new(toolbar_x, 14.0, toolbar_w, 36.0);
+        let tb_hov = toolbar_r.contains(inp.mx, inp.my);
+        if !p.solid {
+            cv.push_glass(
+                toolbar_r,
+                18.0,
+                GlassCorner::Capsule,
+                GlassKind::Capsule,
+                1,
+                cap_tint,
+                0.40,
+                if tb_hov { 1.0 } else { 0.0 },
+                if tb_hov && inp.down { 1.0 } else { 0.0 },
+                0.0,
+                1.0,
+            );
+        }
         let opt_w = 82.0;
         let opt_r = Rect::new(toolbar_x, 14.0, opt_w, 36.0);
         let app_r = Rect::new(toolbar_x + opt_w, 14.0, toolbar_w - opt_w, 36.0);
@@ -1022,8 +1142,22 @@ impl UiState {
         ] {
             cv.register(r);
             let hov = r.contains(inp.mx, inp.my);
-            if hov {
+            if hov && p.solid {
                 cv.rounded_ink(r, 18.0, ink, if inp.down { 34 } else { 16 });
+            } else if hov {
+                cv.push_glass(
+                    r.inflate(-2.0),
+                    16.0,
+                    GlassCorner::Capsule,
+                    GlassKind::ActiveBlob,
+                    2,
+                    theme::blend(cap_tint, p.accent, 0.25),
+                    0.42,
+                    1.0,
+                    if inp.down { 1.0 } else { 0.0 },
+                    0.6,
+                    0.8,
+                );
             }
             cv.text_clip(
                 if hov { Font::Semibold } else { Font::Regular },
@@ -1049,18 +1183,34 @@ impl UiState {
             cv.register(r);
             let hov = r.contains(inp.mx, inp.my);
             if hov {
-                cv.rounded_ink(
-                    r,
-                    12.0,
-                    if is_close { p.err } else { ink },
-                    if is_close {
-                        if inp.down { 220 } else { 185 }
-                    } else if inp.down {
-                        36
-                    } else {
-                        20
-                    },
-                );
+                if p.solid {
+                    cv.rounded_ink(
+                        r,
+                        12.0,
+                        if is_close { p.err } else { ink },
+                        if is_close {
+                            if inp.down { 220 } else { 185 }
+                        } else if inp.down {
+                            36
+                        } else {
+                            20
+                        },
+                    );
+                } else {
+                    cv.push_glass(
+                        r,
+                        12.0,
+                        GlassCorner::Squircle,
+                        if is_close { GlassKind::PrimaryBtn } else { GlassKind::Button },
+                        2,
+                        if is_close { p.err } else { cap_tint },
+                        if is_close { 0.90 } else { 0.45 },
+                        1.0,
+                        if inp.down { 1.0 } else { 0.0 },
+                        if is_close { 1.0 } else { 0.0 },
+                        0.8,
+                    );
+                }
             }
             let cx = r.x + 18.0;
             let cy = r.y + 18.0;
@@ -1101,7 +1251,23 @@ pub fn draw_card(cv: &mut Canvas, p: Paint, r: Rect) {
         p.panel
     };
     cv.rounded(r, 16.0, bg, 255);
-    cv.ring_alpha(r, 16.0, 1.0, p.line, if p.solid { 255 } else { 150 });
+    if p.solid {
+        cv.ring_alpha(r, 16.0, 1.0, p.line, 255);
+    } else {
+        cv.push_glass(
+            r,
+            16.0,
+            GlassCorner::Squircle,
+            GlassKind::Card,
+            1,
+            bg,
+            0.46,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+        );
+    }
 }
 
 pub fn draw_btn(
@@ -1138,13 +1304,32 @@ pub fn draw_btn(
         r
     };
     let rad = (part.h * 0.45).min(16.0);
-    if primary || danger {
-        cv.rounded_ink(part, rad, fill, 255);
-    } else {
-        cv.rounded(part, rad, fill, 255);
-        if hover || p.solid {
+    if p.solid {
+        if primary || danger {
+            cv.rounded_ink(part, rad, fill, 255);
+        } else {
+            cv.rounded(part, rad, fill, 255);
             cv.ring_alpha(part, rad, 1.0, p.edge, if hover { 220 } else { 140 });
         }
+    } else {
+        cv.rounded(part, rad, fill, 255);
+        cv.push_glass(
+            part,
+            rad,
+            GlassCorner::Capsule,
+            if primary || danger {
+                GlassKind::PrimaryBtn
+            } else {
+                GlassKind::Button
+            },
+            2,
+            fill,
+            if primary || danger { 0.88 } else { 0.46 },
+            if hover { 1.0 } else { 0.0 },
+            if hover && inp.down { 1.0 } else { 0.0 },
+            if primary || danger { 1.0 } else { 0.0 },
+            0.9,
+        );
     }
     let col = if primary || danger {
         theme::ink(fill)
@@ -1194,7 +1379,23 @@ pub fn draw_toggle(
         label,
         false,
     );
-    cv.rounded_ink(sw, sw_h * 0.5, base, 255);
+    if p.solid {
+        cv.rounded_ink(sw, sw_h * 0.5, base, 255);
+    } else {
+        cv.push_glass(
+            sw,
+            sw_h * 0.5,
+            GlassCorner::Capsule,
+            if on { GlassKind::PrimaryBtn } else { GlassKind::Toggle },
+            2,
+            base,
+            if on { 0.85 } else { 0.52 },
+            if hover { 1.0 } else { 0.0 },
+            if hover && inp.down { 1.0 } else { 0.0 },
+            if on { 1.0 } else { 0.0 },
+            0.75,
+        );
+    }
     let kx = if on {
         sw.x + sw.w - sw_h * 0.5
     } else {
@@ -1216,6 +1417,21 @@ pub fn draw_segment(
     let count = labels.len().max(1) as f32;
     let track = theme::blend(p.panel, p.fg, if p.dark { 0.11 } else { 0.08 });
     cv.rounded(r, 10.0, track, 255);
+    if !p.solid {
+        cv.push_glass(
+            r,
+            10.0,
+            GlassCorner::Squircle,
+            GlassKind::Segment,
+            2,
+            track,
+            0.40,
+            if r.contains(inp.mx, inp.my) { 0.5 } else { 0.0 },
+            0.0,
+            0.0,
+            0.85,
+        );
+    }
     let pad = 3.0;
     let cell_w = (r.w - pad * 2.0) / count;
     let mut picked = None;
@@ -1236,7 +1452,27 @@ pub fn draw_segment(
             track
         };
         if active || hov {
-            cv.rounded_ink(item, 7.5, fill, 255);
+            if p.solid {
+                cv.rounded_ink(item, 7.5, fill, 255);
+            } else {
+                cv.push_glass(
+                    item,
+                    7.5,
+                    GlassCorner::Squircle,
+                    if active { GlassKind::ActiveBlob } else { GlassKind::Button },
+                    2,
+                    if active {
+                        theme::blend(fill, p.accent, if p.dark { 0.20 } else { 0.10 })
+                    } else {
+                        fill
+                    },
+                    if active { 0.62 } else { 0.34 },
+                    if hov { 1.0 } else { 0.0 },
+                    if hov && inp.down { 1.0 } else { 0.0 },
+                    if active { 1.0 } else { 0.0 },
+                    0.8,
+                );
+            }
             if active {
                 cv.rounded_ink(
                     Rect::new(
@@ -1303,10 +1539,11 @@ pub fn draw_slider(
     cv.rounded_ink(Rect::new(track.x, track.y, fill_w, track.h), 3.0, p.accent, 255);
     let kx = track.x + track.w * t;
     let ky = track.y + track.h * 0.5;
-    cv.dot(kx, ky, if hov || ui.drag_slider == Some(id) { 7.2 } else { 6.2 }, 0xffffff);
+    let kr = if hov || ui.drag_slider == Some(id) { 7.4 } else { 6.2 };
+    cv.dot(kx, ky, kr, 0xffffff);
     cv.ring(
-        Rect::new(kx - 6.5, ky - 6.5, 13.0, 13.0),
-        6.5,
+        Rect::new(kx - kr, ky - kr, kr * 2.0, kr * 2.0),
+        kr,
         1.4,
         p.accent,
     );
@@ -1347,13 +1584,30 @@ pub fn draw_input(
         p.raised
     };
     cv.rounded(r, 9.0, fill, 255);
-    cv.ring_alpha(
-        r,
-        9.0,
-        if editing { 1.6 } else { 1.0 },
-        if editing { p.accent } else { p.edge },
-        if editing { 255 } else { 180 },
-    );
+    if p.solid || editing {
+        cv.ring_alpha(
+            r,
+            9.0,
+            if editing { 1.6 } else { 1.0 },
+            if editing { p.accent } else { p.edge },
+            if editing { 255 } else { 180 },
+        );
+    }
+    if !p.solid {
+        cv.push_glass(
+            r,
+            9.0,
+            GlassCorner::Squircle,
+            GlassKind::Input,
+            2,
+            fill,
+            0.48,
+            if hov { 1.0 } else { 0.0 },
+            0.0,
+            if editing { 1.0 } else { 0.0 },
+            0.85,
+        );
+    }
     let shown = if let Some(ed) = ui.active_edit.as_ref().filter(|e| e.field == field) {
         ed.text.as_str()
     } else {

@@ -6,7 +6,7 @@ use super::{
     draw_toggle, group_index, group_tabs,
 };
 use crate::antigravity::BucketId;
-use crate::canvas::{Canvas, Font, Rect};
+use crate::canvas::{Canvas, Font, GlassCorner, GlassKind, Rect};
 use crate::config::ModelGroup;
 use crate::native::InputState;
 use crate::sync;
@@ -258,7 +258,23 @@ pub fn draw(
     let priv_y = (left_card.y + left_card.h - 92.0).max(y + 48.0);
     let priv_r = Rect::new(lx, priv_y, lw, (left_card.y + left_card.h - 16.0 - priv_y).max(52.0));
     cv.rounded(priv_r, 11.0, p.raised, 255);
-    cv.ring_alpha(priv_r, 11.0, 1.0, p.line, 150);
+    if p.solid {
+        cv.ring_alpha(priv_r, 11.0, 1.0, p.line, 150);
+    } else {
+        cv.push_glass(
+            priv_r,
+            11.0,
+            GlassCorner::Squircle,
+            GlassKind::Card,
+            2,
+            p.raised,
+            0.44,
+            0.0,
+            0.0,
+            0.0,
+            0.85,
+        );
+    }
     cv.text(
         Font::Semibold,
         11.5,
