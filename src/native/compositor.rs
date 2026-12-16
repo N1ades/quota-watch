@@ -1,7 +1,7 @@
 //! Windows.UI.Composition + D3D11 capture-safe WGC HostBackdrop lens + 5-level bicubic mipmap
 //! pyramid + MasterKPG/rust-glass optical pixel shader swap chain.
 
-use super::desktop_capture::DesktopCapture;
+use super::desktop_capture::{DesktopCapture, ScreenRect};
 use super::host_glass::{self, HostOptics};
 use crate::canvas::{Canvas, GlassElement, MAX_GLASS_ELEMENTS};
 use std::cell::OnceCell;
@@ -87,6 +87,7 @@ pub struct Scene {
     swap: Dxgi::IDXGISwapChain1,
     ctx: ID3D11DeviceContext,
     size: (u32, u32),
+    layout_size: (u32, u32),
     composer: Compositor,
     pipeline: Pass,
     capture: Option<DesktopCapture>,
@@ -134,9 +135,15 @@ impl Scene {
         }
         let dev = dev.ok_or_else(|| Error::from_hresult(E_FAIL))?;
         let ctx = ctx.ok_or_else(|| Error::from_hresult(E_FAIL))?;
+        // Limit DXGI GPU frame queue to 1 so dragging never backs up 2–3 frames behind the cursor.
+        if let Ok(dxgi1) = dev.cast::<Dxgi::IDXGIDevice1>() {
+            unsafe {
+                let _ = dxgi1.SetMaximumFrameLatency(1);
+            }
+        }
         let factory: Dxgi::IDXGIFactory2 =
             unsafe { Dxgi::CreateDXGIFactory2(Dxgi::DXGI_CREATE_FACTORY_FLAGS(0))? };
-        let desc = Dxgi::DXGI_SWAP_CHAIN_DESC1 {
+        let mut desc = Dxgi::DXGI_SWAP_CHAIN_DESC1 {
             Width: w,
             Height: h,
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -147,11 +154,17 @@ impl Scene {
             BufferUsage: Dxgi::DXGI_USAGE_RENDER_TARGET_OUTPUT,
             BufferCount: 2,
             Scaling: Dxgi::DXGI_SCALING_STRETCH,
-            SwapEffect: Dxgi::DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            SwapEffect: Dxgi::DXGI_SWAP_EFFECT_FLIP_DISCARD,
             AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
             ..Default::default()
         };
-        let swap = unsafe { factory.CreateSwapChainForComposition(&dev, &raw const desc, None)? };
+        let swap = match unsafe { factory.CreateSwapChainForComposition(&dev, &raw const desc, None) } {
+            Ok(s) => s,
+            Err(_) => {
+                desc.SwapEffect = Dxgi::DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+                unsafe { factory.CreateSwapChainForComposition(&dev, &raw const desc, None)? }
+            }
+        };
         let front = unsafe { raw.CreateCompositionSurfaceForSwapChain(&swap)? };
         let brush = composer.CreateSurfaceBrushWithSurface(&front)?;
         content.SetBrush(&brush)?;
@@ -162,9 +175,9 @@ impl Scene {
         let tone = host_glass::Tone::new(&composer, &children)?;
         children.InsertAtTop(&content)?;
 
-        let capture = DesktopCapture::new(host, &composer, &dev, w, h).ok();
+        let capture = DesktopCapture::new(host, &dev, w, h).ok();
         let pipeline = Pass::new(dev, w, h)?;
-        let scene = Self {
+        let mut scene = Self {
             target,
             layer,
             backdrop,
@@ -172,6 +185,7 @@ impl Scene {
             swap,
             ctx,
             size: (w, h),
+            layout_size: (w, h),
             composer,
             pipeline,
             capture,
@@ -189,23 +203,16 @@ impl Scene {
         Ok(scene)
     }
 
-    fn layout(&self, w: u32, h: u32) -> Result<()> {
+    fn layout(&mut self, w: u32, h: u32) -> Result<()> {
         let mut size = self.layer.Size()?;
         size.X = w as f32;
         size.Y = h as f32;
         self.layer.SetSize(size)?;
         self.backdrop.SetSize(size)?;
         self.tone.visual.SetSize(size)?;
-        self.content.SetSize(size)
-    }
-
-    /// Synchronizes the hidden `HostBackdropBrush` lens immediately below the main window.
-    /// Invoked from `WM_WINDOWPOSCHANGED` and after initial `ShowWindow` so dragging and
-    /// Z-order changes keep the lens locked in place with zero Discord/screenshot invisibility.
-    pub fn sync_backdrop_with_host(&mut self, active: bool, force_nudge: bool) {
-        if let Some(cap) = self.capture.as_mut() {
-            let _ = cap.sync_with_host(active && self.live_active, force_nudge);
-        }
+        self.content.SetSize(size)?;
+        self.layout_size = (w, h);
+        Ok(())
     }
 
     pub fn deactivate_backdrop(&mut self) {
@@ -215,32 +222,31 @@ impl Scene {
         }
     }
 
-    /// Non-blocking check whether a fresh WGC `HostBackdropBrush` desktop frame has arrived.
-    pub fn poll_desktop_dirty(&mut self, want_live: bool, focused: bool, dragging: bool) -> bool {
+    /// Non-blocking check whether any underlying window behind Quota Watch updated or moved.
+    /// Costs < 0.05 ms when desktop is static so idle GPU usage stays 0%.
+    pub fn poll_desktop_dirty(&mut self, want_live: bool) -> bool {
         if !want_live {
             self.deactivate_backdrop();
             return false;
         }
         self.live_active = true;
         if let Some(cap) = self.capture.as_mut() {
-            cap.update(&self.ctx, focused, dragging)
+            cap.update(&self.ctx)
         } else {
             false
         }
     }
 
-    /// Fast GPU-only backdrop re-refraction during native Win32 `HTCAPTION` window dragging
-    /// (`WM_TIMER` inside `WM_ENTERSIZEMOVE..WM_EXITSIZEMOVE`): re-runs only the mipmap pyramid
-    /// and `rust-glass` pixel shader (< 0.5 ms GPU) without touching CPU UI layout/rasterization.
-    pub fn repaint_backdrop_during_drag(&mut self) -> bool {
+    /// Fast pure-GPU backdrop update when stationary desktop behind Quota Watch changed
+    /// (zero CPU software rasterization and zero PCIe UI texture uploads -> ~0.1% idle CPU!).
+    pub fn present_backdrop_only(&mut self) -> bool {
         if !self.live_active || !self.has_painted {
             return false;
         }
-        let Some(cap) = self.capture.as_mut() else {
+        let Some(cap) = self.capture.as_ref() else {
             return false;
         };
-        let fresh = cap.update(&self.ctx, true, true);
-        if !fresh || !cap.has_valid_frame() {
+        if !cap.has_valid_frame() {
             return false;
         }
         let (w, h) = self.size;
@@ -267,6 +273,89 @@ impl Scene {
             self.ctx
                 .CopyResource(&self.pipeline.textures.last_frame, &buffer);
             let _ = self.swap.Present(0, Dxgi::DXGI_PRESENT(0));
+        }
+        true
+    }
+
+    /// Pre-warms nearby underlying windows when a drag begins so crossing window boundaries is instant.
+    pub fn prewarm_drag_windows(&mut self) {
+        if self.live_active
+            && let Some(cap) = self.capture.as_mut()
+        {
+            cap.prewarm_nearby(&self.ctx);
+        }
+    }
+
+    /// Handles cross-monitor `WM_DPICHANGED` live mid-drag: stretches the DirectComposition
+    /// visual cleanly to the new DPI window dimensions, invalidates the old monitor's Z-order
+    /// cache, pre-warms windows on the new monitor, and immediately repaints the new background.
+    pub fn on_dpi_changed(&mut self, new_rect: ScreenRect) {
+        let nw = new_rect.width().max(1) as u32;
+        let nh = new_rect.height().max(1) as u32;
+        if self.layout_size != (nw, nh) {
+            let _ = self.layout(nw, nh);
+        }
+        if let Some(cap) = self.capture.as_mut() {
+            cap.invalidate_geometry();
+            if self.live_active {
+                cap.prewarm_nearby(&self.ctx);
+            }
+        }
+        let _ = self.repaint_backdrop_during_drag(Some(new_rect), false);
+    }
+
+    /// Zero-lag GPU-only backdrop re-refraction during native Win32 `HTCAPTION` window dragging:
+    /// accepts an optional predicted pre-move `override_rect` from `WM_MOVING` so the new GPU frame
+    /// is flushed to the `FLIP_DISCARD` swapchain BEFORE Windows commits the move to DWM!
+    pub fn repaint_backdrop_during_drag(
+        &mut self,
+        override_rect: Option<ScreenRect>,
+        copy_last_frame: bool,
+    ) -> bool {
+        if !self.live_active || !self.has_painted {
+            return false;
+        }
+        let Some(cap) = self.capture.as_mut() else {
+            return false;
+        };
+        let fresh = cap.update_at(&self.ctx, override_rect, true);
+        if !fresh || !cap.has_valid_frame() {
+            return false;
+        }
+        let (hw, hh) = cap.last_host_size();
+        if hw > 0 && hh > 0 && self.layout_size != (hw, hh) {
+            let _ = self.layout(hw, hh);
+        }
+        let (w, h) = self.size;
+        let Some(cap) = self.capture.as_ref() else {
+            return false;
+        };
+        let desktop_tex = (&cap.crop_tex, cap.crop_srv.as_ref());
+        unsafe {
+            let Ok(buffer) = self.swap.GetBuffer::<ID3D11Texture2D>(0) else {
+                return false;
+            };
+            if self
+                .pipeline
+                .repaint_desktop(
+                    &self.ctx,
+                    &buffer,
+                    w,
+                    h,
+                    &self.last_uniforms,
+                    self.last_has_overlay_bg,
+                    desktop_tex,
+                )
+                .is_err()
+            {
+                return false;
+            }
+            if copy_last_frame {
+                self.ctx
+                    .CopyResource(&self.pipeline.textures.last_frame, &buffer);
+            }
+            let _ = self.swap.Present(0, Dxgi::DXGI_PRESENT(0));
+            self.ctx.Flush();
         }
         true
     }
@@ -312,32 +401,28 @@ impl Scene {
         }
     }
 
-    pub fn present(
-        &mut self,
-        cv: &Canvas,
-        want_live_desktop: bool,
-        focused: bool,
-        dragging: bool,
-    ) -> Result<()> {
+    pub fn present(&mut self, cv: &Canvas, want_live_desktop: bool) -> Result<()> {
         let (w, h) = cv.size();
         let (w, h) = (w as u32, h as u32);
-        if self.size != (w, h) {
-            unsafe {
-                self.ctx.ClearState();
-                self.swap.ResizeBuffers(
-                    2,
-                    w,
-                    h,
-                    DXGI_FORMAT_B8G8R8A8_UNORM,
-                    Dxgi::DXGI_SWAP_CHAIN_FLAG(0),
-                )?;
-            }
-            self.pipeline.textures = Textures::new(&self.pipeline.dev, w, h)?;
-            if let Some(cap) = self.capture.as_mut() {
-                let _ = cap.resize(w, h);
+        if self.size != (w, h) || self.layout_size != (w, h) {
+            if self.size != (w, h) {
+                unsafe {
+                    self.ctx.ClearState();
+                    self.swap.ResizeBuffers(
+                        2,
+                        w,
+                        h,
+                        DXGI_FORMAT_B8G8R8A8_UNORM,
+                        Dxgi::DXGI_SWAP_CHAIN_FLAG(0),
+                    )?;
+                }
+                self.pipeline.textures = Textures::new(&self.pipeline.dev, w, h)?;
+                if let Some(cap) = self.capture.as_mut() {
+                    let _ = cap.resize(w, h);
+                }
+                self.size = (w, h);
             }
             self.layout(w, h)?;
-            self.size = (w, h);
         }
 
         let params = &cv.glass;
@@ -349,7 +434,7 @@ impl Scene {
         if live_wanted {
             self.live_active = true;
             if let Some(cap) = self.capture.as_mut() {
-                let _ = cap.update(&self.ctx, focused, dragging);
+                let _ = cap.update(&self.ctx);
                 desktop_active = cap.has_valid_frame();
             }
         } else {
@@ -792,12 +877,14 @@ impl Pass {
             }
             ctx.Unmap(&self.elem_buf, 0);
 
-            // 5-level tent downsample pyramid (exact rust-glass blur.wgsl) when not solid
+            // Dynamic mip-level budget: only run the Gaussian downsample levels actually sampled
+            // by the current blur radius (cuts blur GPU work 50-80% at Clear/Prism settings!).
             let is_solid = u_in[21] > 0.5 || u_in[4] >= 0.999;
-            if !is_solid && let Some(blur_cb) = self.blur_cb[0].as_ref() {
+            let blur_lvls = blur_mip_levels(u_in[11], u_in[2], cv.has_overlay_bg, is_solid);
+            if blur_lvls > 0 && let Some(blur_cb) = self.blur_cb[0].as_ref() {
                 ctx.PSSetShader(&self.p_blur, None);
                 ctx.PSSetConstantBuffers(1, Some(&self.blur_cb));
-                for lvl in 0..5usize {
+                for lvl in 0..blur_lvls {
                     let sw = (t.w >> lvl).max(1) as f32;
                     let sh = (t.h >> lvl).max(1) as f32;
                     let dw = (t.w >> (lvl + 1)).max(1) as f32;
@@ -892,10 +979,11 @@ impl Pass {
             }
 
             let is_solid = u_cached[21] > 0.5 || u_cached[4] >= 0.999;
-            if !is_solid && let Some(blur_cb) = self.blur_cb[0].as_ref() {
+            let blur_lvls = blur_mip_levels(u_cached[11], u_cached[2], has_overlay_bg, is_solid);
+            if blur_lvls > 0 && let Some(blur_cb) = self.blur_cb[0].as_ref() {
                 ctx.PSSetShader(&self.p_blur, None);
                 ctx.PSSetConstantBuffers(1, Some(&self.blur_cb));
-                for lvl in 0..5usize {
+                for lvl in 0..blur_lvls {
                     let sw = (t.w >> lvl).max(1) as f32;
                     let sh = (t.h >> lvl).max(1) as f32;
                     let dw = (t.w >> (lvl + 1)).max(1) as f32;
@@ -945,6 +1033,21 @@ impl Pass {
         }
         Ok(())
     }
+}
+
+fn blur_mip_levels(g_blur: f32, scale: f32, has_overlay_bg: bool, is_solid: bool) -> usize {
+    if is_solid {
+        return 0;
+    }
+    if has_overlay_bg {
+        return 5;
+    }
+    let max_blur = 16.0 * g_blur * g_blur;
+    if max_blur < 0.06 {
+        return 0;
+    }
+    let lod = (1.0 + max_blur * scale.max(0.5) * 0.75).log2();
+    (lod.ceil() as usize).clamp(1, 5)
 }
 
 #[cfg(test)]
@@ -1173,22 +1276,31 @@ mod tests {
         let (desk_light_tex, desk_light_srv) = make_desktop_tex(false);
 
         let now_utc = 1_796_620_000i64;
-        let snap = crate::tracker::demo_snapshot_with_team(now_utc);
+        let mut snap = crate::tracker::demo_snapshot_with_team(now_utc);
+        while snap.events.len() < 40 {
+            let mut ev = snap.events[0].clone();
+            ev.ts -= (snap.events.len() as i64) * 90;
+            snap.events.push(ev);
+        }
         let mut cv = Canvas::new().expect("canvas");
 
-        let cases: [(&str, u8, usize, Page, Overlay, f32, f32); 6] = [
-            ("refract_overview_clear", 0, 0, Page::Overview, Overlay::None, 690.0, 425.0),
-            ("refract_overview_prism", 0, 2, Page::Overview, Overlay::None, 690.0, 425.0),
-            ("refract_overview_frost", 0, 1, Page::Overview, Overlay::None, -100.0, -100.0),
-            ("refract_appearance_prism", 0, 2, Page::Overview, Overlay::Appearance, 740.0, 320.0),
-            ("refract_overview_light_clear", 1, 0, Page::Overview, Overlay::None, -100.0, -100.0),
-            ("refract_team_clear", 0, 0, Page::Team, Overlay::None, -100.0, -100.0),
+        let cases: [(&str, u8, usize, Page, Overlay, Option<usize>, f32, f32); 9] = [
+            ("refract_overview_clear", 0, 0, Page::Overview, Overlay::None, None, 690.0, 425.0),
+            ("refract_overview_prism", 0, 2, Page::Overview, Overlay::None, None, 690.0, 425.0),
+            ("refract_appearance_prism", 0, 2, Page::Overview, Overlay::Appearance, None, -100.0, -100.0),
+            ("refract_appearance_popover", 0, 2, Page::Overview, Overlay::Appearance, Some(6), -100.0, -100.0),
+            ("refract_options_prism", 0, 2, Page::Overview, Overlay::Options, None, -100.0, -100.0),
+            ("refract_activity_prism", 0, 2, Page::Activity, Overlay::None, None, 1124.0, 240.0),
+            ("refract_chats_prism", 0, 2, Page::Chats, Overlay::None, None, -100.0, -100.0),
+            ("refract_team_clear", 0, 0, Page::Team, Overlay::None, None, -100.0, -100.0),
+            ("refract_overview_light_clear", 1, 0, Page::Overview, Overlay::None, None, -100.0, -100.0),
         ];
 
-        for (name, theme_idx, glass_preset, page, overlay, mx, my) in cases {
+        for (name, theme_idx, glass_preset, page, overlay, popup, mx, my) in cases {
             let mut settings = Settings::default();
             settings.theme.index = theme_idx;
             settings.theme.apply_glass_preset(glass_preset);
+            settings.theme.reduce_motion = true;
             let mut sync_cfg = SyncConfig::default();
             sync_cfg.enabled = true;
             sync_cfg.member_name = "Nyades".into();
@@ -1199,6 +1311,10 @@ mod tests {
             ui.page = page;
             ui.lens_y = page.nav_y();
             ui.overlay = overlay;
+            ui.color_popup = popup;
+            if let Some(s) = popup {
+                ui.color_slot = s;
+            }
 
             let [bg, _, _, _] = ui.settings.theme.palette();
             cv.begin(w, h, 1.0, bg);

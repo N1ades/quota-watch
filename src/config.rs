@@ -241,6 +241,21 @@ impl Settings {
                         s.theme.custom = [a, b, c, d];
                     }
                 }
+                "custom_ext" => {
+                    let mut parts = val.split_whitespace();
+                    let parsed = [(); 4].map(|_| {
+                        parts
+                            .next()
+                            .filter(|t| t.len() == 6)
+                            .and_then(|t| u32::from_str_radix(t, 16).ok())
+                    });
+                    if let [Some(a), Some(b), Some(c), Some(d)] = parsed {
+                        s.theme.custom_ext = [a, b, c, d];
+                        if let Some(m) = parts.next().and_then(|t| t.parse::<u8>().ok()) {
+                            s.theme.custom_ext_mask = m & 0x0f;
+                        }
+                    }
+                }
                 "hue_shift" => {
                     if let Ok(d) = v.parse::<i16>() {
                         s.theme.hue_shift = d.clamp(-180, 180);
@@ -329,9 +344,11 @@ impl Settings {
 
     pub fn encode(&self) -> String {
         let [a, b, c, d] = self.theme.custom;
+        let [e0, e1, e2, e3] = self.theme.custom_ext;
         format!(
-            "theme={}\ncustom={a:06X} {b:06X} {c:06X} {d:06X}\nhue_shift={}\nbg_opacity={}\nbg_blur={}\nglass_refraction={}\nglass_dispersion={}\nglass_depth={}\nlive_refraction={}\nreduce_motion={}\nreduce_transparency={}\npoll_secs={}\ngrace_secs={}\ngroup={}\nrange={}\nchart_mode={}\nchat_sort={}\nchat_sort_asc={}\nfamily_only={}\nui_scale={}\n",
+            "theme={}\ncustom={a:06X} {b:06X} {c:06X} {d:06X}\ncustom_ext={e0:06X} {e1:06X} {e2:06X} {e3:06X} {}\nhue_shift={}\nbg_opacity={}\nbg_blur={}\nglass_refraction={}\nglass_dispersion={}\nglass_depth={}\nlive_refraction={}\nreduce_motion={}\nreduce_transparency={}\npoll_secs={}\ngrace_secs={}\ngroup={}\nrange={}\nchart_mode={}\nchat_sort={}\nchat_sort_asc={}\nfamily_only={}\nui_scale={}\n",
             self.theme.index,
+            self.theme.custom_ext_mask,
             self.theme.hue_shift,
             self.theme.background_opacity,
             self.theme.background_blur,
@@ -381,6 +398,8 @@ mod tests {
                 reduce_motion: true,
                 reduce_transparency: true,
                 custom: [0x101010, 0x202020, 0xf0f0f0, 0x73caff],
+                custom_ext: [0x141418, 0x262630, 0x5588ff, 0xffaa66],
+                custom_ext_mask: 0b1101,
             },
             poll_secs: 25,
             grace_secs: 45,

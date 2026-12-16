@@ -2,11 +2,11 @@
 //! and multi-member quota pool breakdown bars.
 
 use super::{
-    EditField, Paint, UiAction, UiState, draw_btn, draw_card, draw_input, draw_segment,
-    draw_toggle, group_index, group_tabs,
+    EditField, Paint, UiAction, UiState, anim_key, anim_step, draw_btn, draw_card, draw_input,
+    draw_segment, draw_toggle, group_index, group_tabs,
 };
 use crate::antigravity::BucketId;
-use crate::canvas::{Canvas, Font, GlassCorner, GlassKind, Rect};
+use crate::canvas::{Canvas, Font, Rect};
 use crate::config::ModelGroup;
 use crate::native::InputState;
 use crate::sync;
@@ -92,17 +92,7 @@ pub fn draw(
     let lw = left_card.w - 36.0;
     let mut y = left_card.y + 18.0;
 
-    cv.text(Font::Semibold, 15.0, lx, y, p.fg, "Encrypted group");
-    let enc_r = Rect::new(lx + lw - 104.0, y - 1.0, 104.0, 22.0);
-    cv.rounded_ink(enc_r, 11.0, p.accent, if p.dark { 38 } else { 26 });
-    cv.text_clip(
-        Font::Mono,
-        10.5,
-        enc_r,
-        theme::legible(p.accent, &[p.panel]),
-        "AES-256-GCM",
-        true,
-    );
+    cv.text(Font::Semibold, 15.0, lx, y, p.fg, "Group");
     y += 32.0;
 
     cv.text(Font::Semibold, 12.0, lx, y, p.muted, "Display name");
@@ -128,11 +118,24 @@ pub fn draw(
         cv.register(hit);
         let col = sync::peer_color(i, p.dark);
         let selected = ui.sync_cfg.color_idx % 6 == i;
-        if selected {
-            cv.ring(Rect::new(cx - 12.0, cy - 12.0, 24.0, 24.0), 12.0, 2.0, p.fg);
+        let hov = hit.contains(inp.mx, inp.my);
+        let ht = anim_step(0x7e00 + u64::from(i), if hov { 1.0 } else { 0.0 }, 24.0);
+        let pt = anim_step(
+            0x7e10 + u64::from(i),
+            if hov && inp.down { 1.0 } else { 0.0 },
+            34.0,
+        );
+        if selected || ht > 0.02 {
+            let rr = 12.0 + 1.0 * ht - 0.8 * pt;
+            cv.ring(
+                Rect::new(cx - rr, cy - rr, rr * 2.0, rr * 2.0),
+                rr,
+                if selected { 2.0 } else { 1.2 },
+                if selected { p.fg } else { p.muted },
+            );
         }
-        cv.dot(cx, cy, if selected { 8.5 } else { 9.5 }, col);
-        if hit.contains(inp.mx, inp.my) && inp.clicked {
+        cv.dot(cx, cy, (if selected { 8.5 } else { 9.3 }) + 0.8 * ht - 0.9 * pt, col);
+        if hov && inp.clicked {
             ui.sync_cfg.color_idx = i;
             ui.sync_dirty = true;
             if ui.sync_cfg.enabled {
@@ -254,52 +257,6 @@ pub fn draw(
         }
     }
 
-    // Zero-knowledge privacy box at bottom of left card
-    let priv_y = (left_card.y + left_card.h - 92.0).max(y + 48.0);
-    let priv_r = Rect::new(lx, priv_y, lw, (left_card.y + left_card.h - 16.0 - priv_y).max(52.0));
-    cv.rounded(priv_r, 11.0, p.raised, 255);
-    if p.solid {
-        cv.ring_alpha(priv_r, 11.0, 1.0, p.line, 150);
-    } else {
-        cv.push_glass(
-            priv_r,
-            11.0,
-            GlassCorner::Squircle,
-            GlassKind::Card,
-            2,
-            p.raised,
-            0.44,
-            0.0,
-            0.0,
-            0.0,
-            0.85,
-        );
-    }
-    cv.text(
-        Font::Semibold,
-        11.5,
-        priv_r.x + 12.0,
-        priv_r.y + 10.0,
-        p.fg,
-        "Zero-knowledge E2E relay",
-    );
-    cv.text(
-        Font::Regular,
-        11.0,
-        priv_r.x + 12.0,
-        priv_r.y + 28.0,
-        p.muted,
-        "Keys stay on your PCs via HKDF-SHA256.",
-    );
-    cv.text(
-        Font::Regular,
-        11.0,
-        priv_r.x + 12.0,
-        priv_r.y + 44.0,
-        p.muted,
-        "Shares quota % & token counts — never chats.",
-    );
-
     // ── Right Column: Live Members Table + Shared Pool Breakdown ──
     let rx = area.x + left_w + gap;
     let members_h = 286.0;
@@ -385,6 +342,12 @@ pub fn draw(
     let row_h = 33.0;
     for (i, m) in shares_wk.iter().take(6).enumerate() {
         let ry = th_y + 24.0 + i as f32 * row_h;
+        let row_r = Rect::new(mx - 4.0, ry + 1.0, mw + 8.0, row_h - 2.0);
+        let rhov = row_r.contains(inp.mx, inp.my);
+        let rht = anim_step(anim_key(0x7eb0 + i as u64, row_r), if rhov { 1.0 } else { 0.0 }, 24.0);
+        if rht > 0.02 {
+            cv.rounded_ink(row_r, 7.0, p.fg, (13.0 * rht) as u8);
+        }
         if i > 0 {
             cv.fill_ink(Rect::new(mx, ry, mw, 1.0), p.line, 90);
         }
@@ -471,18 +434,6 @@ pub fn draw(
             ry + 9.0,
             p.fg,
             &format!("{share:.0}%"),
-        );
-    }
-
-    if snap.sync.peers.is_empty() {
-        let hint_y = members_card.y + members_card.h - 32.0;
-        cv.text(
-            Font::Regular,
-            11.5,
-            mx,
-            hint_y,
-            p.muted,
-            "Share your Group code with other PCs running Quota Watch to see each member live.",
         );
     }
 

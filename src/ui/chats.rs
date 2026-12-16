@@ -1,7 +1,10 @@
 //! Active chats page: sortable per-chat live context & cache telemetry,
 //! empirical token pricing, actionable cache-miss alert banner, and context growth chart.
 
-use super::{Paint, UiAction, UiState, draw_card, draw_segment, range_index, sort_chats};
+use super::{
+    Paint, UiAction, UiState, anim_key, anim_step, draw_card, draw_scrollbar, draw_segment,
+    range_index, sort_chats,
+};
 use crate::canvas::{Canvas, Font, Rect};
 use crate::config::{ChartRange, ChatSort};
 use crate::native::InputState;
@@ -70,8 +73,12 @@ pub fn draw(
     let card = Rect::new(area.x, tbl_y, area.w, tbl_h);
     draw_card(cv, p, card);
 
+    let sorted = sort_chats(&ct.chats, ui.settings.chat_sort, ui.settings.chat_sort_asc);
+    let row_h = 30.0;
+    let max_rows = 8usize;
+    let scrollable = sorted.len() > max_rows;
     let pad = 16.0;
-    let inner_w = card.w - pad * 2.0;
+    let inner_w = card.w - pad * 2.0 - if scrollable { 14.0 } else { 0.0 };
     let cols: [(ChatSort, &str, f32, bool); 10] = [
         (ChatSort::Chat, "CHAT", 0.00, false),
         (ChatSort::Ctx, "CTX", 0.28, true),
@@ -94,6 +101,10 @@ pub fn draw(
         cv.register(hr);
         let active = ui.settings.chat_sort == sort_key;
         let hov = hr.contains(inp.mx, inp.my);
+        let ht = anim_step(0xc4a0 + idx as u64, if hov { 1.0 } else { 0.0 }, 24.0);
+        if ht > 0.02 {
+            cv.rounded_ink(hr.inflate(2.0), 6.0, p.fg, (16.0 * ht) as u8);
+        }
         let txt = if active {
             format!("{label} {}", if ui.settings.chat_sort_asc { "∧" } else { "∨" })
         } else {
@@ -116,12 +127,30 @@ pub fn draw(
     }
     cv.fill_ink(Rect::new(card.x + pad, hdr_y + 24.0, inner_w, 1.0), p.line, 200);
 
-    let sorted = sort_chats(&ct.chats, ui.settings.chat_sort, ui.settings.chat_sort_asc);
-    let row_h = 30.0;
-    let max_rows = 8usize;
-    if card.contains(inp.mx, inp.my) && inp.wheel != 0.0 && sorted.len() > max_rows {
+    if card.contains(inp.mx, inp.my) && inp.wheel != 0.0 && scrollable {
         let max_sc = (sorted.len() - max_rows) as f32;
         ui.chats_scroll = (ui.chats_scroll - inp.wheel).clamp(0.0, max_sc);
+    }
+    if scrollable {
+        let track = Rect::new(
+            card.x + card.w - 14.0,
+            hdr_y + 30.0,
+            6.0,
+            max_rows as f32 * row_h,
+        );
+        let mut sc = ui.chats_scroll;
+        draw_scrollbar(
+            ui,
+            cv,
+            p,
+            "chats_scroll",
+            track,
+            &mut sc,
+            max_rows,
+            sorted.len(),
+            inp,
+        );
+        ui.chats_scroll = sc;
     }
     let start_row = ui.chats_scroll.round() as usize;
 
@@ -137,6 +166,12 @@ pub fn draw(
     } else {
         for (vi, chat) in sorted.iter().skip(start_row).take(max_rows).enumerate() {
             let ry = hdr_y + 30.0 + vi as f32 * row_h;
+            let row_r = Rect::new(card.x + pad - 4.0, ry + 1.0, inner_w + 8.0, row_h - 2.0);
+            let rhov = row_r.contains(inp.mx, inp.my);
+            let rht = anim_step(anim_key(0xc4b0 + vi as u64, row_r), if rhov { 1.0 } else { 0.0 }, 24.0);
+            if rht > 0.02 {
+                cv.rounded_ink(row_r, 7.0, p.fg, (13.0 * rht) as u8);
+            }
             if vi > 0 {
                 cv.fill_ink(Rect::new(card.x + pad, ry, inner_w, 1.0), p.line, 110);
             }
@@ -216,7 +251,7 @@ pub fn draw(
         }
     }
 
-    // Actionable cache-miss alert footer inside card
+    // Actionable cache-miss alert footer inside card (no noisy static hint when healthy)
     if let Some(offender) = sorted.iter().find(|c| c.active_misses > 0) {
         let msg = format!(
             "Cache alert: \"{}\" — {} recent misses (ctx {}) · run /compact or batch image reads",
@@ -231,15 +266,6 @@ pub fn draw(
             p.err,
             &msg,
             false,
-        );
-    } else {
-        cv.text(
-            Font::Regular,
-            11.5,
-            card.x + pad,
-            card.y + card.h - 24.0,
-            p.muted,
-            "Click any column header to sort · Titles synced from Antigravity ConversationService",
         );
     }
 

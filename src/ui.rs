@@ -15,7 +15,135 @@ use crate::native::{InputState, Key};
 use crate::sync::SyncConfig;
 use crate::theme::{self, Theme};
 use crate::tracker::DashboardSnapshot;
+use std::cell::RefCell;
 use std::time::{Duration, Instant};
+
+// ── Liquid Glass 2026 Critically-Damped Spring Animator (0% idle CPU when settled) ──
+
+struct AnimBank {
+    dt: f32,
+    still: bool,
+    active: bool,
+    frame: u64,
+    entries: Vec<(u64, f32, u64)>,
+}
+
+impl AnimBank {
+    const fn new() -> Self {
+        Self {
+            dt: 0.016,
+            still: false,
+            active: false,
+            frame: 0,
+            entries: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static ANIM: RefCell<AnimBank> = const { RefCell::new(AnimBank::new()) };
+}
+
+fn anim_begin(dt: f32, still: bool) {
+    ANIM.with(|b| {
+        let mut bank = b.borrow_mut();
+        bank.dt = dt.clamp(0.001, 0.032);
+        bank.still = still;
+        bank.active = false;
+        bank.frame = bank.frame.wrapping_add(1);
+    });
+}
+
+fn anim_end() -> bool {
+    ANIM.with(|b| {
+        let mut bank = b.borrow_mut();
+        let cur = bank.frame;
+        bank.entries.retain(|e| cur.wrapping_sub(e.2) <= 2);
+        bank.active
+    })
+}
+
+pub fn anim_key(tag: u64, r: Rect) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ tag;
+    for v in [
+        r.x.round() as i32,
+        r.y.round() as i32,
+        r.w.round() as i32,
+        r.h.round() as i32,
+    ] {
+        h ^= (v as u32) as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+pub fn anim_step(key: u64, target: f32, speed: f32) -> f32 {
+    ANIM.with(|b| {
+        let mut bank = b.borrow_mut();
+        let cur_frame = bank.frame;
+        let still = bank.still;
+        let dt = bank.dt;
+        let mut active = false;
+        let out = if let Some(entry) = bank.entries.iter_mut().find(|e| e.0 == key) {
+            entry.2 = cur_frame;
+            if still || (entry.1 - target).abs() < 0.003 {
+                entry.1 = target;
+            } else {
+                let k = 1.0 - (-speed * dt).exp();
+                entry.1 += (target - entry.1) * k;
+                if (entry.1 - target).abs() < 0.003 {
+                    entry.1 = target;
+                } else {
+                    active = true;
+                }
+            }
+            entry.1
+        } else {
+            bank.entries.push((key, target, cur_frame));
+            target
+        };
+        if active {
+            bank.active = true;
+        }
+        out
+    })
+}
+
+pub fn anim_step_from(key: u64, initial: f32, target: f32, speed: f32) -> f32 {
+    ANIM.with(|b| {
+        let mut bank = b.borrow_mut();
+        let cur_frame = bank.frame;
+        let still = bank.still;
+        let dt = bank.dt;
+        let mut active = false;
+        let out = if let Some(entry) = bank.entries.iter_mut().find(|e| e.0 == key) {
+            entry.2 = cur_frame;
+            if still || (entry.1 - target).abs() < 0.003 {
+                entry.1 = target;
+            } else {
+                let k = 1.0 - (-speed * dt).exp();
+                entry.1 += (target - entry.1) * k;
+                if (entry.1 - target).abs() < 0.003 {
+                    entry.1 = target;
+                } else {
+                    active = true;
+                }
+            }
+            entry.1
+        } else {
+            let start = if still { target } else { initial };
+            if !still && (start - target).abs() >= 0.003 {
+                active = true;
+            }
+            bank.entries.push((key, start, cur_frame));
+            start
+        };
+        if active {
+            bank.active = true;
+        }
+        out
+    })
+}
 
 pub const RAIL_W: f32 = 228.0;
 pub const HEADER_H: f32 = 64.0;
@@ -124,6 +252,7 @@ pub enum UiAction {
 pub struct Paint {
     pub bg: u32,
     pub panel: u32,
+    pub sidebar: u32,
     pub raised: u32,
     pub fg: u32,
     pub muted: u32,
@@ -131,6 +260,7 @@ pub struct Paint {
     pub edge: u32,
     pub accent: u32,
     pub family: u32,
+    pub custom_border: bool,
     pub ok: u32,
     pub warn: u32,
     pub err: u32,
@@ -141,22 +271,21 @@ pub struct Paint {
 
 impl Paint {
     pub fn from_theme(theme: Theme, acc: Accessibility, layered: bool) -> Self {
-        let [bg, panel, fg, accent] = theme.palette();
+        let [bg, panel, fg, accent, sidebar, raised, edge, family] = theme.resolved_colors();
         let dark = theme::is_dark(bg);
         let solid = theme.reduce_transparency || acc.solid || acc.high_contrast || !layered;
         let still = theme.reduce_motion || acc.still || acc.high_contrast;
-        let raised = if dark {
-            theme::blend(panel, fg, 0.085)
-        } else {
-            theme::blend(panel, bg, 0.45)
-        };
         let muted = if !solid && dark {
             theme::blend(fg, panel, 0.24)
         } else {
             theme::blend(fg, panel, if dark { 0.34 } else { 0.38 })
         };
-        let line = theme::blend(panel, fg, if dark { 0.14 } else { 0.12 });
-        let edge = theme::blend(panel, fg, if dark { 0.28 } else { 0.24 });
+        let custom_border = theme.has_custom_border();
+        let line = if custom_border {
+            theme::blend(panel, edge, 0.55)
+        } else {
+            theme::blend(panel, fg, if dark { 0.14 } else { 0.12 })
+        };
         // Semantic colors are never hue-shifted (Nyades Pulse & Apple HIG rule).
         let (ok, warn, err) = if dark {
             (0x4a_de80, 0xfb_bf24, 0xf8_7171)
@@ -166,13 +295,15 @@ impl Paint {
         Self {
             bg,
             panel,
+            sidebar,
             raised,
             fg,
             muted,
             line,
             edge,
             accent,
-            family: theme.family_accent(),
+            family,
+            custom_border,
             ok,
             warn,
             err,
@@ -207,22 +338,29 @@ pub struct UiState {
     pub active_edit: Option<ActiveEdit>,
     pub drag_slider: Option<&'static str>,
     pub color_slot: usize,
+    pub color_popup: Option<usize>,
+    pub color_popup_backdrop_pressed: bool,
     pub picker_hsv: Option<(usize, f32, f32, f32)>,
-    pub appearance_undo: Option<Theme>,
     pub notice: String,
     pub notice_until: Option<Instant>,
     pub confirm_reset_until: Option<Instant>,
     pub confirm_leave_until: Option<Instant>,
     pub lens_y: f32,
+    pub lens_vel: f32,
     pub lens_at: Instant,
+    pub animating: bool,
     pub focus_idx: Option<usize>,
     pub by_keyboard: bool,
     pub header_controls: Vec<Rect>,
-    pub modal_drag: Option<Rect>,
+    pub modal_rect: Option<Rect>,
+    pub modal_offset: (f32, f32),
+    pub modal_drag_anchor: Option<(f32, f32, f32, f32)>,
+    pub modal_backdrop_pressed: bool,
     pub last_hover_ibeam: bool,
     pub last_hover_hand: bool,
     pub activity_scroll: f32,
     pub chats_scroll: f32,
+    pub scroll_drag: Option<(&'static str, f32, f32)>,
     pub offset_secs: i64,
 }
 
@@ -252,22 +390,29 @@ impl UiState {
             active_edit: None,
             drag_slider: None,
             color_slot: 3,
+            color_popup: None,
+            color_popup_backdrop_pressed: false,
             picker_hsv: None,
-            appearance_undo: None,
             notice: String::new(),
             notice_until: None,
             confirm_reset_until: None,
             confirm_leave_until: None,
             lens_y: Page::Overview.nav_y(),
+            lens_vel: 0.0,
             lens_at: Instant::now(),
+            animating: false,
             focus_idx: None,
             by_keyboard: false,
             header_controls: Vec::new(),
-            modal_drag: None,
+            modal_rect: None,
+            modal_offset: (0.0, 0.0),
+            modal_drag_anchor: None,
+            modal_backdrop_pressed: false,
             last_hover_ibeam: false,
             last_hover_hand: false,
             activity_scroll: 0.0,
             chats_scroll: 0.0,
+            scroll_drag: None,
             offset_secs,
         }
     }
@@ -297,6 +442,10 @@ impl UiState {
 
     pub fn wants_animation(&self) -> bool {
         (self.lens_y - self.page.nav_y()).abs() > 0.35
+            || self.animating
+            || self.drag_slider.is_some()
+            || self.modal_drag_anchor.is_some()
+            || self.scroll_drag.is_some()
     }
 
     pub fn go(&mut self, page: Page) {
@@ -330,9 +479,8 @@ impl UiState {
                 if hex.len() == 6
                     && let Ok(val) = u32::from_str_radix(hex, 16)
                 {
-                    let slot = self.color_slot.min(3);
-                    self.settings.theme.custom[slot] = val;
-                    self.settings.theme.index = 6;
+                    let slot = self.color_slot.min(theme::COLOR_SLOT_COUNT - 1);
+                    self.settings.theme.set_color_slot(slot, val);
                     let (h, s, v) = theme::rgb_to_hsv(val);
                     self.picker_hsv = Some((slot, h, s, v));
                 }
@@ -507,7 +655,10 @@ impl UiState {
 
         match key {
             Key::Escape => {
-                if self.overlay != Overlay::None {
+                if self.color_popup.is_some() {
+                    self.color_popup = None;
+                    UiAction::None
+                } else if self.overlay != Overlay::None {
                     self.overlay = Overlay::None;
                     self.focus_idx = None;
                     UiAction::None
@@ -606,38 +757,56 @@ impl UiState {
         if inp.pressed || inp.clicked {
             self.by_keyboard = false;
         }
-        if !inp.down {
-            self.drag_slider = None;
+        if self.overlay == Overlay::None {
+            self.modal_offset = (0.0, 0.0);
+            self.modal_drag_anchor = None;
+            self.modal_backdrop_pressed = false;
+            self.color_popup = None;
+            self.color_popup_backdrop_pressed = false;
         }
         let p = Paint::from_theme(self.settings.theme, cv.accessibility, layered);
         let (wpx, hpx) = cv.size();
         let scale = cv.scale();
         let (lw, lh) = (wpx as f32 / scale, hpx as f32 / scale);
 
-        // Animate sidebar selection pill smoothly (snaps instantly with Reduce Motion / keyboard).
+        // Advance Liquid Glass 2026 spring animator + elastic sidebar pill physics.
         let target_y = self.page.nav_y();
         let dt = inp
             .now
             .saturating_duration_since(self.lens_at)
             .as_secs_f32();
         self.lens_at = inp.now;
+        anim_begin(dt, p.still);
         if p.still || self.by_keyboard || (self.lens_y - target_y).abs() < 0.35 {
             self.lens_y = target_y;
+            self.lens_vel = 0.0;
         } else {
-            self.lens_y += (target_y - self.lens_y) * (1.0 - (-34.0 * dt.clamp(0.002, 0.032)).exp());
+            let prev = self.lens_y;
+            let step = (target_y - self.lens_y) * (1.0 - (-28.0 * dt.clamp(0.002, 0.032)).exp());
+            self.lens_y += step;
+            self.lens_vel = ((self.lens_y - prev) / dt.clamp(0.004, 0.032)).abs();
         }
 
         // Fill base underlay & set shader uniforms.
         cv.begin(wpx as u32, hpx as u32, scale, p.bg);
-        let ch = |n: u32| ((p.accent >> n) & 255) as f32 / 255.0;
-        let bg_ch = |n: u32| ((p.bg >> n) & 255) as f32 / 255.0;
+        let ch = |c: u32, n: u32| ((c >> n) & 255) as f32 / 255.0;
         let over_chrome = cv.window_active
             && !p.still
             && self.overlay == Overlay::None
             && (inp.mx < RAIL_W || inp.my < HEADER_H);
+        let gwk = snap.bucket(crate::antigravity::BucketId::GeminiWeekly);
+        let cwk = snap.bucket(crate::antigravity::BucketId::ThirdPartyWeekly);
+        let pill_text = if snap.sync.enabled && snap.sync.ok && !snap.sync.peers.is_empty() {
+            let n = snap.sync.online_peers(now_utc) + 1;
+            format!("Team · {n} online")
+        } else if snap.connected {
+            format!("{:.0}% · {:.0}%", gwk.remaining_pct, cwk.remaining_pct)
+        } else {
+            "Offline".into()
+        };
         let toolbar_w = 186.0;
         let toolbar_x = lw - 102.0 - toolbar_w;
-        let pill_w = 196.0;
+        let pill_w = (cv.measure(Font::Semibold, 13.0, &pill_text) + 34.0).clamp(108.0, 184.0);
         let pill_x = toolbar_x - pill_w - 12.0;
 
         cv.glass = [
@@ -657,14 +826,14 @@ impl UiState {
             } else {
                 0.0
             },
-            ch(16),
-            ch(8),
-            ch(0),
+            ch(p.accent, 16),
+            ch(p.accent, 8),
+            ch(p.accent, 0),
             f32::from(self.settings.theme.background_blur) / 100.0,
-            0.0,
-            0.0,
-            0.0,
-            0.0,
+            ch(p.edge, 16),
+            ch(p.edge, 8),
+            ch(p.edge, 0),
+            if p.custom_border { 0.92 } else { 0.0 },
             RAIL_W,
             toolbar_x + toolbar_w * 0.5,
             toolbar_w * 0.5,
@@ -678,9 +847,9 @@ impl UiState {
             f32::from(self.settings.theme.glass_depth) / 100.0,
             0.0,
             0.0,
-            bg_ch(16),
-            bg_ch(8),
-            bg_ch(0),
+            ch(p.bg, 16),
+            ch(p.bg, 8),
+            ch(p.bg, 0),
         ];
 
         // Pass 1: Underlay ambient light + chart wash (gives curved glass bevels internal luminance
@@ -715,11 +884,7 @@ impl UiState {
         };
 
         if p.solid {
-            let rail_bg = if p.dark {
-                theme::blend(p.bg, p.fg, 0.05)
-            } else {
-                theme::blend(p.bg, 0x000000, 0.03)
-            };
+            let rail_bg = p.sidebar;
             cv.rounded(Rect::new(-16.0, 0.0, RAIL_W + 16.0, lh), 18.0, rail_bg, 255);
             cv.rounded(
                 Rect::new(12.0, self.lens_y - 17.0, RAIL_W - 24.0, 34.0),
@@ -730,7 +895,7 @@ impl UiState {
             cv.rounded(
                 Rect::new(toolbar_x, 14.0, toolbar_w, 36.0),
                 18.0,
-                p.panel,
+                p.raised,
                 255,
             );
             cv.ring_alpha(
@@ -740,7 +905,7 @@ impl UiState {
                 p.line,
                 255,
             );
-            cv.rounded(Rect::new(pill_x, 14.0, pill_w, 36.0), 18.0, p.panel, 255);
+            cv.rounded(Rect::new(pill_x, 14.0, pill_w, 36.0), 18.0, p.raised, 255);
             cv.ring_alpha(
                 Rect::new(pill_x, 14.0, pill_w, 36.0),
                 18.0,
@@ -749,13 +914,13 @@ impl UiState {
                 255,
             );
         } else {
-            let rail_tint = if p.dark {
-                theme::blend(p.bg, p.panel, 0.65)
-            } else {
-                0xf5_f7fc
-            };
+            let rail_tint = p.sidebar;
             let rail_r = Rect::new(-14.0, 0.0, RAIL_W + 14.0, lh);
-            let rail_hov = if bg_inp.mx >= 0.0 && bg_inp.mx <= RAIL_W { 0.45 } else { 0.0 };
+            let rail_hov = anim_step(
+                0x51de_ba01,
+                if bg_inp.mx >= 0.0 && bg_inp.mx <= RAIL_W { 0.45 } else { 0.0 },
+                14.0,
+            );
             cv.push_glass(
                 rail_r,
                 20.0,
@@ -770,11 +935,20 @@ impl UiState {
                 1.0,
             );
 
-            let blob_r = Rect::new(12.0, self.lens_y - 17.0, RAIL_W - 24.0, 34.0);
-            let blob_hov = if blob_r.contains(bg_inp.mx, bg_inp.my) { 1.0 } else { 0.0 };
+            // Elastic Apple Liquid Glass 2026 pill stretches softly along travel velocity!
+            let stretch = (self.lens_vel * 0.012).min(7.5);
+            let blob_r = Rect::new(
+                12.0 + stretch * 0.28,
+                self.lens_y - 17.0 - stretch * 0.5,
+                (RAIL_W - 24.0) - stretch * 0.56,
+                34.0 + stretch,
+            );
+            let blob_in = blob_r.contains(bg_inp.mx, bg_inp.my);
+            let blob_hov = anim_step(0x51de_b10b, if blob_in { 1.0 } else { 0.0 }, 20.0);
+            let blob_prs = anim_step(0x51de_b10c, if blob_in && bg_inp.down { 1.0 } else { 0.0 }, 30.0);
             let blob_tint = theme::blend(rail_tint, p.accent, if p.dark { 0.34 } else { 0.24 });
             cv.push_glass(
-                blob_r,
+                blob_r.inflate(-1.0 * blob_prs),
                 11.0,
                 GlassCorner::Capsule,
                 GlassKind::ActiveBlob,
@@ -782,18 +956,9 @@ impl UiState {
                 blob_tint,
                 0.56,
                 blob_hov,
-                if blob_hov > 0.5 && bg_inp.down { 1.0 } else { 0.0 },
+                blob_prs,
                 1.0,
-                1.0,
-            );
-            // Subtle accent pip beside active nav item so selection remains visible even at 0% opacity.
-            cv.line(
-                10.0,
-                self.lens_y - 7.0,
-                10.0,
-                self.lens_y + 7.0,
-                2.8,
-                p.accent,
+                1.0 + 0.18 * (stretch / 7.5) + 0.15 * blob_prs,
             );
         }
 
@@ -806,7 +971,18 @@ impl UiState {
         }
 
         // ── Top Free-Floating Header Bar ──
-        let hdr_act = self.draw_header(cv, p, snap, lw, toolbar_x, toolbar_w, pill_x, pill_w, bg_inp, now_utc);
+        let hdr_act = self.draw_header(
+            cv,
+            p,
+            snap,
+            lw,
+            toolbar_x,
+            toolbar_w,
+            pill_x,
+            pill_w,
+            &pill_text,
+            bg_inp,
+        );
         if hdr_act != UiAction::None && action == UiAction::None {
             action = hdr_act;
         }
@@ -850,13 +1026,23 @@ impl UiState {
         }
 
         // ── Active Modal Overlay (Appearance / Options / Updates) ──
-        self.modal_drag = None;
+        self.modal_rect = None;
         if modal_open {
             let ov_act = overlays::draw(cv, p, self, snap, lw, lh, inp);
             if ov_act != UiAction::None {
                 action = ov_act;
             }
         }
+
+        // Release active drag states AFTER overlays, sliders & scrollbars have processed release
+        if !inp.down {
+            self.drag_slider = None;
+            self.modal_drag_anchor = None;
+            self.modal_backdrop_pressed = false;
+            self.color_popup_backdrop_pressed = false;
+            self.scroll_drag = None;
+        }
+        self.animating = anim_end();
 
         // Update hover cursor hints.
         self.last_hover_hand = cv.controls.iter().any(|r| r.contains(inp.mx, inp.my));
@@ -894,28 +1080,30 @@ impl UiState {
         cv.text(Font::Semibold, 11.5, 22.0, 68.0, muted, "MONITOR");
         cv.text(Font::Semibold, 11.5, 22.0, 218.0, muted, "SHARING");
 
-        for page in Page::ALL {
+        for (idx, page) in Page::ALL.into_iter().enumerate() {
             let cy = page.nav_y();
             let r = Rect::new(12.0, cy - 17.0, RAIL_W - 24.0, 34.0);
             cv.register(r);
             let hover = r.contains(inp.mx, inp.my);
             let active = self.page == page;
-            if hover && !active {
+            let ht = anim_step(0xaa00 + idx as u64, if hover && !active { 1.0 } else { 0.0 }, 20.0);
+            let pt = anim_step(0xab00 + idx as u64, if hover && !active && inp.down { 1.0 } else { 0.0 }, 30.0);
+            if ht > 0.01 && !active {
                 if p.solid {
-                    cv.rounded(r, 10.0, ink, if inp.down { 32 } else { 15 });
+                    cv.rounded(r, 10.0, ink, ((15.0 + 17.0 * pt) * ht) as u8);
                 } else {
                     cv.push_glass(
-                        r,
+                        r.inflate(-0.8 * pt),
                         10.0,
                         GlassCorner::Squircle,
                         GlassKind::Button,
                         1,
                         p.raised,
-                        0.32,
-                        1.0,
-                        if inp.down { 1.0 } else { 0.0 },
+                        0.34 * ht,
+                        ht,
+                        pt,
                         0.0,
-                        0.85,
+                        0.85 + 0.12 * pt,
                     );
                 }
             }
@@ -949,52 +1137,60 @@ impl UiState {
             }
         }
 
-        // Quiet bottom rail footer (Nyades Pulse exact structure)
-        let sep_y = lh - 96.0;
+        // Compact single-row rail footer: dot + Antigravity + right-aligned version/sync status
+        let sep_y = lh - 74.0;
         cv.fill_ink(Rect::new(18.0, sep_y, RAIL_W - 36.0, 1.0), ink, 34);
 
         let status_dot = if snap.connected { p.ok } else { p.warn };
-        cv.dot(28.0, sep_y + 22.0, 3.8, status_dot);
+        cv.dot(26.0, sep_y + 19.0, 3.6, status_dot);
         cv.text_clip(
             Font::Semibold,
-            13.5,
-            Rect::new(40.0, sep_y + 10.0, RAIL_W - 54.0, 22.0),
+            13.0,
+            Rect::new(36.0, sep_y + 8.0, 92.0, 22.0),
             ink,
-            if snap.connected {
-                "Antigravity"
-            } else {
-                "Waiting…"
-            },
+            if snap.connected { "Antigravity" } else { "Waiting…" },
             false,
         );
         let sub = if snap.sync.enabled && snap.sync.ok {
             let n = snap.sync.online_peers(now_utc) + 1;
-            format!("Live · {n} PC{} synced", if n == 1 { "" } else { "s" })
+            format!("{n} PC{} live", if n == 1 { "" } else { "s" })
         } else if snap.connected {
-            format!("Live · {}", snap.ls_version)
+            snap.ls_version.clone()
         } else {
             "Offline".into()
         };
-        cv.text_clip(
-            Font::Regular,
-            12.0,
-            Rect::new(40.0, sep_y + 30.0, RAIL_W - 54.0, 20.0),
-            muted,
-            &sub,
-            false,
-        );
+        cv.text_right(Font::Regular, 11.5, RAIL_W - 18.0, sep_y + 12.0, muted, &sub);
 
-        // GitHub link + Version / Update pill
+        // GitHub link + Version / Update pill (with Liquid Glass 2026 spring animations)
         let gh_r = Rect::new(16.0, lh - 36.0, 92.0, 26.0);
         cv.register(gh_r);
         let gh_hov = gh_r.contains(inp.mx, inp.my);
-        if gh_hov {
-            cv.rounded_ink(gh_r, 8.0, ink, if inp.down { 32 } else { 16 });
+        let gh_ht = anim_step(0x51de_f001, if gh_hov { 1.0 } else { 0.0 }, 22.0);
+        let gh_pt = anim_step(0x51de_f002, if gh_hov && inp.down { 1.0 } else { 0.0 }, 34.0);
+        let gh_draw = gh_r.inflate(-0.8 * gh_pt);
+        if gh_ht > 0.01 {
+            if p.solid {
+                cv.rounded_ink(gh_draw, 8.0, ink, ((16.0 + 18.0 * gh_pt) * gh_ht) as u8);
+            } else {
+                cv.push_glass(
+                    gh_draw,
+                    8.0,
+                    GlassCorner::Squircle,
+                    GlassKind::Button,
+                    1,
+                    p.raised,
+                    0.36 * gh_ht,
+                    gh_ht,
+                    gh_pt,
+                    0.0,
+                    0.82,
+                );
+            }
         }
         cv.text_clip(
             if gh_hov { Font::Semibold } else { Font::Regular },
             12.0,
-            gh_r,
+            gh_draw,
             if gh_hov { ink } else { muted },
             "GitHub ↗",
             true,
@@ -1006,11 +1202,35 @@ impl UiState {
         let ver_r = Rect::new(112.0, lh - 36.0, 100.0, 26.0);
         cv.register(ver_r);
         let ver_hov = ver_r.contains(inp.mx, inp.my);
+        let ver_ht = anim_step(0x51de_f003, if ver_hov { 1.0 } else { 0.0 }, 22.0);
+        let ver_pt = anim_step(0x51de_f004, if ver_hov && inp.down { 1.0 } else { 0.0 }, 34.0);
+        let ver_draw = ver_r.inflate(-0.8 * ver_pt);
         let has_update = snap.update.available().is_some();
         if has_update {
-            cv.rounded_ink(ver_r, 8.0, p.accent, if ver_hov { 62 } else { 36 });
-        } else if ver_hov {
-            cv.rounded_ink(ver_r, 8.0, ink, if inp.down { 32 } else { 16 });
+            cv.rounded_ink(
+                ver_draw,
+                8.0,
+                p.accent,
+                (36.0 + 28.0 * ver_ht + 16.0 * ver_pt) as u8,
+            );
+        } else if ver_ht > 0.01 {
+            if p.solid {
+                cv.rounded_ink(ver_draw, 8.0, ink, ((16.0 + 18.0 * ver_pt) * ver_ht) as u8);
+            } else {
+                cv.push_glass(
+                    ver_draw,
+                    8.0,
+                    GlassCorner::Squircle,
+                    GlassKind::Button,
+                    1,
+                    p.raised,
+                    0.36 * ver_ht,
+                    ver_ht,
+                    ver_pt,
+                    0.0,
+                    0.82,
+                );
+            }
         }
         let ver_label = if let Some(offer) = snap.update.available() {
             format!("v{} ↑", offer.version)
@@ -1054,8 +1274,8 @@ impl UiState {
         toolbar_w: f32,
         pill_x: f32,
         pill_w: f32,
+        pill_text: &str,
         inp: InputState,
-        now_utc: i64,
     ) -> UiAction {
         let mut act = UiAction::None;
         let ink = if p.dark { 0xf7_f7fa } else { 0x16_1820 };
@@ -1070,46 +1290,31 @@ impl UiState {
 
         let start_ctrl = cv.controls.len();
 
-        // Context status pill (shows live weekly % or synced PCs)
-        let cap_tint = if p.dark {
-            theme::blend(p.panel, p.fg, 0.04)
-        } else {
-            0xf6_f8fd
-        };
+        // Context status pill (shows compact live weekly % or synced PCs)
+        let cap_tint = p.raised;
         let pill_r = Rect::new(pill_x, 14.0, pill_w, 36.0);
         cv.register(pill_r);
         let pill_hov = pill_r.contains(inp.mx, inp.my);
+        let pill_ht = anim_step(0xca01, if pill_hov { 1.0 } else { 0.0 }, 20.0);
+        let pill_pt = anim_step(0xca02, if pill_hov && inp.down { 1.0 } else { 0.0 }, 32.0);
         if !p.solid {
             cv.push_glass(
-                pill_r,
+                pill_r.inflate(-1.0 * pill_pt),
                 18.0,
                 GlassCorner::Capsule,
                 GlassKind::Capsule,
                 1,
                 cap_tint,
                 0.38,
-                if pill_hov { 1.0 } else { 0.0 },
-                if pill_hov && inp.down { 1.0 } else { 0.0 },
+                pill_ht,
+                pill_pt,
                 0.0,
-                1.0,
+                1.0 + 0.14 * pill_pt,
             );
-        } else if pill_hov {
-            cv.rounded_ink(pill_r, 18.0, ink, if inp.down { 32 } else { 15 });
+        } else if pill_ht > 0.01 {
+            cv.rounded_ink(pill_r, 18.0, ink, ((15.0 + 17.0 * pill_pt) * pill_ht) as u8);
         }
-        let gwk = snap.bucket(crate::antigravity::BucketId::GeminiWeekly);
-        let cwk = snap.bucket(crate::antigravity::BucketId::ThirdPartyWeekly);
-        let pill_text = if snap.sync.enabled && snap.sync.ok && !snap.sync.peers.is_empty() {
-            let n = snap.sync.online_peers(now_utc) + 1;
-            format!("Team · {n} online  ›")
-        } else if snap.connected {
-            format!(
-                "Gem {:.0}% · 3P {:.0}%  ›",
-                gwk.remaining_pct, cwk.remaining_pct
-            )
-        } else {
-            "Antigravity offline  ›".into()
-        };
-        cv.text_clip(Font::Semibold, 13.0, pill_r, ink, &pill_text, true);
+        cv.text_clip(Font::Semibold, 13.0, pill_r, ink, pill_text, true);
         if pill_hov && inp.clicked {
             self.go(if snap.sync.enabled {
                 Page::Team
@@ -1121,6 +1326,8 @@ impl UiState {
         // Floating toolbar capsule: Options | Appearance
         let toolbar_r = Rect::new(toolbar_x, 14.0, toolbar_w, 36.0);
         let tb_hov = toolbar_r.contains(inp.mx, inp.my);
+        let tb_ht = anim_step(0xca03, if tb_hov { 1.0 } else { 0.0 }, 18.0);
+        let tb_pt = anim_step(0xca04, if tb_hov && inp.down { 1.0 } else { 0.0 }, 30.0);
         if !p.solid {
             cv.push_glass(
                 toolbar_r,
@@ -1130,10 +1337,10 @@ impl UiState {
                 1,
                 cap_tint,
                 0.40,
-                if tb_hov { 1.0 } else { 0.0 },
-                if tb_hov && inp.down { 1.0 } else { 0.0 },
+                tb_ht,
+                tb_pt,
                 0.0,
-                1.0,
+                1.0 + 0.1 * tb_pt,
             );
         }
         let opt_w = 82.0;
@@ -1141,27 +1348,32 @@ impl UiState {
         let app_r = Rect::new(toolbar_x + opt_w, 14.0, toolbar_w - opt_w, 36.0);
         cv.fill_ink(Rect::new(toolbar_x + opt_w, 22.0, 1.0, 20.0), ink, 36);
 
-        for (r, label, target) in [
+        for (i, (r, label, target)) in [
             (opt_r, "Options", Overlay::Options),
             (app_r, "Appearance", Overlay::Appearance),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             cv.register(r);
             let hov = r.contains(inp.mx, inp.my);
-            if hov && p.solid {
-                cv.rounded_ink(r, 18.0, ink, if inp.down { 34 } else { 16 });
-            } else if hov {
+            let ht = anim_step(0xca10 + i as u64, if hov { 1.0 } else { 0.0 }, 22.0);
+            let pt = anim_step(0xca20 + i as u64, if hov && inp.down { 1.0 } else { 0.0 }, 32.0);
+            if ht > 0.01 && p.solid {
+                cv.rounded_ink(r, 18.0, ink, ((16.0 + 18.0 * pt) * ht) as u8);
+            } else if ht > 0.01 {
                 cv.push_glass(
-                    r.inflate(-2.0),
+                    r.inflate(-2.0 - 0.8 * pt),
                     16.0,
                     GlassCorner::Capsule,
                     GlassKind::ActiveBlob,
                     2,
                     theme::blend(cap_tint, p.accent, 0.25),
-                    0.42,
-                    1.0,
-                    if inp.down { 1.0 } else { 0.0 },
-                    0.6,
-                    0.8,
+                    0.42 * ht,
+                    ht,
+                    pt,
+                    0.6 * ht,
+                    0.82 + 0.16 * pt,
                 );
             }
             cv.text_clip(
@@ -1184,36 +1396,36 @@ impl UiState {
         // Frameless Minimize (—) & Close-to-tray (×) buttons
         let min_r = Rect::new(lw - 88.0, 14.0, 36.0, 36.0);
         let close_r = Rect::new(lw - 46.0, 14.0, 36.0, 36.0);
-        for (r, is_close) in [(min_r, false), (close_r, true)] {
+        for (i, (r, is_close)) in [(min_r, false), (close_r, true)].into_iter().enumerate() {
             cv.register(r);
             let hov = r.contains(inp.mx, inp.my);
-            if hov {
+            let ht = anim_step(0xca30 + i as u64, if hov { 1.0 } else { 0.0 }, 22.0);
+            let pt = anim_step(0xca40 + i as u64, if hov && inp.down { 1.0 } else { 0.0 }, 34.0);
+            if ht > 0.01 {
                 if p.solid {
                     cv.rounded_ink(
                         r,
                         12.0,
                         if is_close { p.err } else { ink },
                         if is_close {
-                            if inp.down { 220 } else { 185 }
-                        } else if inp.down {
-                            36
+                            ((185.0 + 35.0 * pt) * ht) as u8
                         } else {
-                            20
+                            ((20.0 + 16.0 * pt) * ht) as u8
                         },
                     );
                 } else {
                     cv.push_glass(
-                        r,
+                        r.inflate(-1.1 * pt),
                         12.0,
                         GlassCorner::Squircle,
                         if is_close { GlassKind::PrimaryBtn } else { GlassKind::Button },
                         2,
                         if is_close { p.err } else { cap_tint },
-                        if is_close { 0.90 } else { 0.45 },
-                        1.0,
-                        if inp.down { 1.0 } else { 0.0 },
-                        if is_close { 1.0 } else { 0.0 },
-                        0.8,
+                        if is_close { 0.90 * ht } else { 0.45 * ht },
+                        ht,
+                        pt,
+                        if is_close { ht } else { 0.0 },
+                        0.82 + 0.16 * pt,
                     );
                 }
             }
@@ -1247,7 +1459,7 @@ impl UiState {
     }
 }
 
-// ── Shared Liquid Glass Widgets (Apple HIG 2026 / Nyades Pulse) ────────────────
+// ── Shared Liquid Glass 2026 Widgets (Spring Animations + 8 Color Groups) ────────
 
 pub fn draw_card(cv: &mut Canvas, p: Paint, r: Rect) {
     let bg = if p.dark {
@@ -1255,6 +1467,8 @@ pub fn draw_card(cv: &mut Canvas, p: Paint, r: Rect) {
     } else {
         p.panel
     };
+    let hov_now = r.contains(cv.glass[20], cv.glass[19]);
+    let ht = anim_step(anim_key(0xc001, r), if hov_now { 0.36 } else { 0.0 }, 12.0);
     cv.rounded(r, 16.0, bg, 255);
     if p.solid {
         cv.ring_alpha(r, 16.0, 1.0, p.line, 255);
@@ -1267,10 +1481,10 @@ pub fn draw_card(cv: &mut Canvas, p: Paint, r: Rect) {
             1,
             bg,
             0.46,
+            ht,
             0.0,
             0.0,
-            0.0,
-            1.0,
+            1.0 + 0.04 * ht,
         );
     }
 }
@@ -1286,35 +1500,25 @@ pub fn draw_btn(
 ) -> bool {
     cv.register(r);
     let hover = r.contains(inp.mx, inp.my);
-    let fill = if danger {
-        if hover {
-            theme::blend(p.err, p.fg, 0.12)
-        } else {
-            p.err
-        }
+    let ht = anim_step(anim_key(0xb001, r), if hover { 1.0 } else { 0.0 }, 20.0);
+    let pt = anim_step(anim_key(0xb002, r), if hover && inp.down { 1.0 } else { 0.0 }, 34.0);
+
+    let base_fill = if danger {
+        p.err
     } else if primary {
-        if hover {
-            theme::blend(p.accent, p.fg, 0.14)
-        } else {
-            p.accent
-        }
-    } else if hover {
-        theme::blend(p.raised, p.fg, 0.09)
+        p.accent
     } else {
         p.raised
     };
-    let part = if hover && inp.down && !p.still {
-        r.inflate(-0.7)
-    } else {
-        r
-    };
+    let fill = theme::blend(base_fill, p.fg, (if primary || danger { 0.14 } else { 0.10 }) * ht);
+    let part = r.inflate(-1.35 * pt + 0.35 * ht * (1.0 - pt));
     let rad = (part.h * 0.45).min(16.0);
     if p.solid {
         if primary || danger {
             cv.rounded_ink(part, rad, fill, 255);
         } else {
             cv.rounded(part, rad, fill, 255);
-            cv.ring_alpha(part, rad, 1.0, p.edge, if hover { 220 } else { 140 });
+            cv.ring_alpha(part, rad, 1.0, p.edge, (140.0 + 85.0 * ht) as u8);
         }
     } else {
         cv.rounded(part, rad, fill, 255);
@@ -1330,10 +1534,10 @@ pub fn draw_btn(
             2,
             fill,
             if primary || danger { 0.88 } else { 0.46 },
-            if hover { 1.0 } else { 0.0 },
-            if hover && inp.down { 1.0 } else { 0.0 },
+            ht,
+            pt,
             if primary || danger { 1.0 } else { 0.0 },
-            0.9,
+            0.90 + 0.12 * ht + 0.22 * pt,
         );
     }
     let col = if primary || danger {
@@ -1366,16 +1570,15 @@ pub fn draw_toggle(
 ) -> bool {
     cv.register(r);
     let hover = r.contains(inp.mx, inp.my);
-    let sw_w = 38.0;
-    let sw_h = 21.0;
+    let sw_w = 40.0;
+    let sw_h = 22.0;
     let sw = Rect::new(r.x + r.w - sw_w, r.y + (r.h - sw_h) * 0.5, sw_w, sw_h);
-    let base = if on {
-        p.accent
-    } else if hover {
-        theme::blend(p.panel, p.fg, 0.45)
-    } else {
-        theme::blend(p.panel, p.fg, 0.34)
-    };
+    let tt = anim_step(anim_key(0x7001, r), if on { 1.0 } else { 0.0 }, 22.0);
+    let ht = anim_step(anim_key(0x7002, r), if hover { 1.0 } else { 0.0 }, 20.0);
+    let pt = anim_step(anim_key(0x7003, r), if hover && inp.down { 1.0 } else { 0.0 }, 34.0);
+
+    let off_col = theme::blend(p.raised, p.fg, 0.24 + 0.12 * ht);
+    let base = theme::blend(off_col, p.accent, tt);
     cv.text_clip(
         Font::Semibold,
         13.5,
@@ -1384,30 +1587,43 @@ pub fn draw_toggle(
         label,
         false,
     );
+    let sw_draw = sw.inflate(-0.6 * pt);
     if p.solid {
-        cv.rounded_ink(sw, sw_h * 0.5, base, 255);
+        cv.rounded_ink(sw_draw, sw_draw.h * 0.5, base, 255);
     } else {
         cv.push_glass(
-            sw,
-            sw_h * 0.5,
+            sw_draw,
+            sw_draw.h * 0.5,
             GlassCorner::Capsule,
-            if on { GlassKind::PrimaryBtn } else { GlassKind::Toggle },
+            if tt > 0.5 {
+                GlassKind::PrimaryBtn
+            } else {
+                GlassKind::Toggle
+            },
             2,
             base,
-            if on { 0.85 } else { 0.52 },
-            if hover { 1.0 } else { 0.0 },
-            if hover && inp.down { 1.0 } else { 0.0 },
-            if on { 1.0 } else { 0.0 },
-            0.75,
+            0.52 + 0.34 * tt,
+            ht,
+            pt,
+            tt,
+            0.78 + 0.18 * pt,
         );
     }
-    let kx = if on {
-        sw.x + sw.w - sw_h * 0.5
-    } else {
-        sw.x + sw_h * 0.5
-    };
+    // Signature Apple Liquid Glass 2026 gel-droplet thumb stretches horizontally mid-slide & on press!
+    let travel = sw_w - sw_h;
+    let kx = sw.x + sw_h * 0.5 + travel * tt;
     let ky = sw.y + sw_h * 0.5;
-    cv.dot(kx, ky, 8.2, 0xffffff);
+    let mid_glide = (tt * std::f32::consts::PI).sin();
+    let stretch = 4.6 * mid_glide + 2.6 * pt;
+    let kw = 16.8 + stretch;
+    let kh = 16.8 - 0.8 * mid_glide + 0.8 * pt;
+    let knob = Rect::new(
+        (kx - kw * 0.5).clamp(sw.x + 2.4, sw.x + sw.w - kw - 2.4),
+        ky - kh * 0.5,
+        kw,
+        kh,
+    );
+    cv.rounded_ink(knob, kh * 0.5, 0xffffff, 255);
     hover && inp.clicked
 }
 
@@ -1419,8 +1635,9 @@ pub fn draw_segment(
     current: usize,
     inp: InputState,
 ) -> Option<usize> {
-    let count = labels.len().max(1) as f32;
-    let track = theme::blend(p.panel, p.fg, if p.dark { 0.11 } else { 0.08 });
+    let count = labels.len().max(1);
+    let track = theme::blend(p.raised, p.panel, if p.dark { 0.45 } else { 0.35 });
+    let tr_ht = anim_step(anim_key(0x5e01, r), if r.contains(inp.mx, inp.my) { 0.55 } else { 0.0 }, 16.0);
     cv.rounded(r, 10.0, track, 255);
     if !p.solid {
         cv.push_glass(
@@ -1431,68 +1648,88 @@ pub fn draw_segment(
             2,
             track,
             0.40,
-            if r.contains(inp.mx, inp.my) { 0.5 } else { 0.0 },
+            tr_ht,
             0.0,
             0.0,
             0.85,
         );
     }
     let pad = 3.0;
-    let cell_w = (r.w - pad * 2.0) / count;
+    let cell_w = (r.w - pad * 2.0) / count as f32;
+    let target_idx = current.min(count - 1) as f32;
+    let slide_idx = anim_step(anim_key(0x5e02, r), target_idx, 24.0);
+    let glide_stretch = ((slide_idx - target_idx).abs() * 6.0).min(6.0);
+    let active_pill = Rect::new(
+        r.x + pad + cell_w * slide_idx - glide_stretch * 0.5,
+        r.y + pad,
+        cell_w + glide_stretch,
+        r.h - pad * 2.0,
+    );
+    let active_fill = if p.dark {
+        theme::blend(p.raised, p.fg, 0.16)
+    } else {
+        0xffffff
+    };
+    let ap_hov = active_pill.contains(inp.mx, inp.my);
+    let ap_pt = anim_step(anim_key(0x5e03, r), if ap_hov && inp.down { 1.0 } else { 0.0 }, 32.0);
+    let ap_draw = active_pill.inflate(-0.8 * ap_pt);
+    if p.solid {
+        cv.rounded_ink(ap_draw, 7.5, active_fill, 255);
+    } else {
+        cv.push_glass(
+            ap_draw,
+            7.5,
+            GlassCorner::Squircle,
+            GlassKind::ActiveBlob,
+            2,
+            theme::blend(active_fill, p.accent, if p.dark { 0.22 } else { 0.12 }),
+            0.62,
+            if ap_hov { 0.85 } else { 0.25 },
+            ap_pt,
+            1.0,
+            0.84 + 0.18 * (glide_stretch / 6.0) + 0.16 * ap_pt,
+        );
+    }
+    cv.rounded_ink(
+        Rect::new(
+            ap_draw.x + ap_draw.w * 0.34,
+            ap_draw.y + ap_draw.h - 2.4,
+            ap_draw.w * 0.32,
+            1.8,
+        ),
+        0.9,
+        theme::legible(p.accent, &[active_fill]),
+        255,
+    );
+
     let mut picked = None;
     for (i, &lbl) in labels.iter().enumerate() {
         let item = Rect::new(r.x + pad + cell_w * i as f32, r.y + pad, cell_w, r.h - pad * 2.0);
         cv.register(item);
         let hov = item.contains(inp.mx, inp.my);
         let active = i == current;
-        let fill = if active {
-            if p.dark {
-                theme::blend(p.panel, p.fg, 0.22)
-            } else {
-                0xffffff
-            }
-        } else if hov {
-            theme::blend(track, p.fg, 0.08)
-        } else {
-            track
-        };
-        if active || hov {
+        let ht = anim_step(anim_key(0x5e10 + i as u64, r), if hov && !active { 1.0 } else { 0.0 }, 22.0);
+        if ht > 0.01 && !active {
+            let hfill = theme::blend(track, p.fg, 0.09);
             if p.solid {
-                cv.rounded_ink(item, 7.5, fill, 255);
+                cv.rounded_ink(item, 7.5, hfill, (200.0 * ht) as u8);
             } else {
                 cv.push_glass(
                     item,
                     7.5,
                     GlassCorner::Squircle,
-                    if active { GlassKind::ActiveBlob } else { GlassKind::Button },
+                    GlassKind::Button,
                     2,
-                    if active {
-                        theme::blend(fill, p.accent, if p.dark { 0.20 } else { 0.10 })
-                    } else {
-                        fill
-                    },
-                    if active { 0.62 } else { 0.34 },
-                    if hov { 1.0 } else { 0.0 },
+                    hfill,
+                    0.32 * ht,
+                    ht,
                     if hov && inp.down { 1.0 } else { 0.0 },
-                    if active { 1.0 } else { 0.0 },
-                    0.8,
-                );
-            }
-            if active {
-                cv.rounded_ink(
-                    Rect::new(
-                        item.x + item.w * 0.34,
-                        item.y + item.h - 2.4,
-                        item.w * 0.32,
-                        1.8,
-                    ),
-                    0.9,
-                    theme::legible(p.accent, &[fill]),
-                    255,
+                    0.0,
+                    0.75,
                 );
             }
         }
-        let col = theme::legible(p.fg, &[fill]);
+        let col = theme::legible(p.fg, &[if active { active_fill } else { track }]);
         cv.text_clip(
             if active { Font::Semibold } else { Font::Regular },
             if r.h <= 28.0 { 12.0 } else { 13.0 },
@@ -1524,6 +1761,9 @@ pub fn draw_slider(
 ) -> bool {
     cv.register(r);
     let hov = r.contains(inp.mx, inp.my);
+    let active = ui.drag_slider == Some(id);
+    let ht = anim_step(anim_key(0x5101, r), if hov || active { 1.0 } else { 0.0 }, 22.0);
+    let pt = anim_step(anim_key(0x5102, r), if active { 1.0 } else { 0.0 }, 32.0);
     let track_y = r.y + r.h - 10.0;
     let track = Rect::new(r.x, track_y, r.w, 6.0);
     cv.text(Font::Semibold, 12.5, r.x, r.y + 1.0, p.fg, label);
@@ -1544,12 +1784,29 @@ pub fn draw_slider(
     cv.rounded_ink(Rect::new(track.x, track.y, fill_w, track.h), 3.0, p.accent, 255);
     let kx = track.x + track.w * t;
     let ky = track.y + track.h * 0.5;
-    let kr = if hov || ui.drag_slider == Some(id) { 7.4 } else { 6.2 };
+    let kr = 6.2 + 1.4 * ht + 1.4 * pt;
+    // Liquid Glass 2026 crystal droplet thumb expands into a magnifying capsule on drag!
+    if pt > 0.05 && !p.solid {
+        let lens_r = Rect::new(kx - kr * 1.45, ky - kr * 1.05, kr * 2.9, kr * 2.1);
+        cv.push_glass(
+            lens_r,
+            kr * 1.05,
+            GlassCorner::Capsule,
+            GlassKind::ActiveBlob,
+            3,
+            0xffffff,
+            0.22 * pt,
+            1.0,
+            pt,
+            1.0,
+            1.15,
+        );
+    }
     cv.dot(kx, ky, kr, 0xffffff);
     cv.ring(
         Rect::new(kx - kr, ky - kr, kr * 2.0, kr * 2.0),
         kr,
-        1.4,
+        1.4 + 0.4 * pt,
         p.accent,
     );
 
@@ -1567,6 +1824,80 @@ pub fn draw_slider(
     false
 }
 
+/// Interactive, grabbable Liquid Glass scrollbar with generous 18px hit strip, thumb drag,
+/// track jump-to-click, and smooth spring width expansion on hover/drag.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_scrollbar(
+    ui: &mut UiState,
+    cv: &mut Canvas,
+    p: Paint,
+    id: &'static str,
+    track: Rect,
+    scroll: &mut f32,
+    visible_items: usize,
+    total_items: usize,
+    inp: InputState,
+) {
+    if total_items <= visible_items || track.h < 20.0 {
+        *scroll = 0.0;
+        return;
+    }
+    let max_scroll = (total_items - visible_items) as f32;
+    *scroll = scroll.clamp(0.0, max_scroll);
+
+    let thumb_h = ((visible_items as f32 / total_items as f32) * track.h).clamp(28.0, track.h);
+    let travel = (track.h - thumb_h).max(1.0);
+    let thumb_y = track.y + (*scroll / max_scroll) * travel;
+
+    // Generous 18px interactive hit strip centered on the scrollbar track so grabbing is effortless.
+    let hit_track = Rect::new(track.x - 10.0, track.y - 4.0, 20.0, track.h + 8.0);
+    let hit_thumb = Rect::new(track.x - 10.0, thumb_y - 4.0, 20.0, thumb_h + 8.0);
+    cv.register(hit_track);
+
+    let dragging = ui.scroll_drag.is_some_and(|(sid, _, _)| sid == id);
+    let hov_thumb = hit_thumb.contains(inp.mx, inp.my);
+    let hov_track = hit_track.contains(inp.mx, inp.my);
+
+    if inp.pressed && hov_track {
+        if hov_thumb {
+            ui.scroll_drag = Some((id, inp.my, *scroll));
+        } else {
+            // Click directly on track -> jump thumb center to pointer & begin dragging!
+            let frac = ((inp.my - track.y - thumb_h * 0.5) / travel).clamp(0.0, 1.0);
+            *scroll = frac * max_scroll;
+            ui.scroll_drag = Some((id, inp.my, *scroll));
+        }
+    }
+    if let Some((sid, start_y, start_scroll)) = ui.scroll_drag
+        && sid == id
+        && inp.down
+    {
+        let dy = inp.my - start_y;
+        *scroll = (start_scroll + (dy / travel) * max_scroll).clamp(0.0, max_scroll);
+    }
+
+    let thumb_y = track.y + (*scroll / max_scroll) * travel;
+    let ht = anim_step(anim_key(0x5c01, track), if hov_track || dragging { 1.0 } else { 0.0 }, 20.0);
+    let pt = anim_step(anim_key(0x5c02, track), if dragging { 1.0 } else { 0.0 }, 30.0);
+
+    // Subtle track channel appears smoothly on hover/drag
+    if ht > 0.02 {
+        let tr_w = 4.0 + 3.0 * ht;
+        let tr_r = Rect::new(track.x + track.w - tr_w, track.y, tr_w, track.h);
+        cv.rounded_ink(tr_r, tr_w * 0.5, p.fg, (24.0 * ht) as u8);
+    }
+
+    let w = 4.2 + 2.8 * ht + 1.0 * pt;
+    let thumb_r = Rect::new(track.x + track.w - w, thumb_y, w, thumb_h);
+    let col = theme::blend(p.muted, p.accent, 0.35 * ht + 0.55 * pt);
+    cv.rounded_ink(
+        thumb_r,
+        w * 0.5,
+        col,
+        (135.0 + 75.0 * ht + 45.0 * pt).min(255.0) as u8,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw_input(
     ui: &mut UiState,
@@ -1581,21 +1912,17 @@ pub fn draw_input(
     cv.register(r);
     let hov = r.contains(inp.mx, inp.my);
     let editing = ui.active_edit.as_ref().is_some_and(|e| e.field == field);
-    let fill = if editing {
-        theme::blend(p.raised, p.accent, 0.12)
-    } else if hov {
-        theme::blend(p.raised, p.fg, 0.05)
-    } else {
-        p.raised
-    };
+    let ht = anim_step(anim_key(0x1f01, r), if hov { 1.0 } else { 0.0 }, 22.0);
+    let ft = anim_step(anim_key(0x1f02, r), if editing { 1.0 } else { 0.0 }, 26.0);
+    let fill = theme::blend(theme::blend(p.raised, p.fg, 0.06 * ht), p.accent, 0.14 * ft);
     cv.rounded(r, 9.0, fill, 255);
-    if p.solid || editing {
+    if p.solid || ft > 0.02 {
         cv.ring_alpha(
             r,
             9.0,
-            if editing { 1.6 } else { 1.0 },
-            if editing { p.accent } else { p.edge },
-            if editing { 255 } else { 180 },
+            1.0 + 0.65 * ft,
+            theme::blend(p.edge, p.accent, ft),
+            (180.0 + 75.0 * ft) as u8,
         );
     }
     if !p.solid {
@@ -1607,10 +1934,10 @@ pub fn draw_input(
             2,
             fill,
             0.48,
-            if hov { 1.0 } else { 0.0 },
+            ht,
             0.0,
-            if editing { 1.0 } else { 0.0 },
-            0.85,
+            ft,
+            0.85 + 0.10 * ft,
         );
     }
     let shown = if let Some(ed) = ui.active_edit.as_ref().filter(|e| e.field == field) {
@@ -1843,5 +2170,174 @@ mod tests {
                 cv.save_png(&out, bg).expect("save_png");
             }
         }
+    }
+
+    #[test]
+    fn modal_is_draggable_and_slider_drag_outside_window_never_dismisses_modal() {
+        let now_utc = 1_796_700_000i64;
+        let snap = DashboardSnapshot::disconnected("test");
+        let mut cv = Canvas::new().expect("Canvas::new");
+        let mut ui = UiState::new(
+            Settings::default(),
+            SyncConfig::default(),
+            BillingStore::default(),
+            now_utc,
+            0,
+        );
+        ui.overlay = Overlay::Appearance;
+
+        let make_inp = |mx: f32, my: f32, pressed: bool, down: bool, clicked: bool| InputState {
+            mx,
+            my,
+            pressed,
+            down,
+            clicked,
+            wheel: 0.0,
+            ctrl: false,
+            now: Instant::now(),
+        };
+        let draw_step = |ui: &mut UiState, cv: &mut Canvas, inp: InputState| {
+            let [bg, _, _, _] = ui.settings.theme.palette();
+            cv.begin(LOGICAL_W as u32, LOGICAL_H as u32, 1.0, bg);
+            let _ = ui.draw(cv, &snap, inp, true, now_utc);
+        };
+
+        // 1. Initial centered Appearance modal: (1160 - 760)/2 = 200, (700 - 520)/2 = 90
+        draw_step(&mut ui, &mut cv, make_inp(300.0, 110.0, false, false, false));
+        let r0 = ui.modal_rect.expect("modal_rect");
+        assert!((r0.x - 200.0).abs() < 1.0 && (r0.y - 90.0).abs() < 1.0);
+
+        // 2. Drag modal title bar right by +140px and down by +40px
+        draw_step(&mut ui, &mut cv, make_inp(300.0, 110.0, true, true, false));
+        draw_step(&mut ui, &mut cv, make_inp(440.0, 150.0, false, true, false));
+        draw_step(&mut ui, &mut cv, make_inp(440.0, 150.0, false, false, true));
+        assert_eq!(
+            ui.overlay,
+            Overlay::Appearance,
+            "Releasing modal drag must keep modal open"
+        );
+        let r1 = ui.modal_rect.expect("moved modal_rect");
+        assert!(
+            (r1.x - (200.0 + 140.0)).abs() < 1.0,
+            "Modal should move right by +140px: {r1:?}"
+        );
+        assert!(
+            (r1.y - (90.0 + 40.0)).abs() < 1.0,
+            "Modal should move down by +40px: {r1:?}"
+        );
+
+        // 3. Press Background blur slider inside modal, drag WAY outside window, and release outside
+        let col_w = (r1.w - 44.0 - 28.0) * 0.5;
+        let blur_slider_x = r1.x + 22.0 + col_w + 28.0 + 80.0;
+        let blur_slider_y = r1.y + 64.0 + 20.0 + 40.0 + 41.0 + 24.0;
+        draw_step(
+            &mut ui,
+            &mut cv,
+            make_inp(blur_slider_x, blur_slider_y, true, true, false),
+        );
+        assert_eq!(
+            ui.drag_slider,
+            Some("bg_blur"),
+            "Should start dragging bg_blur slider"
+        );
+        // Move cursor way past right edge of entire Quota Watch window
+        draw_step(&mut ui, &mut cv, make_inp(1500.0, -40.0, false, true, false));
+        assert_eq!(
+            ui.settings.theme.background_blur, 100,
+            "Slider should clamp to 100% outside window"
+        );
+        // Release outside window -> modal MUST stay open!
+        draw_step(&mut ui, &mut cv, make_inp(1500.0, -40.0, false, false, true));
+        assert_eq!(
+            ui.overlay,
+            Overlay::Appearance,
+            "Releasing slider outside modal/window must NEVER close the modal"
+        );
+        assert!(ui.drag_slider.is_none(), "drag_slider should reset after release");
+
+        // 4. Click "Borders" element color chip (slot 6: col 0, row 3) -> opens floating Color Picker popover!
+        let chip6_x = r1.x + 22.0 + 40.0;
+        let chip6_y = r1.y + 64.0 + 138.0 + 3.0 * 42.0 + 17.0;
+        draw_step(&mut ui, &mut cv, make_inp(chip6_x, chip6_y, true, true, false));
+        draw_step(&mut ui, &mut cv, make_inp(chip6_x, chip6_y, false, false, true));
+        assert_eq!(
+            ui.color_popup,
+            Some(6),
+            "Clicking Borders element chip should open floating color popover for slot 6"
+        );
+
+        // Click outside popover -> closes ONLY color popover, keeping Appearance open!
+        draw_step(&mut ui, &mut cv, make_inp(20.0, 300.0, true, true, false));
+        draw_step(&mut ui, &mut cv, make_inp(20.0, 300.0, false, false, true));
+        assert_eq!(
+            ui.color_popup, None,
+            "Outside click should close floating color popover first"
+        );
+        assert_eq!(
+            ui.overlay,
+            Overlay::Appearance,
+            "Closing color popover must keep Appearance modal open"
+        );
+
+        // 5. Clean backdrop click (press outside + release outside) MUST dismiss the modal
+        draw_step(&mut ui, &mut cv, make_inp(20.0, 300.0, true, true, false));
+        draw_step(&mut ui, &mut cv, make_inp(20.0, 300.0, false, false, true));
+        assert_eq!(ui.overlay, Overlay::None, "Clean outside click should dismiss modal");
+    }
+
+    #[test]
+    fn activity_scrollbar_is_grabbable_and_draggable() {
+        let now_utc = 1_796_700_000i64;
+        let mut snap = crate::tracker::demo_snapshot_with_team(now_utc);
+        // Ensure plenty of activity rows so the scrollbar is visible and draggable
+        while snap.events.len() < 45 {
+            let mut ev = snap.events[0].clone();
+            ev.ts -= (snap.events.len() as i64) * 60;
+            snap.events.push(ev);
+        }
+        let mut cv = Canvas::new().expect("Canvas::new");
+        let mut ui = UiState::new(
+            Settings::default(),
+            SyncConfig::default(),
+            BillingStore::default(),
+            now_utc,
+            0,
+        );
+        ui.page = Page::Activity;
+        ui.lens_y = Page::Activity.nav_y();
+
+        let make_inp = |mx: f32, my: f32, pressed: bool, down: bool, clicked: bool| InputState {
+            mx,
+            my,
+            pressed,
+            down,
+            clicked,
+            wheel: 0.0,
+            ctrl: false,
+            now: Instant::now(),
+        };
+        let draw_step = |ui: &mut UiState, cv: &mut Canvas, inp: InputState| {
+            let [bg, _, _, _] = ui.settings.theme.palette();
+            cv.begin(LOGICAL_W as u32, LOGICAL_H as u32, 1.0, bg);
+            let _ = ui.draw(cv, &snap, inp, true, now_utc);
+        };
+
+        // Activity card right edge is at lw - 24 = 1136; scrollbar track x is card.x + card.w - 14 = 1122
+        let sb_x = LOGICAL_W - 24.0 - 11.0;
+        let thumb_start_y = HEADER_H + 14.0 + 44.0 + 14.0 + 28.0 + 18.0;
+        draw_step(&mut ui, &mut cv, make_inp(sb_x, thumb_start_y, false, false, false));
+        assert_eq!(ui.activity_scroll, 0.0);
+
+        // Grab thumb and drag downward by +180px
+        draw_step(&mut ui, &mut cv, make_inp(sb_x, thumb_start_y, true, true, false));
+        assert!(ui.scroll_drag.is_some(), "Scrollbar thumb must grab on press");
+        draw_step(&mut ui, &mut cv, make_inp(sb_x, thumb_start_y + 180.0, false, true, false));
+        assert!(
+            ui.activity_scroll > 5.0,
+            "Dragging scrollbar down should advance activity_scroll (got {})",
+            ui.activity_scroll
+        );
+        draw_step(&mut ui, &mut cv, make_inp(sb_x, thumb_start_y + 180.0, false, false, true));
+        assert!(ui.scroll_drag.is_none(), "scroll_drag should release on mouse up");
     }
 }

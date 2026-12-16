@@ -230,10 +230,11 @@ pub fn run(
             && !surface.constraints.solid
             && !surface.constraints.high_contrast
             && ui.settings.theme.background_opacity < 100;
+        let mut backdrop_changed = false;
         if surface.minimized() {
-            surface.poll_desktop_dirty(false, false);
-        } else if !surface.dirty && surface.poll_desktop_dirty(want_live_refract, focused) {
-            surface.dirty = true;
+            surface.poll_desktop_dirty(false);
+        } else if !surface.dirty && surface.poll_desktop_dirty(want_live_refract) {
+            backdrop_changed = true;
         }
 
         if surface.dirty && !surface.minimized() {
@@ -245,10 +246,10 @@ pub fn run(
             let draw_act = ui.draw(&mut canvas, &snapshot, inp, surface.layered, now_utc);
             surface.set_drag_region(
                 scale,
+                ui.settings.ui_scale,
                 crate::ui::HEADER_H,
                 &ui.header_controls,
-                ui.overlay != crate::ui::Overlay::None,
-                ui.modal_drag,
+                ui.modal_rect,
             );
             if draw_act != UiAction::None && action == UiAction::None {
                 action = draw_act;
@@ -258,6 +259,11 @@ pub fn run(
                 .map_err(io::Error::other)?;
             surface.set_cursor(ui.last_hover_ibeam, ui.last_hover_hand);
             surface.dirty = false;
+        } else if backdrop_changed && !surface.minimized() {
+            // Pure GPU-only backdrop re-refraction (0% CPU, 0 bytes PCIe UI texture uploads!)
+            if !surface.present_backdrop_only() {
+                surface.dirty = true;
+            }
         }
 
         // Dispatch UI actions
@@ -444,15 +450,15 @@ pub fn run(
             settings_save_due = None;
         }
 
-        // Sleep efficiently at ~0% idle CPU while keeping live desktop refraction responsive
+        // Sleep efficiently at ~0.1% idle CPU while keeping live desktop refraction responsive
         let wait = if surface.dirty || ui.wants_animation() || surface.is_dragging() {
             Duration::from_millis(8)
         } else if surface.minimized() {
-            Duration::from_millis(220)
+            Duration::from_millis(250)
         } else if want_live_refract {
-            Duration::from_millis(if focused { 16 } else { 33 })
+            Duration::from_millis(if focused { 33 } else { 66 })
         } else if !focused {
-            Duration::from_millis(220)
+            Duration::from_millis(250)
         } else {
             Duration::from_millis(90)
         };

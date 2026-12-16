@@ -3,7 +3,8 @@
 //! and weekly cycle breakdown.
 
 use super::{
-    EditField, Paint, UiAction, UiState, draw_btn, draw_card, draw_input, draw_segment, draw_slider,
+    EditField, Paint, UiAction, UiState, anim_key, anim_step, draw_btn, draw_card, draw_input,
+    draw_segment, draw_slider,
 };
 use crate::antigravity::BucketId;
 use crate::billing::{self, BillingScope, Currency};
@@ -313,6 +314,12 @@ pub fn draw(
         let mut del_id = None;
         for (i, t) in month_transfers.iter().take(5).enumerate() {
             let ry = list_y + i as f32 * 30.0;
+            let row_r = Rect::new(lx - 4.0, ry + 1.0, lw + 8.0, 28.0);
+            let rhov = row_r.contains(inp.mx, inp.my);
+            let rht = anim_step(anim_key(0xb110 + i as u64, row_r), if rhov { 1.0 } else { 0.0 }, 24.0);
+            if rht > 0.02 {
+                cv.rounded_ink(row_r, 7.0, p.fg, (13.0 * rht) as u8);
+            }
             if i > 0 {
                 cv.fill_ink(Rect::new(lx, ry, lw, 1.0), p.line, 90);
             }
@@ -342,8 +349,14 @@ pub fn draw(
             let del_r = Rect::new(lx + lw - 22.0, ry + 4.0, 22.0, 22.0);
             cv.register(del_r);
             let hov = del_r.contains(inp.mx, inp.my);
-            if hov {
-                cv.rounded_ink(del_r, 6.0, p.err, 50);
+            let dht = anim_step(anim_key(0xb120 + i as u64, del_r), if hov { 1.0 } else { 0.0 }, 24.0);
+            let dpt = anim_step(
+                anim_key(0xb130 + i as u64, del_r),
+                if hov && inp.down { 1.0 } else { 0.0 },
+                34.0,
+            );
+            if dht > 0.02 {
+                cv.rounded_ink(del_r.inflate(-0.8 * dpt), 6.0, p.err, ((52.0 + 38.0 * dpt) * dht) as u8);
             }
             cv.text_clip(
                 Font::Semibold,

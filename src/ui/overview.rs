@@ -2,7 +2,10 @@
 //! D1–D7 day ruler & runway forecasts), live interactive Timeline with Liquid Glass inspection
 //! loupe, and compact All Quota Pools summary.
 
-use super::{Paint, UiAction, UiState, draw_btn, draw_card, draw_segment, group_index, group_tabs, mode_index, range_index};
+use super::{
+    Paint, UiAction, UiState, anim_key, anim_step, anim_step_from, draw_btn, draw_card,
+    draw_segment, group_index, group_tabs, mode_index, range_index,
+};
 use crate::antigravity::BucketId;
 use crate::canvas::{Canvas, Font, GlassCorner, GlassKind, Rect};
 use crate::config::{ChartMode, ChartRange, ModelGroup};
@@ -518,13 +521,12 @@ fn draw_timeline(
                 cv.fill_ink(Rect::new(nx, plot.y, 1.0, plot.h), p.fg, 70);
                 cv.dot(nx, ny, 5.0, p.accent);
                 if !p.still && !p.solid {
+                    let lt = anim_step_from(0x100b_0001, 0.55, 1.0, 26.0);
+                    let lr = 28.0 * lt;
                     cv.snapshot_rect_to_content(Rect::new(nx - 42.0, ny - 42.0, 84.0, 84.0));
-                    cv.glass[12] = nx;
-                    cv.glass[13] = ny;
-                    cv.glass[14] = 28.0;
                     cv.push_glass(
-                        Rect::new(nx - 28.0, ny - 28.0, 56.0, 56.0),
-                        28.0,
+                        Rect::new(nx - lr, ny - lr, lr * 2.0, lr * 2.0),
+                        lr,
                         GlassCorner::Circle,
                         GlassKind::Loupe,
                         4,
@@ -635,26 +637,40 @@ fn draw_pools_strip(
         let selected = (bucket_id.is_gemini() && ui.settings.group == ModelGroup::Gemini)
             || (!bucket_id.is_gemini() && ui.settings.group == ModelGroup::ThirdParty);
         let hov = cell.contains(inp.mx, inp.my);
-        if selected || hov {
-            let tint = theme::blend(p.raised, p.accent, if selected { 0.16 } else { 0.06 });
-            cv.rounded(cell, 11.0, tint, 255);
+        let ht = anim_step(anim_key(0x0a01 + i as u64, cell), if hov { 1.0 } else { 0.0 }, 22.0);
+        let pt = anim_step(
+            anim_key(0x0a11 + i as u64, cell),
+            if hov && inp.down { 1.0 } else { 0.0 },
+            34.0,
+        );
+        let st = anim_step(anim_key(0x0a21 + i as u64, cell), if selected { 1.0 } else { 0.0 }, 20.0);
+        let draw_cell = cell.inflate(-1.1 * pt + 0.35 * ht * (1.0 - pt));
+        if st > 0.02 || ht > 0.02 {
+            let tint = theme::blend(p.raised, p.accent, 0.16 * st + 0.06 * ht);
+            cv.rounded(draw_cell, 11.0, tint, 255);
             if p.solid {
-                if selected {
-                    cv.ring_alpha(cell, 11.0, 1.0, p.accent, 140);
+                if selected || ht > 0.05 {
+                    cv.ring_alpha(
+                        draw_cell,
+                        11.0,
+                        1.0,
+                        if selected { p.accent } else { p.edge },
+                        (140.0 * st.max(ht * 0.8)) as u8,
+                    );
                 }
             } else {
                 cv.push_glass(
-                    cell,
+                    draw_cell,
                     11.0,
                     GlassCorner::Squircle,
-                    if selected { GlassKind::ActiveBlob } else { GlassKind::Button },
+                    if st > 0.5 { GlassKind::ActiveBlob } else { GlassKind::Button },
                     2,
                     tint,
-                    if selected { 0.52 } else { 0.34 },
-                    if hov { 1.0 } else { 0.0 },
-                    if hov && inp.down { 1.0 } else { 0.0 },
-                    if selected { 1.0 } else { 0.0 },
-                    0.85,
+                    (0.52 * st).max(0.36 * ht),
+                    ht,
+                    pt,
+                    st,
+                    0.85 + 0.14 * pt,
                 );
             }
         }

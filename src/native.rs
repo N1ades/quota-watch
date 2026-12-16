@@ -296,20 +296,20 @@ enum Event {
 #[derive(Clone, Debug)]
 struct DragRegion {
     scale: f32,
+    ui_scale_pct: u16,
     header_h: f32,
     exclusions: Vec<Rect>,
-    modal_drag: Option<Rect>,
-    modal_open: bool,
+    modal_rect: Option<Rect>,
 }
 
 impl Default for DragRegion {
     fn default() -> Self {
         Self {
             scale: 1.0,
+            ui_scale_pct: 100,
             header_h: 64.0,
             exclusions: Vec::new(),
-            modal_drag: None,
-            modal_open: false,
+            modal_rect: None,
         }
     }
 }
@@ -318,6 +318,7 @@ thread_local! {
     static EVENTS: RefCell<VecDeque<Event>> = const { RefCell::new(VecDeque::new()) };
     static ACTIVE_SCENE: Cell<*mut compositor::Scene> = const { Cell::new(std::ptr::null_mut()) };
     static IN_SIZEMOVE: Cell<bool> = const { Cell::new(false) };
+    static LAST_DRAG_PAINT: Cell<Option<Instant>> = const { Cell::new(None) };
     static DRAG_REGION: RefCell<DragRegion> = RefCell::new(DragRegion::default());
 }
 
@@ -399,14 +400,15 @@ unsafe extern "system" fn window_proc(h: H, msg: u32, w: usize, l: isize) -> isi
                     let sc = reg.scale.max(0.5);
                     let lx = pt.x as f32 / sc;
                     let ly = pt.y as f32 / sc;
-                    if reg.modal_open {
-                        reg.modal_drag.is_some_and(|mr| mr.contains(lx, ly))
-                    } else {
-                        ly >= 0.0
-                            && ly < reg.header_h
-                            && lx >= 0.0
-                            && !reg.exclusions.iter().any(|er| er.contains(lx, ly))
-                    }
+                    // Inside an open modal sheet stays HTCLIENT so grabbing the modal header drags
+                    // the floating modal sheet itself; empty main header outside the modal still
+                    // returns HTCAPTION so the outer Quota Watch window remains draggable too.
+                    let in_modal = reg.modal_rect.is_some_and(|mr| mr.contains(lx, ly));
+                    !in_modal
+                        && ly >= 0.0
+                        && ly < reg.header_h
+                        && lx >= 0.0
+                        && !reg.exclusions.iter().any(|er| er.contains(lx, ly))
                 });
                 if hit_caption {
                     return 2; // HTCAPTION
@@ -416,11 +418,29 @@ unsafe extern "system" fn window_proc(h: H, msg: u32, w: usize, l: isize) -> isi
         }
         0x00a3 => return 0, // Ignore double-click maximize on fixed-aspect WS_POPUP window
         0x0231 => {
-            // WM_ENTERSIZEMOVE: drive smooth GPU backdrop refraction while Windows drags natively
+            // WM_ENTERSIZEMOVE: pre-warm nearby windows & pace drag GPU updates cleanly (~125-144Hz cap)
             IN_SIZEMOVE.with(|c| c.set(true));
+            LAST_DRAG_PAINT.with(|c| c.set(None));
+            with_active_scene(|s| s.prewarm_drag_windows());
             unsafe {
-                let _ = SetTimer(h, DRAG_TIMER_ID, 12, 0);
+                let _ = SetTimer(h, DRAG_TIMER_ID, 16, 0);
             }
+        }
+        0x0216 if l != 0 => {
+            // WM_MOVING: pre-render & flush FLIP_DISCARD swapchain BEFORE DWM commits the move,
+            // paced to >= 7 ms (~144 Hz max) so 1000 Hz gaming mice never burn 40-50% GPU!
+            let next_rect = unsafe { *(l as *const desktop_capture::ScreenRect) };
+            let now = Instant::now();
+            let due = LAST_DRAG_PAINT
+                .with(|c| c.get().is_none_or(|t| now.duration_since(t) >= Duration::from_millis(7)));
+            if due {
+                with_active_scene(|s| {
+                    if s.repaint_backdrop_during_drag(Some(next_rect), false) {
+                        LAST_DRAG_PAINT.with(|c| c.set(Some(now)));
+                    }
+                });
+            }
+            return 1; // TRUE
         }
         0x0232 => {
             // WM_EXITSIZEMOVE
@@ -428,18 +448,34 @@ unsafe extern "system" fn window_proc(h: H, msg: u32, w: usize, l: isize) -> isi
                 let _ = KillTimer(h, DRAG_TIMER_ID);
             }
             IN_SIZEMOVE.with(|c| c.set(false));
-            with_active_scene(|s| s.sync_backdrop_with_host(true, true));
+            LAST_DRAG_PAINT.with(|c| c.set(None));
+            with_active_scene(|s| {
+                let _ = s.repaint_backdrop_during_drag(None, true);
+            });
             post(Event::Repaint);
         }
         0x0113 if w == DRAG_TIMER_ID => {
             with_active_scene(|s| {
-                let _ = s.repaint_backdrop_during_drag();
+                if s.repaint_backdrop_during_drag(None, false) {
+                    LAST_DRAG_PAINT.with(|c| c.set(Some(Instant::now())));
+                }
             });
         }
         0x0047 => {
             let res = unsafe { DefWindowProcW(h, msg, w, l) };
-            with_active_scene(|s| s.sync_backdrop_with_host(true, true));
-            post(Event::Repaint);
+            let now = Instant::now();
+            let due = LAST_DRAG_PAINT
+                .with(|c| c.get().is_none_or(|t| now.duration_since(t) >= Duration::from_millis(7)));
+            if due {
+                with_active_scene(|s| {
+                    if s.repaint_backdrop_during_drag(None, false) {
+                        LAST_DRAG_PAINT.with(|c| c.set(Some(now)));
+                    }
+                });
+            }
+            if !IN_SIZEMOVE.with(|c| c.get()) {
+                post(Event::Repaint);
+            }
             return res;
         }
         0x0003 => {
@@ -504,12 +540,13 @@ unsafe extern "system" fn window_proc(h: H, msg: u32, w: usize, l: isize) -> isi
                 size: size_of::<MonitorInfo>() as u32,
                 ..Default::default()
             };
-            unsafe {
+            let ui_pct = DRAG_REGION.with(|reg| reg.borrow().ui_scale_pct);
+            let (nx, ny, nw, nh) = unsafe {
                 let m = MonitorFromRect(r, 2);
-                let (nx, ny, nw, nh) = if m != 0 && GetMonitorInfoW(m, &raw mut info) != 0 {
+                if m != 0 && GetMonitorInfoW(m, &raw mut info) != 0 {
                     let sc = fit_scale(
                         f32::from(w as u16),
-                        100,
+                        ui_pct,
                         info.work.right - info.work.left,
                         info.work.bottom - info.work.top,
                     );
@@ -524,9 +561,19 @@ unsafe extern "system" fn window_proc(h: H, msg: u32, w: usize, l: isize) -> isi
                     )
                 } else {
                     (r.left, r.top, r.right - r.left, r.bottom - r.top)
-                };
+                }
+            };
+            unsafe {
                 let _ = SetWindowPos(h, 0, nx, ny, nw, nh, 0x14);
             }
+            with_active_scene(|s| {
+                s.on_dpi_changed(desktop_capture::ScreenRect {
+                    left: nx,
+                    top: ny,
+                    right: nx + nw,
+                    bottom: ny + nh,
+                });
+            });
             post(Event::DpiChanged);
         }
         0x0014 => return 1,
@@ -723,6 +770,7 @@ impl Surface {
         DRAG_REGION.with(|r| {
             let mut reg = r.borrow_mut();
             reg.scale = sc;
+            reg.ui_scale_pct = ui_scale;
             reg.header_h = 64.0;
         });
         Ok(s)
@@ -798,19 +846,19 @@ impl Surface {
     pub fn set_drag_region(
         &self,
         scale: f32,
+        ui_scale_pct: u16,
         header_h: f32,
         exclusions: &[Rect],
-        modal_open: bool,
-        modal_drag: Option<Rect>,
+        modal_rect: Option<Rect>,
     ) {
         DRAG_REGION.with(|r| {
             let mut reg = r.borrow_mut();
             reg.scale = scale.max(0.5);
+            reg.ui_scale_pct = ui_scale_pct;
             reg.header_h = header_h;
             reg.exclusions.clear();
             reg.exclusions.extend_from_slice(exclusions);
-            reg.modal_open = modal_open;
-            reg.modal_drag = modal_drag;
+            reg.modal_rect = modal_rect;
         });
     }
 
@@ -830,12 +878,20 @@ impl Surface {
         IN_SIZEMOVE.with(|c| c.get())
     }
 
-    /// Checks whether a fresh capture-safe WGC `HostBackdropBrush` desktop frame has arrived.
-    pub fn poll_desktop_dirty(&mut self, want_live: bool, focused: bool) -> bool {
+    /// Checks whether underlying window pixels behind Quota Watch changed.
+    pub fn poll_desktop_dirty(&mut self, want_live: bool) -> bool {
         let active = want_live && !self.minimized() && self.visible;
-        let dragging = self.is_dragging();
         if let Some(scene) = self.scene.as_mut() {
-            scene.poll_desktop_dirty(active, focused, dragging)
+            scene.poll_desktop_dirty(active)
+        } else {
+            false
+        }
+    }
+
+    /// Presents ONLY the updated GPU refracted backdrop without re-running CPU UI rasterization.
+    pub fn present_backdrop_only(&mut self) -> bool {
+        if let Some(scene) = self.scene.as_mut() {
+            scene.present_backdrop_only()
         } else {
             false
         }
@@ -897,19 +953,14 @@ impl Surface {
         if w != self.dib.w || h != self.dib.h {
             self.dib = Dib::new(w, h)?;
         }
-        let focused = self.focused();
-        let dragging = self.is_dragging();
         if let Some(scene) = self.scene.as_mut() {
-            if scene
-                .present(cv, live_desktop_refraction, focused, dragging)
-                .is_ok()
-            {
+            if scene.present(cv, live_desktop_refraction).is_ok() {
                 if !self.visible {
                     unsafe {
                         let _ = ShowWindow(self.hwnd, 5);
                     }
                     self.visible = true;
-                    scene.sync_backdrop_with_host(live_desktop_refraction, true);
+                    let _ = scene.poll_desktop_dirty(live_desktop_refraction);
                 }
                 return Ok(());
             }
@@ -1110,17 +1161,6 @@ fn copy_bgra_to_clipboard(hwnd: H, w: u32, h: u32, bgra: &[u8]) -> Result<(), St
 }
 
 #[cfg(test)]
-pub(crate) fn pump_pending_messages_for_test() {
-    let mut msg: Msg = unsafe { zeroed() };
-    unsafe {
-        while PeekMessageW(&raw mut msg, 0, 0, 0, 1) != 0 {
-            let _ = TranslateMessage(&raw const msg);
-            let _ = DispatchMessageW(&raw const msg);
-        }
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1176,8 +1216,7 @@ mod tests {
             reg.scale = 1.0;
             reg.header_h = 64.0;
             reg.exclusions = vec![btn];
-            reg.modal_open = false;
-            reg.modal_drag = None;
+            reg.modal_rect = None;
         });
 
         let pack = |sx: i32, sy: i32| -> isize { ((sy as u16 as usize) << 16 | (sx as u16 as usize)) as isize };
@@ -1191,16 +1230,16 @@ mod tests {
         let ht_body = unsafe { SendMessageW(hwnd, 0x0084, 0, pack(-2400 + 400, 920 + 300)) };
         assert_eq!(ht_body, 1, "Window body must remain HTCLIENT (1)");
 
-        // Modal open: modal title strip -> HTCAPTION (2), outside modal -> HTCLIENT (1) so click dismisses
+        // Modal open: inside modal stays HTCLIENT (1) so modal title strip drags the modal sheet;
+        // empty outer header strip outside the modal still returns HTCAPTION (2).
         DRAG_REGION.with(|r| {
             let mut reg = r.borrow_mut();
-            reg.modal_open = true;
-            reg.modal_drag = Some(Rect::new(172.0, 28.0, 760.0, 56.0));
+            reg.modal_rect = Some(Rect::new(172.0, 28.0, 816.0, 644.0));
         });
         let ht_modal_hdr = unsafe { SendMessageW(hwnd, 0x0084, 0, pack(-2400 + 300, 920 + 48)) };
-        assert_eq!(ht_modal_hdr, 2, "Open modal title strip must return HTCAPTION (2)");
-        let ht_modal_out = unsafe { SendMessageW(hwnd, 0x0084, 0, pack(-2400 + 40, 920 + 28)) };
-        assert_eq!(ht_modal_out, 1, "Outside modal must remain HTCLIENT (1)");
+        assert_eq!(ht_modal_hdr, 1, "Open modal title strip must be HTCLIENT (1) for sheet dragging");
+        let ht_outer_hdr = unsafe { SendMessageW(hwnd, 0x0084, 0, pack(-2400 + 40, 920 + 28)) };
+        assert_eq!(ht_outer_hdr, 2, "Outer header outside modal remains HTCAPTION (2)");
 
         unsafe {
             let _ = DestroyWindow(hwnd);

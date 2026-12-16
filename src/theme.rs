@@ -71,6 +71,8 @@ pub const GLASS_PRESETS: [GlassPreset; 4] = [
     },
 ];
 
+pub const COLOR_SLOT_COUNT: usize = 8;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Theme {
     pub index: u8,
@@ -85,18 +87,23 @@ pub struct Theme {
     pub glass_dispersion: u8,
     /// `0..=100` (default `58` optical glass thickness, bevel width, caustics & specular rim).
     pub glass_depth: u8,
-    /// When true, captures the real Windows 11 desktop via zero-copy DXGI Output Duplication
-    /// so every card, button, sidebar, and window edge physically bends & prism-disperses desktop content.
-    /// Turn off for OBS / Snipping Tool capture visibility (falls back to DWM HostBackdrop blur).
+    /// When true, captures underlying windows via borderless WGC so every card, button,
+    /// sidebar, and window edge physically bends & prism-disperses desktop content.
     pub live_desktop_refraction: bool,
     pub reduce_motion: bool,
     pub reduce_transparency: bool,
-    /// Background, panel, text and accent as 0xRRGGBB.
+    /// Base 4 element colors: `[BG, Panel, Text, Accent]` as `0xRRGGBB`.
     pub custom: [u32; 4],
+    /// Extended 4 element group colors: `[Sidebar, Controls, Borders, Family]` as `0xRRGGBB`.
+    pub custom_ext: [u32; 4],
+    /// Bitmask (`bit 0..3`) of which `custom_ext` slots have explicit user overrides.
+    pub custom_ext_mask: u8,
 }
 
 impl Default for Theme {
     fn default() -> Self {
+        let base = PRESETS[0];
+        let ext = derive_ext(base, FAMILY_PRESETS[0]);
         Self {
             index: 0,
             hue_shift: 0,
@@ -108,9 +115,28 @@ impl Default for Theme {
             live_desktop_refraction: true,
             reduce_motion: false,
             reduce_transparency: false,
-            custom: PRESETS[0],
+            custom: base,
+            custom_ext: ext,
+            custom_ext_mask: 0,
         }
     }
+}
+
+pub fn derive_ext(base: [u32; 4], family: u32) -> [u32; 4] {
+    let [bg, panel, fg, _accent] = base;
+    let dark = is_dark(bg);
+    let sidebar = if dark {
+        blend(bg, panel, 0.65)
+    } else {
+        blend(bg, panel, 0.45)
+    };
+    let controls = if dark {
+        blend(panel, fg, 0.085)
+    } else {
+        blend(panel, bg, 0.45)
+    };
+    let borders = blend(panel, fg, if dark { 0.34 } else { 0.28 });
+    [sidebar, controls, borders, family]
 }
 
 impl Theme {
@@ -175,14 +201,66 @@ impl Theme {
         ]
     }
 
-    pub fn family_accent(self) -> u32 {
-        match self.index {
-            6 => complementary_accent(self.custom[1], self.custom[3]),
+    pub fn apply_preset(&mut self, idx: u8) {
+        let i = usize::from(idx.min(5));
+        self.index = i as u8;
+        self.hue_shift = 0;
+        self.custom = PRESETS[i];
+        self.custom_ext = derive_ext(PRESETS[i], FAMILY_PRESETS[i]);
+        self.custom_ext_mask = 0;
+    }
+
+    /// Returns all 8 resolved colors `[BG, Panel, Text, Accent, Sidebar, Controls, Borders, Family]`.
+    pub fn resolved_colors(self) -> [u32; COLOR_SLOT_COUNT] {
+        let [bg, panel, fg, accent] = self.palette();
+        let fam_default = match self.index {
+            6 => complementary_accent(panel, accent),
             i => FAMILY_PRESETS
                 .get(usize::from(i))
                 .copied()
                 .unwrap_or(FAMILY_PRESETS[0]),
+        };
+        let derived = derive_ext([bg, panel, fg, accent], fam_default);
+        let mut ext = derived;
+        if self.index == 6 {
+            for bit in 0..4 {
+                if self.custom_ext_mask & (1 << bit) != 0 {
+                    ext[bit] = self.custom_ext[bit];
+                }
+            }
         }
+        [bg, panel, fg, accent, ext[0], ext[1], ext[2], ext[3]]
+    }
+
+    pub fn color_slot(self, slot: usize) -> u32 {
+        let all = self.resolved_colors();
+        all[slot.min(COLOR_SLOT_COUNT - 1)]
+    }
+
+    /// Edits any of the 8 element-group colors directly, seamlessly transitioning to Custom mode
+    /// while preserving every other element group's current color.
+    pub fn set_color_slot(&mut self, slot: usize, rgb: u32) {
+        let rgb = rgb & 0x00ff_ffff;
+        if self.index != 6 {
+            let cur = self.resolved_colors();
+            self.custom = [cur[0], cur[1], cur[2], cur[3]];
+            self.custom_ext = [cur[4], cur[5], cur[6], cur[7]];
+            self.hue_shift = 0;
+            self.index = 6;
+        }
+        match slot {
+            0..=3 => self.custom[slot] = rgb,
+            4..=7 => {
+                let idx = slot - 4;
+                self.custom_ext[idx] = rgb;
+                self.custom_ext_mask |= 1 << idx;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn has_custom_border(self) -> bool {
+        self.index == 6 && (self.custom_ext_mask & (1 << 2)) != 0
     }
 }
 
