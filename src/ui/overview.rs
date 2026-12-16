@@ -518,7 +518,7 @@ fn draw_timeline(
                 cv.fill_ink(Rect::new(nx, plot.y, 1.0, plot.h), p.fg, 70);
                 cv.dot(nx, ny, 5.0, p.accent);
                 if !p.still && !p.solid {
-                    cv.snapshot_rect_to_content(plot.inflate(32.0));
+                    cv.snapshot_rect_to_content(Rect::new(nx - 42.0, ny - 42.0, 84.0, 84.0));
                     cv.glass[12] = nx;
                     cv.glass[13] = ny;
                     cv.glass[14] = 28.0;

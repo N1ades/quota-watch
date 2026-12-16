@@ -192,8 +192,14 @@ pub struct Canvas {
     pub split_planes: bool,
     pub window_active: bool,
     pub accessibility: Accessibility,
-    /// Shader uniform block `[f32; 28]` shared with DirectComposition + D3D11 Liquid Glass.
-    pub glass: [f32; 28],
+    /// Shader uniform block `[f32; 32]` shared with DirectComposition + D3D11 Liquid Glass.
+    pub glass: [f32; 32],
+    /// Optional straight-alpha overlay plane composited over live Windows 11 desktop texture
+    /// before building the 5-level mipmap pyramid (used for modal refraction & chart loupe).
+    pub overlay_bg: Vec<u32>,
+    pub has_overlay_bg: bool,
+    /// Minimum z-layer added to elements pushed while rendering an elevated modal sheet.
+    pub glass_z_boost: u8,
     /// Optical Liquid Glass UI elements evaluated by the D3D11 `rust-glass` shader.
     pub glass_elements: Vec<GlassElement>,
     pub controls: Vec<Rect>,
@@ -222,7 +228,10 @@ impl Canvas {
             split_planes: false,
             window_active: true,
             accessibility: Accessibility::default(),
-            glass: [0.0; 28],
+            glass: [0.0; 32],
+            overlay_bg: Vec::new(),
+            has_overlay_bg: false,
+            glass_z_boost: 0,
             glass_elements: Vec::with_capacity(64),
             controls: Vec::new(),
             fonts: [reg, semi, bold, sym, mono],
@@ -241,7 +250,9 @@ impl Canvas {
         self.origin_x = 0.0;
         self.origin_y = 0.0;
         self.split_planes = false;
-        self.glass = [0.0; 28];
+        self.glass = [0.0; 32];
+        self.has_overlay_bg = false;
+        self.glass_z_boost = 0;
         self.glass_elements.clear();
         self.controls.clear();
         let len = (self.w as usize) * (self.h as usize);
@@ -304,7 +315,7 @@ impl Canvas {
                 radius.max(0.0),
                 f32::from(corner as u8),
                 f32::from(kind as u8),
-                f32::from(z_layer),
+                f32::from(z_layer.saturating_add(self.glass_z_boost)),
             ],
             tint: [ch(16), ch(8), ch(0), tint_strength.clamp(0.0, 1.0)],
             state: [
@@ -317,31 +328,59 @@ impl Canvas {
     }
 
     /// Composites the currently rendered dashboard (`content` + `surfaces` + `pixels`) into `content`
-    /// so elevated Liquid Glass sheets (modals) refract and prism-disperse the live UI behind them.
-    pub fn snapshot_backdrop(&mut self) {
+    /// and into straight-alpha `overlay_bg` strictly inside `region` (the elevated modal + refraction
+    /// margin) so modals refract both the live dashboard AND desktop without ghosting outside chrome.
+    pub fn snapshot_backdrop_region(&mut self, region: Rect) {
         let len = self.content.len().min(self.pixels.len()).min(self.surfaces.len());
+        self.overlay_bg.resize(len, 0);
+        self.overlay_bg.fill(0);
         let surf_alpha_scale = self.glass[4].clamp(0.18, 0.85);
-        for i in 0..len {
-            let mut c = self.content[i] | 0xFF00_0000;
-            let s = self.surfaces[i];
-            let sa = (((s >> 24) as f32) * surf_alpha_scale).round().clamp(0.0, 255.0) as u8;
-            if sa > 0 {
-                c = blend_px(c, s, sa);
+        let x0 = self.sx(region.x + self.origin_x).clamp(0, self.w as i32) as usize;
+        let y0 = self.sx(region.y + self.origin_y).clamp(0, self.h as i32) as usize;
+        let x1 = self
+            .sx(region.x + region.w + self.origin_x)
+            .clamp(0, self.w as i32) as usize;
+        let y1 = self
+            .sx(region.y + region.h + self.origin_y)
+            .clamp(0, self.h as i32) as usize;
+        let w = self.w as usize;
+        for y in y0..y1 {
+            let row = y * w;
+            for x in x0..x1 {
+                let i = row + x;
+                let mut c = self.content[i] | 0xFF00_0000;
+                let mut ov = 0u32;
+                let s = self.surfaces[i];
+                let sa = (((s >> 24) as f32) * surf_alpha_scale).round().clamp(0.0, 255.0) as u8;
+                if sa > 0 {
+                    c = blend_px(c, s, sa);
+                    ov = (s & 0x00FF_FFFF) | (u32::from(sa) << 24);
+                }
+                let ink = self.pixels[i];
+                let ia = (ink >> 24) as u8;
+                if ia == 255 {
+                    c = ink;
+                    ov = ink | 0xFF00_0000;
+                } else if ia > 0 {
+                    c = blend_px(c, ink, ia);
+                    ov = blend_px(ov, ink, ia);
+                }
+                self.content[i] = c | 0xFF00_0000;
+                self.overlay_bg[i] = ov;
             }
-            let ink = self.pixels[i];
-            let ia = (ink >> 24) as u8;
-            if ia == 255 {
-                c = ink;
-            } else if ia > 0 {
-                c = blend_px(c, ink, ia);
-            }
-            self.content[i] = c | 0xFF00_0000;
         }
+        self.has_overlay_bg = true;
     }
 
-    /// Composites a rectangular region of `pixels` into `content` so the chart magnifying loupe
-    /// refracts and magnifies live curves, drop bars, and grid lines.
+    /// Composites a rectangular region of `pixels` into `content` and `overlay_bg` so the chart
+    /// magnifying loupe refracts and magnifies live curves, drop bars, and grid lines over the desktop.
     pub fn snapshot_rect_to_content(&mut self, r: Rect) {
+        let len = self.content.len();
+        if !self.has_overlay_bg {
+            self.overlay_bg.resize(len, 0);
+            self.overlay_bg.fill(0);
+            self.has_overlay_bg = true;
+        }
         let x0 = self.sx(r.x + self.origin_x).clamp(0, self.w as i32) as usize;
         let y0 = self.sx(r.y + self.origin_y).clamp(0, self.h as i32) as usize;
         let x1 = self.sx(r.x + r.w + self.origin_x).clamp(0, self.w as i32) as usize;
@@ -360,6 +399,7 @@ impl Canvas {
                     } else {
                         blend_px(base, ink, ia) | 0xFF00_0000
                     };
+                    self.overlay_bg[idx] = ink;
                 }
             }
         }

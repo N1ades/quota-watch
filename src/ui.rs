@@ -117,6 +117,7 @@ pub enum UiAction {
     InstallUpdate(String),
     CopyReleasesUrl,
     CopyGroupCode,
+    CopyScreenshot,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -543,6 +544,7 @@ impl UiState {
                 self.set_notice("UI scale reset to 100%.", now);
                 UiAction::None
             }
+            Key::Screenshot => UiAction::CopyScreenshot,
             Key::Tab | Key::BackTab => {
                 self.by_keyboard = true;
                 let step = if key == Key::Tab { 1isize } else { -1 };
@@ -626,6 +628,7 @@ impl UiState {
         // Fill base underlay & set shader uniforms.
         cv.begin(wpx as u32, hpx as u32, scale, p.bg);
         let ch = |n: u32| ((p.accent >> n) & 255) as f32 / 255.0;
+        let bg_ch = |n: u32| ((p.bg >> n) & 255) as f32 / 255.0;
         let over_chrome = cv.window_active
             && !p.still
             && self.overlay == Overlay::None
@@ -672,6 +675,10 @@ impl UiState {
             f32::from(self.settings.theme.glass_dispersion) / 100.0,
             f32::from(self.settings.theme.glass_depth) / 100.0,
             0.0,
+            0.0,
+            bg_ch(16),
+            bg_ch(8),
+            bg_ch(0),
         ];
 
         // Pass 1: Underlay ambient light + chart wash (gives curved glass bevels internal luminance
@@ -842,11 +849,6 @@ impl UiState {
 
         // ── Active Modal Overlay (Appearance / Options / Updates) ──
         if modal_open {
-            if !p.solid {
-                // Snapshot the live dashboard into `content` so the elevated Liquid Glass modal
-                // refracts, bicubic-blurs, and Cauchy-disperses the real live dashboard behind it!
-                cv.snapshot_backdrop();
-            }
             let ov_act = overlays::draw(cv, p, self, snap, lw, lh, inp);
             if ov_act != UiAction::None {
                 action = ov_act;

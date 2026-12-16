@@ -271,6 +271,7 @@ impl Settings {
                         s.theme.glass_depth = n.min(100);
                     }
                 }
+                "live_refraction" => s.theme.live_desktop_refraction = v == "true" || v == "1",
                 "reduce_motion" => s.theme.reduce_motion = v == "true" || v == "1",
                 "reduce_transparency" => s.theme.reduce_transparency = v == "true" || v == "1",
                 "poll_secs" => {
@@ -329,7 +330,7 @@ impl Settings {
     pub fn encode(&self) -> String {
         let [a, b, c, d] = self.theme.custom;
         format!(
-            "theme={}\ncustom={a:06X} {b:06X} {c:06X} {d:06X}\nhue_shift={}\nbg_opacity={}\nbg_blur={}\nglass_refraction={}\nglass_dispersion={}\nglass_depth={}\nreduce_motion={}\nreduce_transparency={}\npoll_secs={}\ngrace_secs={}\ngroup={}\nrange={}\nchart_mode={}\nchat_sort={}\nchat_sort_asc={}\nfamily_only={}\nui_scale={}\n",
+            "theme={}\ncustom={a:06X} {b:06X} {c:06X} {d:06X}\nhue_shift={}\nbg_opacity={}\nbg_blur={}\nglass_refraction={}\nglass_dispersion={}\nglass_depth={}\nlive_refraction={}\nreduce_motion={}\nreduce_transparency={}\npoll_secs={}\ngrace_secs={}\ngroup={}\nrange={}\nchart_mode={}\nchat_sort={}\nchat_sort_asc={}\nfamily_only={}\nui_scale={}\n",
             self.theme.index,
             self.theme.hue_shift,
             self.theme.background_opacity,
@@ -337,6 +338,7 @@ impl Settings {
             self.theme.glass_refraction,
             self.theme.glass_dispersion,
             self.theme.glass_depth,
+            self.theme.live_desktop_refraction,
             self.theme.reduce_motion,
             self.theme.reduce_transparency,
             self.poll_secs,
@@ -375,6 +377,7 @@ mod tests {
                 glass_refraction: 88,
                 glass_dispersion: 64,
                 glass_depth: 70,
+                live_desktop_refraction: false,
                 reduce_motion: true,
                 reduce_transparency: true,
                 custom: [0x101010, 0x202020, 0xf0f0f0, 0x73caff],

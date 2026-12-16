@@ -7,8 +7,12 @@
 //   - Vibrance & luminance range mapping, ambient light spill, directional inner shadow & caustic inner glow
 //   - Thin dark inner edge, dual-profile specular rim + chromatic prism sheen, tinted drop shadow & pointer glow
 //
-// Works in harmony with Windows 11 HostBackdropBrush refraction (host_glass.rs) beneath this surface
-// and preserves straight-alpha crisp foreground semantic ink on top.
+// Operates in two seamless modes:
+//   1) Live GPU Desktop Refraction (`extra.x > 0.5`): `content` (t0) is the real zero-copy Windows 11
+//      desktop framebuffer behind Quota Watch, so BOTH the main window perimeter AND every card, button,
+//      sidebar, capsule, modal, and magnifying loupe physically refract, blur, and Cauchy-disperse real desktop content.
+//   2) Capture-visible HostBackdrop mode (`extra.x <= 0.5`): DWM HostBackdropBrush renders beneath this
+//      premultiplied swap chain while this shader refracts in-app content, modals, and the chart loupe.
 
 Texture2D<float4> content : register(t0);
 Texture2D<float4> ink     : register(t1);
@@ -32,6 +36,7 @@ cbuffer Frame : register(b0) {
     float4 chrome;  // rail_w, toolbar_cx, toolbar_hw, pointer_y
     float4 options; // pointer_x, solid (0/1), status_pill_cx, status_pill_hw
     float4 optics;  // refraction (0..1), dispersion (0..1), depth (0..1), elem_count
+    float4 extra;   // has_desktop (0/1), bg_r, bg_g, bg_b
 };
 
 cbuffer BlurParams : register(b1) {
@@ -43,6 +48,14 @@ static const float PI = 3.14159265;
 float4 vert(uint id : SV_VertexID) : SV_Position {
     float2 uv = float2((id << 1) & 2, id & 2);
     return float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+}
+
+// Pre-pass: composites straight-alpha UI overlay (`ink`, t1) over live desktop (`content`, t0) into mip 0.
+float4 compose_bg(float4 pos : SV_Position) : SV_Target {
+    int3 t = int3(int2(pos.xy), 0);
+    float3 desk = content.Load(t).rgb;
+    float4 ov = ink.Load(t);
+    return float4(lerp(desk, ov.rgb, ov.a), 1.0);
 }
 
 // Exact 5-tap tent downsample pass (MasterKPG/rust-glass blur.wgsl).
@@ -65,6 +78,13 @@ float luma(float3 c) {
     return dot(c, float3(0.2126, 0.7152, 0.0722));
 }
 
+// Exact Nyades Pulse adaptive neutral tone factor (0 at 0% opacity, smooth ramp through 0..23%).
+float adaptive_tone(float opacity, float dark) {
+    float x = min(saturate(opacity) / 0.23, 1.0);
+    float range = x * x * (3.0 - 2.0 * x);
+    return range * (dark > 0.5 ? 0.62 : 0.46);
+}
+
 // Apple continuous curvature squircle / capsule / circle SDF + analytical outward normal
 // (exact MasterKPG/rust-glass common.wgsl equations).
 float sd_squircle(float2 p, float2 halfSize, float radius, float cornerKind, out float2 normal) {
@@ -74,17 +94,14 @@ float sd_squircle(float2 p, float2 halfSize, float radius, float cornerKind, out
     float n = 2.0;
 
     if (cornerKind > 1.5) {
-        // Circle (loupe / circular thumb)
         r = halfMin;
         n = 2.0;
     } else if (cornerKind > 0.5) {
-        // Apple Capsule (n = 2.18)
         float want = min(halfMin * 1.16, halfMax);
         float k = saturate((halfMax - halfMin) / max(halfMin * 0.16, 0.01));
         r = lerp(halfMin, want, k);
         n = lerp(2.0, 2.18, k);
     } else {
-        // Apple Continuous Squircle (n = 2.83)
         float rc = clamp(radius, 0.5, halfMin);
         float want = rc * 1.35;
         float k = saturate((halfMin - rc) / max(want - rc, 0.01));
@@ -169,29 +186,30 @@ struct MatParams {
     float rimWidth;
     float shadowAmt;
     float shadowRad;
-    float bodyOpacityScale;
 };
 
-MatParams material_for(int kind, float gRefract, float gDisp, float gDepth, float gBlur, float bevelScale, float dark) {
+MatParams material_for(int kind, float gRefract, float gDisp, float gDepth, float gBlur, float bevelScale, float dark, bool hasDesktop) {
     MatParams m;
-    float dScale = (0.52 + 0.78 * gDepth) * bevelScale;
-    float rScale = 0.05 + 1.15 * gRefract;
+    float dScale = (0.55 + 0.80 * gDepth) * bevelScale;
+    float rScale = gRefract * 1.25;
     float dispScale = gDisp;
-    float baseBlur = (0.5 + 8.5 * gBlur);
+    // Quadratic blur response matches Windows D2D HostBackdrop blur curve:
+    // 0% -> sharp, 14% (Prism) -> 0.3px crisp crystal, 26% (Clear) -> 1.1px, 69% (Frost) -> 7.6px!
+    float baseBlur = hasDesktop ? (16.0 * gBlur * gBlur) : (0.5 + 8.5 * gBlur);
 
-    // Defaults (Card — balanced Apple REGULAR Liquid Glass)
-    m.innerAmt = 17.0 * rScale;
-    m.innerH = 13.0 * dScale;
-    m.outerAmt = 3.0 * rScale;
-    m.outerH = 3.6 * dScale;
+    // Defaults (Card — Apple REGULAR Liquid Glass)
+    m.innerAmt = 20.0 * rScale;
+    m.innerH = 15.0 * dScale;
+    m.outerAmt = 3.6 * rScale;
+    m.outerH = 3.8 * dScale;
     m.pinchAmt = 0.0;
     m.pinchW = 14.0;
     m.sideways = 0.0;
-    m.dispersion = 0.16 * dispScale;
-    m.cornerDisp = 0.28;
-    m.magnify = 1.0 + 0.025 * gRefract;
-    m.blurLogical = baseBlur * 0.55;
-    m.saturation = lerp(1.10, 1.44, gDepth);
+    m.dispersion = 0.22 * dispScale;
+    m.cornerDisp = 0.32;
+    m.magnify = 1.0 + 0.035 * gRefract;
+    m.blurLogical = baseBlur * 0.78;
+    m.saturation = lerp(1.12, 1.46, gDepth);
     m.innerShadow = lerp(0.10, 0.24, gDepth);
     m.innerGlow = lerp(0.10, 0.26, gDepth);
     m.darkEdge = lerp(0.18, 0.42, gDepth);
@@ -199,107 +217,104 @@ MatParams material_for(int kind, float gRefract, float gDisp, float gDepth, floa
     m.rimWidth = lerp(1.0, 1.55, gDepth);
     m.shadowAmt = lerp(0.14, 0.24, gDepth);
     m.shadowRad = 12.0;
-    m.bodyOpacityScale = 1.0;
 
     if (kind == 1) {
         // Sidebar — THICK floating Liquid Glass slab
-        m.innerAmt = 24.0 * rScale;
-        m.innerH = 18.0 * dScale;
-        m.outerAmt = 4.0 * rScale;
-        m.outerH = 4.4 * dScale;
-        m.dispersion = 0.20 * dispScale;
+        m.innerAmt = 28.0 * rScale;
+        m.innerH = 20.0 * dScale;
+        m.outerAmt = 4.4 * rScale;
+        m.outerH = 4.6 * dScale;
+        m.dispersion = 0.26 * dispScale;
         m.magnify = 1.0 + 0.032 * gRefract;
-        m.blurLogical = baseBlur * 0.85;
+        m.blurLogical = baseBlur * 0.92;
         m.innerShadow = lerp(0.12, 0.26, gDepth);
         m.innerGlow = lerp(0.12, 0.28, gDepth);
         m.rimStrength = lerp(0.58, 1.02, gDepth);
         m.rimWidth = lerp(1.15, 1.75, gDepth);
-        m.shadowAmt = 0.26;
+        m.shadowAmt = 0.28;
         m.shadowRad = 18.0;
     } else if (kind == 2) {
-        // ActiveBlob — rust-glass BLOB with raised-shoulder pinch & corner chromatic dispersion!
-        m.innerAmt = 22.0 * rScale;
-        m.innerH = 8.5 * dScale;
-        m.outerAmt = 3.2 * rScale;
-        m.outerH = 2.6 * dScale;
-        m.pinchAmt = 5.2 * rScale;
+        // ActiveBlob — rust-glass BLOB with raised-shoulder pinch & strong corner dispersion!
+        m.innerAmt = 24.0 * rScale;
+        m.innerH = 9.0 * dScale;
+        m.outerAmt = 3.6 * rScale;
+        m.outerH = 2.8 * dScale;
+        m.pinchAmt = 5.8 * rScale;
         m.pinchW = 20.0 * dScale;
         m.sideways = 0.68;
-        m.dispersion = 0.34 * dispScale;
-        m.cornerDisp = 0.42;
-        m.magnify = 1.0 + 0.045 * gRefract;
-        m.blurLogical = baseBlur * 0.25;
+        m.dispersion = 0.42 * dispScale;
+        m.cornerDisp = 0.45;
+        m.magnify = 1.0 + 0.055 * gRefract;
+        m.blurLogical = baseBlur * 0.32;
         m.innerGlow = lerp(0.16, 0.34, gDepth);
         m.rimStrength = lerp(0.68, 1.12, gDepth);
         m.rimWidth = 1.25;
         m.shadowAmt = 0.18;
         m.shadowRad = 8.0;
-        m.bodyOpacityScale = 1.25;
     } else if (kind == 3) {
         // Header Capsule — rust-glass CLEAR floating pill
-        m.innerAmt = 22.0 * rScale;
+        m.innerAmt = 24.0 * rScale;
         m.innerH = 14.0 * dScale;
-        m.outerAmt = 3.8 * rScale;
+        m.outerAmt = 4.0 * rScale;
         m.outerH = 3.6 * dScale;
-        m.dispersion = 0.24 * dispScale;
-        m.cornerDisp = 0.35;
-        m.magnify = 1.0 + 0.038 * gRefract;
-        m.blurLogical = baseBlur * 0.30;
+        m.dispersion = 0.30 * dispScale;
+        m.cornerDisp = 0.38;
+        m.magnify = 1.0 + 0.048 * gRefract;
+        m.blurLogical = baseBlur * 0.36;
         m.innerGlow = lerp(0.14, 0.30, gDepth);
         m.rimStrength = lerp(0.65, 1.08, gDepth);
         m.rimWidth = 1.25;
-        m.shadowAmt = 0.20;
+        m.shadowAmt = 0.22;
         m.shadowRad = 11.0;
     } else if (kind == 4) {
         // Secondary Button — tactile curved glass pill
-        m.innerAmt = 14.0 * rScale;
-        m.innerH = 8.5 * dScale;
-        m.outerAmt = 2.4 * rScale;
-        m.outerH = 2.5 * dScale;
-        m.dispersion = 0.18 * dispScale;
-        m.magnify = 1.0 + 0.030 * gRefract;
-        m.blurLogical = baseBlur * 0.28;
+        m.innerAmt = 16.0 * rScale;
+        m.innerH = 9.5 * dScale;
+        m.outerAmt = 2.8 * rScale;
+        m.outerH = 2.6 * dScale;
+        m.dispersion = 0.24 * dispScale;
+        m.magnify = 1.0 + 0.042 * gRefract;
+        m.blurLogical = baseBlur * 0.34;
         m.rimStrength = lerp(0.55, 0.96, gDepth);
         m.rimWidth = 1.10;
-        m.shadowAmt = 0.14;
+        m.shadowAmt = 0.15;
         m.shadowRad = 7.0;
     } else if (kind == 5) {
         // Primary / Danger Button — luminous jewel-tinted crystal glass
-        m.innerAmt = 16.0 * rScale;
-        m.innerH = 9.0 * dScale;
-        m.outerAmt = 2.6 * rScale;
+        m.innerAmt = 18.0 * rScale;
+        m.innerH = 9.5 * dScale;
+        m.outerAmt = 2.8 * rScale;
         m.outerH = 2.6 * dScale;
-        m.dispersion = 0.22 * dispScale;
-        m.magnify = 1.0 + 0.035 * gRefract;
-        m.blurLogical = baseBlur * 0.20;
+        m.dispersion = 0.26 * dispScale;
+        m.magnify = 1.0 + 0.042 * gRefract;
+        m.blurLogical = baseBlur * 0.24;
         m.innerGlow = lerp(0.18, 0.36, gDepth);
         m.rimStrength = lerp(0.75, 1.18, gDepth);
         m.rimWidth = 1.20;
         m.shadowAmt = 0.22;
         m.shadowRad = 9.0;
-        m.bodyOpacityScale = 1.8;
     } else if (kind == 6) {
         // Segment Track — recessed subtle glass channel
-        m.innerAmt = 10.0 * rScale;
-        m.innerH = 7.0 * dScale;
-        m.outerAmt = 1.6 * rScale;
-        m.outerH = 2.0 * dScale;
-        m.dispersion = 0.10 * dispScale;
-        m.magnify = 1.0;
-        m.blurLogical = baseBlur * 0.35;
+        m.innerAmt = 12.0 * rScale;
+        m.innerH = 8.0 * dScale;
+        m.outerAmt = 1.8 * rScale;
+        m.outerH = 2.2 * dScale;
+        m.dispersion = 0.14 * dispScale;
+        m.magnify = 1.0 + 0.015 * gRefract;
+        m.blurLogical = baseBlur * 0.45;
         m.rimStrength = lerp(0.35, 0.65, gDepth);
         m.rimWidth = 0.95;
         m.shadowAmt = 0.08;
         m.shadowRad = 5.0;
     } else if (kind == 7) {
         // Input Field — refined inset glass field
-        m.innerAmt = 9.0 * rScale;
-        m.innerH = 6.5 * dScale;
-        m.outerAmt = 1.4 * rScale;
+        m.innerAmt = 10.0 * rScale;
+        m.innerH = 7.0 * dScale;
+        m.outerAmt = 1.6 * rScale;
         m.outerH = 1.8 * dScale;
-        m.dispersion = 0.10 * dispScale;
+        m.dispersion = 0.12 * dispScale;
         m.magnify = 1.0;
-        m.blurLogical = baseBlur * 0.30;
+        m.blurLogical = baseBlur * 0.40;
         m.innerShadow = 0.22;
         m.rimStrength = lerp(0.42, 0.78, gDepth);
         m.rimWidth = 1.0;
@@ -307,28 +322,27 @@ MatParams material_for(int kind, float gRefract, float gDisp, float gDepth, floa
         m.shadowRad = 4.0;
     } else if (kind == 8) {
         // Toggle / Slider crystal jewel
-        m.innerAmt = 12.0 * rScale;
-        m.innerH = 6.0 * dScale;
-        m.outerAmt = 2.2 * rScale;
+        m.innerAmt = 14.0 * rScale;
+        m.innerH = 6.5 * dScale;
+        m.outerAmt = 2.4 * rScale;
         m.outerH = 2.0 * dScale;
-        m.dispersion = 0.26 * dispScale;
-        m.magnify = 1.0 + 0.05 * gRefract;
-        m.blurLogical = 0.4;
+        m.dispersion = 0.28 * dispScale;
+        m.magnify = 1.0 + 0.06 * gRefract;
+        m.blurLogical = 0.3;
         m.rimStrength = lerp(0.72, 1.15, gDepth);
         m.rimWidth = 1.05;
         m.shadowAmt = 0.18;
         m.shadowRad = 6.0;
-        m.bodyOpacityScale = 1.5;
     } else if (kind == 9) {
-        // Modal Sheet — sumptuous THICK Apple Liquid Glass refracting the live dashboard behind it!
-        m.innerAmt = 34.0 * rScale;
+        // Modal Sheet — sumptuous THICK Apple Liquid Glass refracting live dashboard + desktop!
+        m.innerAmt = 36.0 * rScale;
         m.innerH = 26.0 * dScale;
-        m.outerAmt = 4.8 * rScale;
-        m.outerH = 5.0 * dScale;
-        m.dispersion = 0.30 * dispScale;
+        m.outerAmt = 5.0 * rScale;
+        m.outerH = 5.2 * dScale;
+        m.dispersion = 0.34 * dispScale;
         m.cornerDisp = 0.42;
-        m.magnify = 1.0 + 0.036 * gRefract;
-        m.blurLogical = max(5.8, baseBlur * 1.25);
+        m.magnify = 1.0 + 0.038 * gRefract;
+        m.blurLogical = max(5.2, baseBlur * 1.15);
         m.innerShadow = lerp(0.14, 0.28, gDepth);
         m.innerGlow = lerp(0.14, 0.32, gDepth);
         m.darkEdge = lerp(0.24, 0.48, gDepth);
@@ -338,13 +352,13 @@ MatParams material_for(int kind, float gRefract, float gDisp, float gDepth, floa
         m.shadowRad = 26.0;
     } else if (kind == 10) {
         // Interactive Chart Loupe — exact MasterKPG/rust-glass Material::LENS!
-        m.innerAmt = 22.0 * (0.45 + 0.75 * gRefract);
+        m.innerAmt = 24.0 * (0.45 + 0.75 * gRefract);
         m.innerH = 9.4 * (0.75 + 0.50 * gDepth);
-        m.outerAmt = 6.0 * (0.45 + 0.75 * gRefract);
+        m.outerAmt = 6.2 * (0.45 + 0.75 * gRefract);
         m.outerH = 1.8;
-        m.dispersion = 0.24 * (0.30 + 0.90 * dispScale);
-        m.cornerDisp = 0.20;
-        m.magnify = 1.14 + 0.12 * gRefract;
+        m.dispersion = 0.28 * (0.30 + 0.90 * dispScale);
+        m.cornerDisp = 0.22;
+        m.magnify = 1.16 + 0.14 * gRefract;
         m.blurLogical = 0.0;
         m.saturation = 1.28;
         m.innerShadow = 0.18;
@@ -354,10 +368,8 @@ MatParams material_for(int kind, float gRefract, float gDisp, float gDepth, floa
         m.rimWidth = 1.35;
         m.shadowAmt = 0.30;
         m.shadowRad = 14.0;
-        m.bodyOpacityScale = 2.0;
     }
 
-    // Light theme needs slightly stronger inner edge / shadow for crisp figure-ground contrast
     if (dark < 0.5) {
         m.darkEdge *= 1.15;
         m.shadowAmt *= 0.85;
@@ -379,8 +391,8 @@ float3 refract_backdrop(float2 p, float2 center, float depth, float2 n, float fa
     float even = lerp(1.0, -0.55, smoothstep(0.0, 0.5, far));
     float disp = (m.dispersion + corner) * even;
 
-    // Exact rust-glass variable blur: rim stays crisper (42%) than frosted interior (100%).
-    float blurPx = m.blurLogical * lerp(0.42, 1.0, smoothstep(0.0, max(m.innerH, 1.0), depth));
+    // Exact rust-glass variable blur: rim stays crisper (35%) than frosted interior (100%).
+    float blurPx = m.blurLogical * lerp(0.35, 1.0, smoothstep(0.0, max(m.innerH, 1.0), depth));
     float2 magOff = (abs(m.magnify - 1.0) > 1e-4) ? ((p - center) * (1.0 / m.magnify - 1.0)) : float2(0.0, 0.0);
 
     float dRed = lens_disp(depth, n, disp, m);
@@ -389,7 +401,7 @@ float3 refract_backdrop(float2 p, float2 center, float depth, float2 n, float fa
     float spread = abs(dRed - dBlue);
 
     // 8-step Cauchy spectral supersampling on clear high-dispersion rims (rust-glass glass.wgsl).
-    if (blurPx < 2.6 && spread > 0.55) {
+    if (blurPx < 3.0 && spread > 0.45) {
         float3 accum = float3(0.0, 0.0, 0.0);
         float3 wsum = float3(0.0, 0.0, 0.0);
         [unroll]
@@ -422,6 +434,7 @@ void apply_glass_element(
     float gDisp,
     float gDepth,
     float gBlur,
+    bool hasDesktop,
     inout float3 color,
     inout float alpha
 ) {
@@ -429,7 +442,12 @@ void apply_glass_element(
     float2 center = el.rect.xy + halfSize;
     int kind = int(el.shape.z + 0.5);
 
-    MatParams m = material_for(kind, gRefract, gDisp, gDepth, gBlur, el.state.w, dark);
+    MatParams m = material_for(kind, gRefract, gDisp, gDepth, gBlur, el.state.w, dark, hasDesktop);
+    // Controls hosted inside an elevated modal sheet (z_layer >= 3.5, excluding the circular Loupe)
+    // inherit the modal's frosted interior blur so they never punch unblurred holes through the modal.
+    if (el.shape.w >= 3.5 && kind != 10) {
+        m.blurLogical = max(m.blurLogical, 5.2);
+    }
     float pad = m.shadowRad + 4.0;
     if (p.x < el.rect.x - pad || p.x > el.rect.x + el.rect.z + pad ||
         p.y < el.rect.y - pad || p.y > el.rect.y + el.rect.w + pad) {
@@ -449,9 +467,13 @@ void apply_glass_element(
             float shA = m.shadowAmt * soft * lerp(0.55, 1.0, smoothstep(0.0, 0.35, opacity + 0.08));
             if (shA > 0.002) {
                 float3 shTint = lerp(float3(0.0, 0.0, 0.0), el.tint.rgb * 0.35, el.tint.a * 0.45);
-                float outA = saturate(alpha + shA * (1.0 - alpha));
-                color = (color * alpha * (1.0 - shA) + shTint * shA) / max(outA, 1e-4);
-                alpha = outA;
+                if (hasDesktop) {
+                    color = lerp(color, shTint, shA);
+                } else {
+                    float outA = saturate(alpha + shA * (1.0 - alpha));
+                    color = (color * alpha * (1.0 - shA) + shTint * shA) / max(outA, 1e-4);
+                    alpha = outA;
+                }
             }
         }
         return;
@@ -461,7 +483,6 @@ void apply_glass_element(
     float depth = -sd;
     float aa = saturate(0.5 + depth * frame.z);
 
-    // Pointer-deflected key light for subtle specular tracking
     float2 toPtr = ptr - p;
     float ptrDist2 = dot(toPtr, toPtr);
     float hoverAmt = el.state.x;
@@ -471,7 +492,7 @@ void apply_glass_element(
     float nearL = max(dot(n, ldir), 0.0);
     float farL = max(-dot(n, ldir), 0.0);
 
-    // Optical refraction + Cauchy dispersion from 5-level bicubic mipmap pyramid
+    // Optical refraction + Cauchy dispersion from 5-level bicubic mipmap pyramid (REAL desktop when hasDesktop!)
     float3 c = refract_backdrop(p, center, depth, n, farL, m);
 
     // Vibrance + luminance range mapping (rust-glass)
@@ -481,14 +502,30 @@ void apply_glass_element(
     float rangeHi = dark > 0.5 ? 0.96 : 0.99;
     c = rangeLo + c * (rangeHi - rangeLo);
 
-    // Subtle glass body tint (scales cleanly with tint strength and dark/light theme)
+    // Adaptive neutral Tone on real desktop so text on cards remains effortlessly WCAG legible
+    if (hasDesktop && kind != 10) {
+        float tAmt = adaptive_tone(opacity, dark);
+        float3 toneTarget = dark > 0.5 ? float3(0.0, 0.0, 0.0) : float3(1.0, 1.0, 1.0);
+        // Keep outer curved bevel brighter & clearer so refracted desktop lines pop around every edge!
+        float bevelClear = smoothstep(0.0, max(m.innerH * 0.9, 2.0), depth);
+        c = lerp(c, toneTarget, tAmt * lerp(0.45, 0.92, bevelClear));
+    }
+
+    // Glass body tint (scaled cleanly by opacity & dark/light theme)
     float tintMix = el.tint.a;
     if (kind == 5) {
-        // Primary / Danger CTA stays vivid and legible at all opacities
         c = lerp(c, el.tint.rgb, lerp(0.76, 0.94, saturate(opacity + 0.25)));
     } else if (kind == 10) {
-        // Crystal clear magnifying loupe: almost zero body tint
         c = lerp(c, el.tint.rgb, 0.04);
+    } else if (hasDesktop) {
+        float insideFade = smoothstep(0.0, max(m.innerH * 0.95, 2.0), depth);
+        float baseTint = lerp(opacity * 0.95, saturate(opacity + 0.20), insideFade) * tintMix;
+        if (kind == 9) {
+            baseTint = saturate(lerp(0.26, 0.88, smoothstep(0.0, 0.55, opacity)) * lerp(0.42, 1.0, insideFade));
+        } else if (kind == 2) {
+            baseTint = saturate(lerp(0.24, 0.68, opacity) + activeAmt * 0.16);
+        }
+        c = lerp(c, el.tint.rgb, baseTint);
     } else {
         float insideFade = smoothstep(0.0, max(m.innerH * 0.85, 2.0), depth);
         float bodyTint = tintMix * lerp(0.28, 0.72, insideFade) * lerp(0.65, 1.0, dark);
@@ -513,7 +550,7 @@ void apply_glass_element(
     float rimProfile = 0.55 * rimLine + 0.45 * rimSoft * (1.0 - 0.45 * dark);
     float rimDir = 0.16 + 0.86 * nearL + 0.54 * farL;
 
-    // Subtle Cauchy chromatic prism rim sheen (R shifted slightly outward, B slightly inward)
+    // Subtle Cauchy chromatic prism rim sheen (R shifted outward, B inward)
     float dispVis = gDisp * (0.28 + 0.72 * gRefract);
     float pR = gauss((depth - rw * (0.55 + 0.58 * dispVis)) / max(rw * 0.74, 0.36));
     float pB = gauss((depth - rw * max(0.05, 0.55 - 0.58 * dispVis)) / max(rw * 0.74, 0.36));
@@ -524,7 +561,7 @@ void apply_glass_element(
     float rimIntensity = m.rimStrength * focus * (0.52 + 0.48 * rimDir) * (dark > 0.5 ? 0.52 : 0.74);
     c += rimColor * (rimProfile * rimIntensity) + prismSheen;
 
-    // Interactive pointer hover / press luminous crystal glow (exact rust-glass glow falloff)
+    // Interactive pointer hover / press luminous crystal glow
     if (hoverAmt > 0.01 || pressAmt > 0.01) {
         float2 qPtr = (p - ptr) / max(min(halfSize.x, halfSize.y) * 1.15, 22.0);
         float glow = exp(-dot(qPtr, qPtr) * 1.6);
@@ -533,44 +570,40 @@ void apply_glass_element(
         c += glowTint * (glow * gStr);
     }
 
-    // Optical surface alpha: preserves Nyades Pulse linear Background Opacity (0% = pure crystal glass
-    // with crisp refractive rim; 9-18% = silky frosted Liquid Glass; 100% = solid).
+    if (hasDesktop) {
+        // Real Windows 11 desktop is already refracted directly inside `c`!
+        color = lerp(color, c, aa);
+        alpha = max(alpha, aa);
+        return;
+    }
+
+    // Fallback HostBackdrop mode: output translucent premultiplied alpha so DWM HostBackdrop shows behind.
     float rimAlpha = saturate(rimLine * m.rimStrength * rimDir * 0.56 + rimSoft * m.rimStrength * 0.12 + abs(prismSheen.r - prismSheen.b) * 0.45);
     float hoverAlpha = (hoverAmt * 0.08 + pressAmt * 0.14);
     float bodyAlpha;
     if (kind == 5) {
-        // Primary / Danger CTA button: always solid-readable crystal pill
         bodyAlpha = lerp(0.86, 0.98, opacity);
     } else if (kind == 10) {
-        // Chart magnifying loupe: crystal-clear translucent dome where magnified curves pop brightly
         float traceVis = saturate((luma(c) - (dark > 0.5 ? 0.08 : 0.0)) * 3.2);
         bodyAlpha = saturate(lerp(0.26, 0.86, max(opacity, traceVis)) + rimAlpha * 0.85);
     } else if (kind == 9) {
-        // Modal sheet: crisp clear curved refraction rim + smooth frosted readable interior
         float modalRim = 1.0 - smoothstep(0.0, m.innerH * 1.15, depth);
         float interiorStep = smoothstep(m.innerH * 0.4, m.innerH * 1.6, depth);
         float baseSheet = lerp(0.42, 0.94, smoothstep(0.0, 0.45, opacity)) + interiorStep * 0.14 * (1.0 - opacity);
         bodyAlpha = saturate(max(baseSheet, modalRim * 0.80));
     } else if (kind == 2) {
-        // Liquid active pill / selected nav blob
         bodyAlpha = saturate(lerp(0.24, 0.78, smoothstep(0.0, 0.38, opacity)) + activeAmt * 0.14);
     } else if (kind == 8) {
-        // Toggle / crystal thumb
         bodyAlpha = lerp(0.74, 0.96, opacity);
     } else if (kind == 1) {
-        // Floating sidebar rail
         bodyAlpha = saturate(opacity * 1.15 + smoothstep(0.02, 0.25, opacity) * lerp(0.10, 0.16, dark));
     } else if (kind == 3) {
-        // Floating header capsules
         bodyAlpha = saturate(opacity * 1.12 + smoothstep(0.02, 0.25, opacity) * 0.15);
     } else {
-        // Cards, buttons, segments, inputs
         bodyAlpha = saturate(opacity * 1.08 + smoothstep(0.02, 0.30, opacity) * lerp(0.10, 0.18, dark) + activeAmt * 0.12);
     }
 
     float elemA = saturate(max(bodyAlpha + hoverAlpha, rimAlpha));
-
-    // For elevated sheets (Modal / Loupe), replace underneath color cleanly; for cards/widgets blend smoothly
     if (kind == 9 || kind == 10) {
         color = lerp(color, c, aa);
         alpha = lerp(alpha, elemA, aa);
@@ -592,6 +625,7 @@ float4 frag(float4 pos : SV_Position) : SV_Target {
     float dark = frame.w;
     float opacity = saturate(state.x);
     bool solid = (options.y > 0.5) || (opacity >= 0.999);
+    bool hasDesktop = (extra.x > 0.5) && !solid;
 
     float3 color = lerp(base, fill.rgb, fill.a);
     float a = 1.0;
@@ -604,42 +638,72 @@ float4 frag(float4 pos : SV_Position) : SV_Target {
         float gBlur = saturate(accent.w);
         float2 ptr = float2(options.x, chrome.w);
         float2 lightDir = normalize(float2(-0.50, -0.866));
+        float2 winHalf = logical * 0.5;
+        float2 wn;
+        float wsd = sd_squircle(p - winHalf, winHalf, 8.0, 0.0, wn);
+        float wdepth = max(-wsd, 0.0);
 
-        // Base window linear opacity (exact Nyades Pulse 0%..100% transparency curve)
-        float matteStep = fill.a * lerp(0.0, 0.18, smoothstep(0.02, 0.35, opacity));
-        a = saturate(opacity + matteStep * (1.0 - opacity));
+        if (hasDesktop) {
+            // ── 1A) MAIN WINDOW REAL WINDOWS 11 DESKTOP REFRACTION + BLUR + CAUCHY PRISM ──
+            float bgBlur = 16.0 * gBlur * gBlur;
+            float winBevel = lerp(14.0, 34.0, gDepth) * (0.28 + 0.72 * gRefract);
+            float wNear = max(dot(wn, lightDir), 0.0);
+            float wFar = max(-dot(wn, lightDir), 0.0);
 
-        // ── 1) Main Window Curved Liquid Glass Perimeter Bevel & Chromatic Frame ──
-        // Matches Windows 11 DWMWCP_ROUND (8 logical px) and marries with DWM HostRefraction prism rings.
-        if (gRefract > 0.01 || gDisp > 0.01 || gDepth > 0.01) {
-            float2 winHalf = logical * 0.5;
-            float2 wn;
-            float wsd = sd_squircle(p - winHalf, winHalf, 8.0, 0.0, wn);
-            float wdepth = max(-wsd, 0.0);
-            float winBevel = lerp(10.0, 24.0, gDepth) * (0.35 + 0.65 * gRefract);
-            if (wdepth < winBevel + 4.0) {
-                float wNear = max(dot(wn, lightDir), 0.0);
-                float wFar = max(-dot(wn, lightDir), 0.0);
-                float wEdge = 1.0 - smoothstep(0.0, winBevel, wdepth);
-                float wE2 = wEdge * wEdge;
+            // Quarter-circle bevel + outer ring + subtle convex interior magnification over real desktop
+            float wInAmt = (4.0 + 28.0 * gRefract * (0.45 + 0.55 * gDepth));
+            float wOutAmt = (1.5 + 5.0 * gRefract);
+            float wOutH = max(winBevel * 0.22, 1.5);
+            float wDisp = (0.14 + 0.42 * gDisp) * (0.25 + 0.75 * gRefract) * lerp(1.0, -0.55, smoothstep(0.0, 0.5, wFar));
+            float wMag = 1.0 + 0.020 * gRefract * (0.45 + 0.55 * gDepth);
+            float2 wMagOff = (p - winHalf) * (1.0 / wMag - 1.0);
+            float wBlur = bgBlur * lerp(0.30, 1.0, smoothstep(0.0, max(winBevel, 1.0), wdepth));
 
-                // Subtle internal refraction along window border
-                if (gRefract > 0.02) {
-                    float bShift = (4.0 + 14.0 * gRefract * gDepth) * bevel_curve(wdepth / max(winBevel, 1.0));
-                    float bDisp = (0.12 + 0.34 * gDisp) * bShift;
-                    float bBlur = (0.5 + 3.0 * gBlur) * lerp(0.35, 1.0, smoothstep(0.0, winBevel, wdepth));
-                    float3 refrWin;
-                    refrWin.r = sample_bg(p - wn * (bShift + bDisp), bBlur).r;
-                    refrWin.g = sample_bg(p - wn * bShift, bBlur).g;
-                    refrWin.b = sample_bg(p - wn * max(bShift - bDisp, 0.0), bBlur).b;
-                    color = lerp(color, refrWin, wEdge * 0.65);
+            float dR = wOutAmt * bevel_curve(wdepth / wOutH) - wInAmt * bevel_curve(wdepth / max(winBevel * clamp(1.0 + 1.5 * wDisp, 0.4, 3.0), 1.0));
+            float dM = wOutAmt * bevel_curve(wdepth / wOutH) - wInAmt * bevel_curve(wdepth / max(winBevel, 1.0));
+            float dB = wOutAmt * bevel_curve(wdepth / wOutH) - wInAmt * bevel_curve(wdepth / max(winBevel * clamp(1.0 - 1.5 * wDisp, 0.4, 3.0), 1.0));
+            float spread = abs(dR - dB);
+
+            float3 deskCol;
+            if (wBlur < 3.0 && spread > 0.45) {
+                float3 acc = float3(0.0, 0.0, 0.0);
+                float3 wsum = float3(0.0, 0.0, 0.0);
+                [unroll]
+                for (int s = 0; s < 8; ++s) {
+                    float t = (float(s) + 0.5) / 8.0;
+                    float hue = 1.0 - 2.0 * t;
+                    float dd = wOutAmt * bevel_curve(wdepth / wOutH)
+                             - wInAmt * bevel_curve(wdepth / max(winBevel * clamp(1.0 + 1.5 * wDisp * hue, 0.4, 3.0), 1.0));
+                    float3 ww = max(1.0 - abs(t - float3(0.0, 0.5, 1.0)) * 1.9, 0.0);
+                    acc += sample_bg(p + wMagOff + wn * dd, wBlur) * ww;
+                    wsum += ww;
                 }
+                deskCol = acc / max(wsum, 1e-4);
+            } else {
+                deskCol.r = sample_bg(p + wMagOff + wn * dR, wBlur).r;
+                deskCol.g = sample_bg(p + wMagOff + wn * dM, wBlur).g;
+                deskCol.b = sample_bg(p + wMagOff + wn * dB, wBlur).b;
+            }
 
-                // Directional inner shadow + focused far-side caustic + crisp specular & Cauchy prism rim
-                color *= 1.0 - lerp(0.08, 0.22, gDepth) * wE2 * wNear;
-                color = lerp(color, float3(1.0, 1.0, 1.0), lerp(0.08, 0.22, gDepth) * wE2 * wFar * focus);
+            // Apple Liquid Glass desktop vibrance + adaptive neutral Tone + Background opacity
+            float dLum = luma(deskCol);
+            deskCol = max(lerp(dLum.xxx, deskCol, lerp(1.06, 1.38, gDepth)), 0.0);
+            float tAmt = adaptive_tone(opacity, dark);
+            float3 toneTarget = dark > 0.5 ? float3(0.0, 0.0, 0.0) : float3(1.0, 1.0, 1.0);
+            float wEdgeClear = smoothstep(0.0, max(winBevel * 0.85, 2.0), wdepth);
+            deskCol = lerp(deskCol, toneTarget, tAmt * lerp(0.40, 1.0, wEdgeClear));
+            deskCol = lerp(deskCol, extra.yzw, opacity);
 
-                float rw = lerp(1.1, 1.75, gDepth);
+            // Main window bevel caustics, inner shadow, dark edge, and specular + Cauchy prism rim
+            if (wdepth < winBevel + 4.0) {
+                float wEdge = 1.0 - smoothstep(0.0, max(winBevel, 1.0), wdepth);
+                float wE2 = wEdge * wEdge;
+                deskCol *= 1.0 - lerp(0.08, 0.22, gDepth) * wE2 * wNear;
+                deskCol = lerp(deskCol, float3(1.0, 1.0, 1.0), lerp(0.08, 0.22, gDepth) * wE2 * wFar * focus);
+                float dLine = gauss(max(wdepth - 0.18, 0.0) / 0.46);
+                deskCol *= 1.0 - lerp(0.18, 0.36, gDepth) * dLine;
+
+                float rw = lerp(1.15, 1.85, gDepth);
                 float wLine = gauss((wdepth - rw * 0.58) / max(rw * 0.72, 0.35));
                 float wSoft = exp(-wdepth / max(rw * 3.8, 0.8));
                 float wDir = 0.22 + 0.85 * wNear + 0.55 * wFar;
@@ -647,13 +711,52 @@ float4 frag(float4 pos : SV_Position) : SV_Target {
                 float wR = gauss((wdepth - rw * (0.58 + 0.62 * dispVis)) / max(rw * 0.78, 0.38));
                 float wB = gauss((wdepth - rw * max(0.05, 0.58 - 0.62 * dispVis)) / max(rw * 0.78, 0.38));
                 float wCorner = 0.60 + 0.90 * abs(wn.x * wn.y);
-                float3 wPrism = float3(wR - wLine, 0.0, wB - wLine) * (0.62 * dispVis * wCorner * wDir * focus);
+                float3 wPrism = float3(wR - wLine, 0.0, wB - wLine) * (0.68 * dispVis * wCorner * wDir * focus);
 
-                float wRimStr = lerp(0.38, 0.82, gDepth) * focus * (0.50 + 0.50 * wDir);
-                color += (0.60 * wLine + 0.40 * wSoft * (1.0 - 0.45 * dark)) * wRimStr + wPrism;
+                float wRimStr = lerp(0.40, 0.84, gDepth) * focus * (0.50 + 0.50 * wDir);
+                deskCol += (0.60 * wLine + 0.40 * wSoft * (1.0 - 0.45 * dark)) * wRimStr + wPrism;
+            }
 
-                float winRimA = saturate(wLine * wDir * lerp(0.35, 0.74, gDepth) + wSoft * 0.14 + abs(wPrism.r - wPrism.b) * 0.55);
-                a = max(a, winRimA);
+            color = deskCol;
+            a = 1.0;
+        } else {
+            // ── 1B) Capture-visible HostBackdrop fallback mode ──
+            float matteStep = fill.a * lerp(0.0, 0.18, smoothstep(0.02, 0.35, opacity));
+            a = saturate(opacity + matteStep * (1.0 - opacity));
+
+            if (gRefract > 0.01 || gDisp > 0.01 || gDepth > 0.01) {
+                float winBevel = lerp(10.0, 24.0, gDepth) * (0.35 + 0.65 * gRefract);
+                if (wdepth < winBevel + 4.0) {
+                    float wNear = max(dot(wn, lightDir), 0.0);
+                    float wFar = max(-dot(wn, lightDir), 0.0);
+                    float wEdge = 1.0 - smoothstep(0.0, winBevel, wdepth);
+                    float wE2 = wEdge * wEdge;
+                    if (gRefract > 0.02) {
+                        float bShift = (4.0 + 14.0 * gRefract * gDepth) * bevel_curve(wdepth / max(winBevel, 1.0));
+                        float bDisp = (0.12 + 0.34 * gDisp) * bShift;
+                        float bBlur = (0.5 + 3.0 * gBlur) * lerp(0.35, 1.0, smoothstep(0.0, winBevel, wdepth));
+                        float3 refrWin;
+                        refrWin.r = sample_bg(p - wn * (bShift + bDisp), bBlur).r;
+                        refrWin.g = sample_bg(p - wn * bShift, bBlur).g;
+                        refrWin.b = sample_bg(p - wn * max(bShift - bDisp, 0.0), bBlur).b;
+                        color = lerp(color, refrWin, wEdge * 0.65);
+                    }
+                    color *= 1.0 - lerp(0.08, 0.22, gDepth) * wE2 * wNear;
+                    color = lerp(color, float3(1.0, 1.0, 1.0), lerp(0.08, 0.22, gDepth) * wE2 * wFar * focus);
+                    float rw = lerp(1.1, 1.75, gDepth);
+                    float wLine = gauss((wdepth - rw * 0.58) / max(rw * 0.72, 0.35));
+                    float wSoft = exp(-wdepth / max(rw * 3.8, 0.8));
+                    float wDir = 0.22 + 0.85 * wNear + 0.55 * wFar;
+                    float dispVis = gDisp * (0.35 + 0.65 * gRefract);
+                    float wR = gauss((wdepth - rw * (0.58 + 0.62 * dispVis)) / max(rw * 0.78, 0.38));
+                    float wB = gauss((wdepth - rw * max(0.05, 0.58 - 0.62 * dispVis)) / max(rw * 0.78, 0.38));
+                    float wCorner = 0.60 + 0.90 * abs(wn.x * wn.y);
+                    float3 wPrism = float3(wR - wLine, 0.0, wB - wLine) * (0.62 * dispVis * wCorner * wDir * focus);
+                    float wRimStr = lerp(0.38, 0.82, gDepth) * focus * (0.50 + 0.50 * wDir);
+                    color += (0.60 * wLine + 0.40 * wSoft * (1.0 - 0.45 * dark)) * wRimStr + wPrism;
+                    float winRimA = saturate(wLine * wDir * lerp(0.35, 0.74, gDepth) + wSoft * 0.14 + abs(wPrism.r - wPrism.b) * 0.55);
+                    a = max(a, winRimA);
+                }
             }
         }
 
@@ -663,7 +766,7 @@ float4 frag(float4 pos : SV_Position) : SV_Target {
         for (uint i = 0u; i < count; ++i) {
             apply_glass_element(
                 elements[i], p, ptr, lightDir,
-                opacity, focus, dark, gRefract, gDisp, gDepth, gBlur,
+                opacity, focus, dark, gRefract, gDisp, gDepth, gBlur, hasDesktop,
                 color, a
             );
         }

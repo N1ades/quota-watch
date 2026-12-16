@@ -225,6 +225,15 @@ pub fn run(
             surface.dirty = true;
         }
 
+        let want_live_refract = ui.settings.theme.live_desktop_refraction
+            && !ui.settings.theme.reduce_transparency
+            && !surface.constraints.solid
+            && !surface.constraints.high_contrast
+            && ui.settings.theme.background_opacity < 100;
+        if !surface.dirty && !surface.minimized() && surface.poll_desktop_dirty(want_live_refract) {
+            surface.dirty = true;
+        }
+
         if surface.dirty && !surface.minimized() {
             canvas.accessibility = surface.constraints;
             canvas.window_active = focused;
@@ -236,7 +245,7 @@ pub fn run(
                 action = draw_act;
             }
             surface
-                .present(&canvas, bg)
+                .present(&canvas, bg, want_live_refract)
                 .map_err(io::Error::other)?;
             surface.set_cursor(ui.last_hover_ibeam, ui.last_hover_hand);
             surface.dirty = false;
@@ -383,6 +392,13 @@ pub fn run(
                 }
                 surface.dirty = true;
             }
+            UiAction::CopyScreenshot => {
+                match surface.copy_screenshot_to_clipboard() {
+                    Ok(()) => ui.set_notice("Copied refracted Liquid Glass screenshot to clipboard.", now),
+                    Err(e) => ui.set_notice(format!("Screenshot failed: {e}"), now),
+                }
+                surface.dirty = true;
+            }
         }
 
         // Persist billing changes immediately
@@ -419,10 +435,14 @@ pub fn run(
             settings_save_due = None;
         }
 
-        // Sleep efficiently at 0% idle CPU
-        let wait = if surface.dirty || ui.wants_animation() {
+        // Sleep efficiently at ~0% idle CPU while keeping live desktop refraction responsive
+        let wait = if surface.dirty || ui.wants_animation() || surface.is_dragging() {
             Duration::from_millis(8)
-        } else if !focused || surface.minimized() {
+        } else if surface.minimized() {
+            Duration::from_millis(220)
+        } else if want_live_refract {
+            Duration::from_millis(if focused { 16 } else { 33 })
+        } else if !focused {
             Duration::from_millis(220)
         } else {
             Duration::from_millis(90)

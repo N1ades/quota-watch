@@ -3,6 +3,7 @@
 //! OS accessibility awareness, and automatic solid GDI fallback.
 
 pub mod compositor;
+pub mod desktop_capture;
 pub mod host_glass;
 
 use crate::canvas::{Accessibility, Canvas};
@@ -96,6 +97,10 @@ struct BitmapInfo {
 unsafe extern "system" {
     fn GetModuleHandleW(name: *const u16) -> H;
     fn GetLastError() -> u32;
+    fn GlobalAlloc(flags: u32, bytes: usize) -> isize;
+    fn GlobalLock(hmem: isize) -> *mut u8;
+    fn GlobalUnlock(hmem: isize) -> i32;
+    fn GlobalFree(hmem: isize) -> isize;
 }
 
 #[link(name = "gdi32")]
@@ -157,10 +162,14 @@ unsafe extern "system" {
     fn ReleaseDC(hwnd: H, dc: H) -> i32;
     fn GetForegroundWindow() -> H;
     fn GetKeyState(key: i32) -> i16;
+    fn GetAsyncKeyState(key: i32) -> i16;
     fn SetCapture(hwnd: H) -> H;
     fn GetCapture() -> H;
     fn ReleaseCapture() -> i32;
-    fn SendMessageW(hwnd: H, msg: u32, w: usize, l: isize) -> isize;
+    fn OpenClipboard(hwnd: H) -> i32;
+    fn EmptyClipboard() -> i32;
+    fn SetClipboardData(fmt: u32, hmem: isize) -> isize;
+    fn CloseClipboard() -> i32;
     fn GetCursorPos(pt: *mut Point) -> i32;
     fn ScreenToClient(hwnd: H, pt: *mut Point) -> i32;
     fn WindowFromPoint(pt: Point) -> H;
@@ -251,6 +260,7 @@ pub enum Key {
     ScaleUp,
     ScaleDown,
     ScaleReset,
+    Screenshot,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -313,6 +323,7 @@ fn map_vk(vk: usize, ctrl: bool, shift: bool, repeat: bool) -> Option<Key> {
         65 if ctrl => Key::SelectAll,
         67 if ctrl => Key::Copy,
         86 if ctrl => Key::Paste,
+        83 if ctrl && shift => Key::Screenshot,
         0xBB | 0x6B if ctrl => Key::ScaleUp,
         0xBD | 0x6D if ctrl => Key::ScaleDown,
         0x30 | 0x60 if ctrl => Key::ScaleReset,
@@ -324,6 +335,10 @@ unsafe extern "system" fn window_proc(h: H, msg: u32, w: usize, l: isize) -> isi
     let x = i32::from(l as i16);
     let y = i32::from((l >> 16) as i16);
     match msg {
+        0x0003 | 0x0047 => {
+            post(Event::Repaint);
+            return unsafe { DefWindowProcW(h, msg, w, l) };
+        }
         0x0007 => post(Event::Repaint),
         0x0010 => post(Event::Close),
         0x000f => {
@@ -521,6 +536,7 @@ pub struct Surface {
     dib: Dib,
     scene: Option<compositor::Scene>,
     down: bool,
+    dragging: Option<(i32, i32, i32, i32)>,
     high_surrogate: Option<u16>,
     visible: bool,
 }
@@ -593,6 +609,7 @@ impl Surface {
             dib,
             scene,
             down: false,
+            dragging: None,
             high_surrogate: None,
             visible: false,
         };
@@ -666,12 +683,42 @@ impl Surface {
         }
     }
 
+    /// Non-blocking live window drag so the refracted Windows 11 desktop updates at 60–144 FPS
+    /// smoothly while dragging Quota Watch across text, browsers, and images.
     pub fn begin_drag(&mut self) {
-        self.down = false;
+        let mut pt = Point::default();
+        let mut wr = WorkArea::default();
         unsafe {
-            let _ = ReleaseCapture();
-            let _ = SendMessageW(self.hwnd, 0x00A1, 2, 0); // WM_NCLBUTTONDOWN, HTCAPTION
+            if GetCursorPos(&raw mut pt) != 0 && GetWindowRect(self.hwnd, &raw mut wr) != 0 {
+                let _ = SetCapture(self.hwnd);
+                self.dragging = Some((pt.x, pt.y, wr.left, wr.top));
+            }
         }
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.dragging.is_some()
+    }
+
+    /// Checks whether live desktop content behind Quota Watch changed (zero GPU repaint when idle).
+    pub fn poll_desktop_dirty(&mut self, want_live: bool) -> bool {
+        let active = want_live && !self.minimized();
+        if let Some(scene) = self.scene.as_mut() {
+            scene.poll_desktop_dirty(active)
+        } else {
+            false
+        }
+    }
+
+    /// Copies the latest GPU-rendered refracted Liquid Glass window directly to the Windows clipboard.
+    pub fn copy_screenshot_to_clipboard(&self) -> Result<(), String> {
+        let Some(scene) = self.scene.as_ref() else {
+            return Err("GPU compositor inactive".into());
+        };
+        let (w, h, bgra) = scene
+            .readback_last_frame()
+            .map_err(|e| format!("Readback failed: {e}"))?;
+        copy_bgra_to_clipboard(self.hwnd, w, h, &bgra)
     }
 
     pub fn minimize(&mut self) {
@@ -706,13 +753,18 @@ impl Surface {
         }
     }
 
-    pub fn present(&mut self, cv: &Canvas, fallback_bg: u32) -> Result<(), String> {
+    pub fn present(
+        &mut self,
+        cv: &Canvas,
+        fallback_bg: u32,
+        live_desktop_refraction: bool,
+    ) -> Result<(), String> {
         let (w, h) = cv.size();
         if w != self.dib.w || h != self.dib.h {
             self.dib = Dib::new(w, h)?;
         }
         if let Some(scene) = self.scene.as_mut() {
-            if scene.present(cv).is_ok() {
+            if scene.present(cv, live_desktop_refraction).is_ok() {
                 if !self.visible {
                     unsafe {
                         let _ = ShowWindow(self.hwnd, 5);
@@ -790,8 +842,34 @@ impl Surface {
 
         if !focus {
             self.down = false;
+            self.dragging = None;
             input.down = false;
             self.high_surrogate = None;
+        }
+
+        // Update non-blocking live drag smoothly every frame so desktop glass refracts at 144Hz mid-drag
+        if let Some((cx0, cy0, wx0, wy0)) = self.dragging {
+            let still_down = unsafe { GetAsyncKeyState(1) < 0 };
+            if !still_down {
+                self.dragging = None;
+                self.down = false;
+                input.down = false;
+                unsafe {
+                    if GetCapture() == self.hwnd {
+                        let _ = ReleaseCapture();
+                    }
+                }
+            } else {
+                let mut cur = Point::default();
+                if unsafe { GetCursorPos(&raw mut cur) } != 0 {
+                    let nx = wx0 + (cur.x - cx0);
+                    let ny = wy0 + (cur.y - cy0);
+                    unsafe {
+                        let _ = SetWindowPos(self.hwnd, 0, nx, ny, 0, 0, 0x0015);
+                    }
+                    self.dirty = true;
+                }
+            }
         }
 
         while let Some(ev) = EVENTS.with(|q| q.borrow_mut().pop_front()) {
@@ -804,6 +882,7 @@ impl Surface {
                 Event::Close => return None,
                 Event::Blur | Event::LostCapture => {
                     self.down = false;
+                    self.dragging = None;
                     input.down = false;
                     self.high_surrogate = None;
                 }
@@ -812,6 +891,12 @@ impl Surface {
                     input.mx = x as f32 / scale;
                     input.my = y as f32 / scale;
                     let is_down = matches!(ev, Event::Down(..));
+                    if !is_down && self.dragging.is_some() {
+                        self.dragging = None;
+                        self.down = false;
+                        input.down = false;
+                        break;
+                    }
                     input.pressed = is_down && !self.down;
                     input.clicked = !is_down && self.down;
                     self.down = is_down;
@@ -851,5 +936,65 @@ impl Drop for Surface {
         unsafe {
             let _ = DestroyWindow(self.hwnd);
         }
+    }
+}
+
+/// Copies a top-down 32-bit BGRA GPU framebuffer to the Windows clipboard as a standard CF_DIB.
+fn copy_bgra_to_clipboard(hwnd: H, w: u32, h: u32, bgra: &[u8]) -> Result<(), String> {
+    let expected = (w as usize) * (h as usize) * 4;
+    if w == 0 || h == 0 || bgra.len() < expected {
+        return Err("Empty framebuffer".into());
+    }
+    let header_len = 40usize;
+    let total = header_len + expected;
+    unsafe {
+        let hmem = GlobalAlloc(0x0002, total); // GMEM_MOVEABLE
+        if hmem == 0 {
+            return Err("GlobalAlloc failed".into());
+        }
+        let ptr = GlobalLock(hmem);
+        if ptr.is_null() {
+            let _ = GlobalFree(hmem);
+            return Err("GlobalLock failed".into());
+        }
+        let hdr = BitmapInfo {
+            size: 40,
+            width: w as i32,
+            height: h as i32, // bottom-up DIB for maximum app compatibility
+            planes: 1,
+            bpp: 32,
+            compression: 0,
+            image_size: expected as u32,
+            hres: 0,
+            vres: 0,
+            used: 0,
+            important: 0,
+            color: 0,
+        };
+        std::ptr::copy_nonoverlapping((&raw const hdr).cast::<u8>(), ptr, header_len);
+        let row_bytes = (w as usize) * 4;
+        for y in 0..h as usize {
+            let src_row = &bgra[y * row_bytes..(y + 1) * row_bytes];
+            let dst_y = (h as usize - 1) - y;
+            let dst_ptr = ptr.add(header_len + dst_y * row_bytes);
+            std::ptr::copy_nonoverlapping(src_row.as_ptr(), dst_ptr, row_bytes);
+            // Force opaque alpha byte on pasted screenshot DIB
+            for x in 0..w as usize {
+                *dst_ptr.add(x * 4 + 3) = 255;
+            }
+        }
+        let _ = GlobalUnlock(hmem);
+        if OpenClipboard(hwnd) == 0 {
+            let _ = GlobalFree(hmem);
+            return Err("OpenClipboard failed".into());
+        }
+        let _ = EmptyClipboard();
+        let res = SetClipboardData(8, hmem); // CF_DIB = 8
+        let _ = CloseClipboard();
+        if res == 0 {
+            let _ = GlobalFree(hmem);
+            return Err("SetClipboardData failed".into());
+        }
+        Ok(())
     }
 }

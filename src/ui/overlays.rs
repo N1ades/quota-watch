@@ -36,7 +36,7 @@ pub fn draw(
     inp: InputState,
 ) -> UiAction {
     let (mw, mh) = match ui.overlay {
-        Overlay::Appearance => (816.0, 622.0),
+        Overlay::Appearance => (816.0, 644.0),
         Overlay::Options => (496.0, 444.0),
         Overlay::Updates => (496.0, 344.0),
         Overlay::None => return UiAction::None,
@@ -52,8 +52,11 @@ pub fn draw(
     }
 
     // Elevated Apple Liquid Glass modal sheet:
-    // Clear underlying sharp ink strictly inside `modal` (while `content` already holds the
-    // live dashboard snapshot for bicubic refraction & Cauchy dispersion around the curved rim!).
+    // Snapshot the live dashboard strictly inside `modal` + refraction margin (zero ghosting outside!),
+    // then clear underlying sharp ink strictly inside `modal`.
+    if !p.solid {
+        cv.snapshot_backdrop_region(modal.inflate(36.0));
+    }
     cv.cut_ink(modal, 18.0);
     let sheet_bg = if p.dark {
         theme::blend(p.panel, p.bg, 0.18)
@@ -79,12 +82,15 @@ pub fn draw(
         );
     }
 
-    match ui.overlay {
+    cv.glass_z_boost = 4;
+    let act = match ui.overlay {
         Overlay::Appearance => draw_appearance(cv, p, ui, modal, inp),
         Overlay::Options => draw_options(cv, p, ui, snap, modal, inp),
         Overlay::Updates => draw_updates(cv, p, ui, snap, modal, inp),
         Overlay::None => UiAction::None,
-    }
+    };
+    cv.glass_z_boost = 0;
+    act
 }
 
 fn draw_modal_header(
@@ -729,28 +735,39 @@ fn draw_appearance(
         "Turn off Reduce transparency to enable Liquid Glass optics."
     } else if ui.settings.theme.background_opacity >= 100 {
         "Lower opacity below 100% to see desktop refraction and blur."
-    } else if ui.settings.theme.glass_refraction == 0 && ui.settings.theme.glass_dispersion == 0 {
-        "Refraction at 0% — flat frosted blur without lens bending."
+    } else if ui.settings.theme.live_desktop_refraction {
+        "GPU refracting live desktop · Turn off for OBS/Snipping or press Ctrl+Shift+S."
     } else {
-        "Live desktop lens refraction + curved squircle glass & RGB prism on every control."
+        "Capture-visible blur mode (OBS/Snipping Tool compatible)."
     };
-    cv.text(Font::Regular, 11.0, rx, ry, p.muted, blur_note);
-    ry += 22.0;
+    cv.text(Font::Regular, 10.5, rx, ry, p.muted, blur_note);
+    ry += 18.0;
 
     cv.fill_ink(Rect::new(rx, ry, col_w, 1.0), p.line, 160);
-    ry += 10.0;
+    ry += 8.0;
 
     if draw_toggle(
         cv,
         p,
-        Rect::new(rx, ry, col_w, 28.0),
+        Rect::new(rx, ry, col_w, 26.0),
+        "Live desktop refraction (GPU)",
+        ui.settings.theme.live_desktop_refraction,
+        inp,
+    ) {
+        ui.settings.theme.live_desktop_refraction = !ui.settings.theme.live_desktop_refraction;
+    }
+    ry += 30.0;
+    if draw_toggle(
+        cv,
+        p,
+        Rect::new(rx, ry, col_w, 26.0),
         "Reduce transparency",
         ui.settings.theme.reduce_transparency,
         inp,
     ) {
         ui.settings.theme.reduce_transparency = !ui.settings.theme.reduce_transparency;
     }
-    ry += 34.0;
+    ry += 30.0;
     let motion_lbl = if cv.accessibility.still || cv.accessibility.high_contrast {
         "Reduce motion · Windows"
     } else {
@@ -759,7 +776,7 @@ fn draw_appearance(
     if draw_toggle(
         cv,
         p,
-        Rect::new(rx, ry, col_w, 28.0),
+        Rect::new(rx, ry, col_w, 26.0),
         motion_lbl,
         ui.settings.theme.reduce_motion,
         inp,
@@ -768,6 +785,7 @@ fn draw_appearance(
     }
 
     // ── Modal Footer ──
+    let mut act = UiAction::None;
     let foot_y = modal.y + modal.h - 48.0;
     cv.fill_ink(
         Rect::new(modal.x + pad, foot_y - 12.0, modal.w - pad * 2.0, 1.0),
@@ -808,6 +826,17 @@ fn draw_appearance(
     if draw_btn(
         cv,
         p,
+        Rect::new(modal.x + modal.w - pad - 234.0, foot_y, 128.0, 32.0),
+        "Copy glass shot",
+        false,
+        false,
+        inp,
+    ) {
+        act = UiAction::CopyScreenshot;
+    }
+    if draw_btn(
+        cv,
+        p,
         Rect::new(modal.x + modal.w - pad - 96.0, foot_y, 96.0, 32.0),
         "Done",
         true,
@@ -818,7 +847,7 @@ fn draw_appearance(
         ui.overlay = Overlay::None;
     }
 
-    UiAction::None
+    act
 }
 
 fn draw_options(

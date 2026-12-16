@@ -85,6 +85,10 @@ pub struct Theme {
     pub glass_dispersion: u8,
     /// `0..=100` (default `58` optical glass thickness, bevel width, caustics & specular rim).
     pub glass_depth: u8,
+    /// When true, captures the real Windows 11 desktop via zero-copy DXGI Output Duplication
+    /// so every card, button, sidebar, and window edge physically bends & prism-disperses desktop content.
+    /// Turn off for OBS / Snipping Tool capture visibility (falls back to DWM HostBackdrop blur).
+    pub live_desktop_refraction: bool,
     pub reduce_motion: bool,
     pub reduce_transparency: bool,
     /// Background, panel, text and accent as 0xRRGGBB.
@@ -101,6 +105,7 @@ impl Default for Theme {
             glass_refraction: 72,
             glass_dispersion: 52,
             glass_depth: 58,
+            live_desktop_refraction: true,
             reduce_motion: false,
             reduce_transparency: false,
             custom: PRESETS[0],
