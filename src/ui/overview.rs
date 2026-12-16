@@ -418,11 +418,12 @@ fn draw_timeline(
     for (i, pct) in [(0, "100%"), (1, "50%"), (2, "0%")] {
         let y = plot.y + (i as f32 * 0.5) * plot.h;
         cv.fill_ink(Rect::new(plot.x, y, plot.w, 1.0), p.fg, 22);
+        let label_y = if i == 0 { y + 3.0 } else { y - 13.0 };
         cv.text_right(
             Font::Mono,
             10.5,
             plot.x + plot.w - 4.0,
-            y - 13.0,
+            label_y,
             p.muted,
             if ui.settings.chart_mode == ChartMode::Quota {
                 pct

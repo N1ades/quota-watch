@@ -358,6 +358,116 @@ impl Canvas {
         self.rect_layer(r, radius, 0.0, rgb, alpha);
     }
 
+    /// Clears underlying ink & surface pixels inside a rounded modal rectangle so
+    /// translucent Liquid Glass popups never have background text bleeding through.
+    pub fn cut_ink(&mut self, r: Rect, radius: f32) {
+        let sc = self.scale;
+        let left = (r.x + self.origin_x) * sc;
+        let right = (r.x + r.w + self.origin_x) * sc;
+        let top = (r.y + self.origin_y) * sc;
+        let bottom = (r.y + r.h + self.origin_y) * sc;
+        let rad = radius.max(0.0).min(r.h.min(r.w) * 0.5) * sc;
+        let y0 = top.floor().clamp(0.0, self.h as f32) as usize;
+        let y1 = bottom.ceil().clamp(0.0, self.h as f32) as usize;
+        let w = self.w as usize;
+        for y in y0..y1 {
+            let py = y as f32 + 0.5;
+            let dy = (top + rad - py).max(py - bottom + rad).max(0.0);
+            let inset = rad - (rad * rad - dy * dy).max(0.0).sqrt();
+            let x0 = (left + inset).floor().clamp(0.0, self.w as f32) as usize;
+            let x1 = (right - inset).ceil().clamp(0.0, self.w as f32) as usize;
+            if x1 > x0 {
+                let row = y * w;
+                self.pixels[row + x0..row + x1].fill(0);
+                self.surfaces[row + x0..row + x1].fill(0);
+            }
+        }
+    }
+
+    /// Renders a rounded 2D Saturation (x) × Value/Brightness (y) color picker canvas into crisp ink.
+    pub fn hsv_square(&mut self, r: Rect, hue_deg: f32, radius: f32) {
+        let sc = self.scale;
+        let left = (r.x + self.origin_x) * sc;
+        let right = (r.x + r.w + self.origin_x) * sc;
+        let top = (r.y + self.origin_y) * sc;
+        let bottom = (r.y + r.h + self.origin_y) * sc;
+        let rad = radius.max(0.0).min(r.h.min(r.w) * 0.5) * sc;
+        let y0 = top.floor().clamp(0.0, self.h as f32) as usize;
+        let y1 = bottom.ceil().clamp(0.0, self.h as f32) as usize;
+        let w = self.w as usize;
+        let span_x = (right - left).max(1.0);
+        let span_y = (bottom - top).max(1.0);
+        for y in y0..y1 {
+            let py = y as f32 + 0.5;
+            let dy = (top + rad - py).max(py - bottom + rad).max(0.0);
+            let inset = rad - (rad * rad - dy * dy).max(0.0).sqrt();
+            let x0 = (left + inset).floor().clamp(0.0, self.w as f32) as usize;
+            let x1 = (right - inset).ceil().clamp(0.0, self.w as f32) as usize;
+            if x1 <= x0 {
+                continue;
+            }
+            let edge = (py - top).min(bottom - py);
+            let val = (1.0 - (py - top) / span_y).clamp(0.0, 1.0);
+            let row = y * w;
+            for x in x0..x1 {
+                let px = x as f32 + 0.5;
+                let sat = ((px - left) / span_x).clamp(0.0, 1.0);
+                let rgb = crate::theme::hsv_to_rgb(hue_deg, sat, val);
+                let offset = (px - left).min(right - px);
+                let cov = (offset - inset + 0.5)
+                    .clamp(0.0, 1.0)
+                    .min((edge + 0.5).clamp(0.0, 1.0));
+                if cov >= 0.99 {
+                    self.pixels[row + x] = rgb | 0xFF00_0000;
+                } else if cov > 0.0 {
+                    self.pixels[row + x] =
+                        blend_px(self.pixels[row + x], rgb, (cov * 255.0).round() as u8);
+                }
+            }
+        }
+    }
+
+    /// Renders a rounded horizontal 0°..360° rainbow Hue spectrum bar into crisp ink.
+    pub fn hue_bar(&mut self, r: Rect, radius: f32, start_deg: f32) {
+        let sc = self.scale;
+        let left = (r.x + self.origin_x) * sc;
+        let right = (r.x + r.w + self.origin_x) * sc;
+        let top = (r.y + self.origin_y) * sc;
+        let bottom = (r.y + r.h + self.origin_y) * sc;
+        let rad = radius.max(0.0).min(r.h.min(r.w) * 0.5) * sc;
+        let y0 = top.floor().clamp(0.0, self.h as f32) as usize;
+        let y1 = bottom.ceil().clamp(0.0, self.h as f32) as usize;
+        let w = self.w as usize;
+        let span_x = (right - left).max(1.0);
+        for y in y0..y1 {
+            let py = y as f32 + 0.5;
+            let dy = (top + rad - py).max(py - bottom + rad).max(0.0);
+            let inset = rad - (rad * rad - dy * dy).max(0.0).sqrt();
+            let x0 = (left + inset).floor().clamp(0.0, self.w as f32) as usize;
+            let x1 = (right - inset).ceil().clamp(0.0, self.w as f32) as usize;
+            if x1 <= x0 {
+                continue;
+            }
+            let edge = (py - top).min(bottom - py);
+            let row = y * w;
+            for x in x0..x1 {
+                let px = x as f32 + 0.5;
+                let frac = ((px - left) / span_x).clamp(0.0, 1.0);
+                let rgb = crate::theme::hsv_to_rgb(start_deg + frac * 360.0, 0.92, 0.98);
+                let offset = (px - left).min(right - px);
+                let cov = (offset - inset + 0.5)
+                    .clamp(0.0, 1.0)
+                    .min((edge + 0.5).clamp(0.0, 1.0));
+                if cov >= 0.99 {
+                    self.pixels[row + x] = rgb | 0xFF00_0000;
+                } else if cov > 0.0 {
+                    self.pixels[row + x] =
+                        blend_px(self.pixels[row + x], rgb, (cov * 255.0).round() as u8);
+                }
+            }
+        }
+    }
+
     /// Diagonal hatched rounded fill for pre-tracking `Prior` quota spans.
     pub fn hatched_ink(&mut self, r: Rect, base: u32, stripe: u32) {
         self.fill_plane(r, base, 255);

@@ -270,9 +270,11 @@ impl Tone {
         if a >= 1. {
             return 0.;
         }
-        let x = (a / 0.25).min(1.);
+        // Exact Nyades Pulse adaptive neutral tone curve:
+        // zero tint at 0% opacity (pure optical blur), smooth ramp through 0..23%.
+        let x = (a / 0.23).min(1.);
         let range = x * x * (3. - 2. * x);
-        range * if dark { -0.66 } else { 0.50 }
+        range * if dark { -0.717 } else { 0.552 }
     }
 }
 

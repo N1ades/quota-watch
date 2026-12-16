@@ -44,8 +44,8 @@ impl Default for Theme {
         Self {
             index: 0,
             hue_shift: 0,
-            background_opacity: 22,
-            background_blur: 68,
+            background_opacity: 9,
+            background_blur: 69,
             reduce_motion: false,
             reduce_transparency: false,
             custom: PRESETS[0],
@@ -179,6 +179,65 @@ pub fn is_dark(rgb: u32) -> bool {
     let g = f32::from(((rgb >> 8) & 0xFF) as u8);
     let b = f32::from((rgb & 0xFF) as u8);
     (0.2126 * r + 0.7152 * g + 0.0722 * b) < 128.0
+}
+
+pub fn rgb_to_hsv(rgb: u32) -> (f32, f32, f32) {
+    let r = f32::from(((rgb >> 16) & 0xFF) as u8) / 255.0;
+    let g = f32::from(((rgb >> 8) & 0xFF) as u8) / 255.0;
+    let b = f32::from((rgb & 0xFF) as u8) / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let h = if d < 1e-5 {
+        0.0
+    } else if (max - r).abs() < 1e-5 {
+        60.0 * (((g - b) / d).rem_euclid(6.0))
+    } else if (max - g).abs() < 1e-5 {
+        60.0 * (((b - r) / d) + 2.0)
+    } else {
+        60.0 * (((r - g) / d) + 4.0)
+    };
+    let s = if max < 1e-5 { 0.0 } else { d / max };
+    (h.rem_euclid(360.0), s.clamp(0.0, 1.0), max.clamp(0.0, 1.0))
+}
+
+pub fn hsv_to_rgb(h_deg: f32, s: f32, v: f32) -> u32 {
+    let h = h_deg.rem_euclid(360.0);
+    let s = s.clamp(0.0, 1.0);
+    let v = v.clamp(0.0, 1.0);
+    let c = v * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = v - c;
+    let (r1, g1, b1) = match (h / 60.0).floor() as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let r = ((r1 + m) * 255.0).round().clamp(0.0, 255.0) as u32;
+    let g = ((g1 + m) * 255.0).round().clamp(0.0, 255.0) as u32;
+    let b = ((b1 + m) * 255.0).round().clamp(0.0, 255.0) as u32;
+    (r << 16) | (g << 8) | b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hsv_round_trips_colors_cleanly() {
+        for rgb in [0x78_b7ff, 0xff_9ac4, 0x06_63cd, 0x18_181c, 0x00_0000, 0xff_ffff, 0x5e_ead4] {
+            let (h, s, v) = rgb_to_hsv(rgb);
+            let back = hsv_to_rgb(h, s, v);
+            for shift in [16, 8, 0] {
+                let a = ((rgb >> shift) & 0xFF) as i32;
+                let b = ((back >> shift) & 0xFF) as i32;
+                assert!((a - b).abs() <= 1, "rgb={rgb:06x} back={back:06x}");
+            }
+        }
+    }
 }
 
 pub fn blend(a: u32, b: u32, t: f32) -> u32 {

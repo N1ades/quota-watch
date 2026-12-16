@@ -149,7 +149,11 @@ impl Paint {
         } else {
             theme::blend(panel, bg, 0.45)
         };
-        let muted = theme::blend(fg, panel, if dark { 0.34 } else { 0.42 });
+        let muted = if !solid && dark {
+            theme::blend(fg, panel, 0.24)
+        } else {
+            theme::blend(fg, panel, if dark { 0.34 } else { 0.38 })
+        };
         let line = theme::blend(panel, fg, if dark { 0.14 } else { 0.12 });
         let edge = theme::blend(panel, fg, if dark { 0.28 } else { 0.24 });
         // Semantic colors are never hue-shifted (Nyades Pulse & Apple HIG rule).
@@ -202,6 +206,7 @@ pub struct UiState {
     pub active_edit: Option<ActiveEdit>,
     pub drag_slider: Option<&'static str>,
     pub color_slot: usize,
+    pub picker_hsv: Option<(usize, f32, f32, f32)>,
     pub appearance_undo: Option<Theme>,
     pub notice: String,
     pub notice_until: Option<Instant>,
@@ -245,6 +250,7 @@ impl UiState {
             active_edit: None,
             drag_slider: None,
             color_slot: 3,
+            picker_hsv: None,
             appearance_undo: None,
             notice: String::new(),
             notice_until: None,
@@ -324,6 +330,8 @@ impl UiState {
                     let slot = self.color_slot.min(3);
                     self.settings.theme.custom[slot] = val;
                     self.settings.theme.index = 6;
+                    let (h, s, v) = theme::rgb_to_hsv(val);
+                    self.picker_hsv = Some((slot, h, s, v));
                 }
             }
             EditField::BillPrice => {

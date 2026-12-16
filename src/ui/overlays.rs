@@ -1,4 +1,5 @@
-//! Liquid Glass modals: Appearance (Nyades Pulse 2-column material & color studio),
+//! Liquid Glass modals: Appearance (Nyades Pulse translucent 2-column material studio
+//! with visual 2D HSV color picker, rainbow hue spectrum, and curated quick swatches),
 //! Options (startup, polling, quick tools, quit), and Software Updates.
 
 use super::{
@@ -13,6 +14,18 @@ use crate::tracker::DashboardSnapshot;
 use crate::updater::{self, UpdateStatus};
 use std::time::Duration;
 
+/// Curated one-click swatches for `BG` / `Panel` slots (dark glass to porcelain light).
+const SURFACE_SWATCHES: [u32; 12] = [
+    0x08_080a, 0x18_181c, 0x0b_1724, 0x14_283b, 0x14_0e21, 0x21_1018,
+    0x0d_1c16, 0x1f_1b18, 0x2c_2c34, 0xee_f2f7, 0xfa_fafd, 0xff_ffff,
+];
+
+/// Curated one-click swatches for `Text` / `Accent` slots (high-clarity accents & inks).
+const INK_SWATCHES: [u32; 12] = [
+    0x78_b7ff, 0x06_63cd, 0x5e_ead4, 0x89_dbac, 0xb8_9aff, 0xff_9ac4,
+    0xff_9f5a, 0xfb_bf24, 0xf8_7171, 0xff_ffff, 0xd8_dce6, 0x18_1920,
+];
+
 pub fn draw(
     cv: &mut Canvas,
     p: Paint,
@@ -22,37 +35,39 @@ pub fn draw(
     lh: f32,
     inp: InputState,
 ) -> UiAction {
-    // Translucent backdrop scrim
-    cv.fill_ink(
-        Rect::new(0.0, 0.0, lw, lh),
-        0x000000,
-        if p.dark { 155 } else { 90 },
-    );
-
     let (mw, mh) = match ui.overlay {
-        Overlay::Appearance => (780.0, 526.0),
+        Overlay::Appearance => (796.0, 560.0),
         Overlay::Options => (496.0, 444.0),
         Overlay::Updates => (496.0, 344.0),
         Overlay::None => return UiAction::None,
     };
     let modal = Rect::new((lw - mw) * 0.5, (lh - mh) * 0.5, mw, mh);
 
-    // Click outside modal dismisses cleanly
-    if inp.clicked && !modal.contains(inp.mx, inp.my) {
+    // Click outside modal dismisses cleanly (never dismiss while dragging a color/slider).
+    if inp.clicked && ui.drag_slider.is_none() && !modal.contains(inp.mx, inp.my) {
         ui.commit_edit();
         ui.overlay = Overlay::None;
         ui.focus_idx = None;
         return UiAction::None;
     }
 
-    // Crisp elevated modal sheet (painted in ink layer so backdrop blur doesn't wash text)
+    // Exact Nyades Pulse translucent modal architecture:
+    // Clear underlying ink strictly inside `modal` (no opaque black full-window scrim!),
+    // then paint the modal container onto `surfaces` so Background Opacity & Blur preview live!
+    cv.cut_ink(modal, 18.0);
     let sheet_bg = if p.dark {
-        theme::blend(p.panel, p.bg, 0.22)
+        theme::blend(p.panel, p.bg, 0.18)
     } else {
         0xfd_fdff
     };
-    cv.rounded_ink(modal, 18.0, sheet_bg, 248);
-    cv.ring_alpha(modal, 18.0, 1.2, p.edge, 230);
+    cv.rounded(modal, 18.0, sheet_bg, 255);
+    cv.ring_alpha(
+        modal,
+        18.0,
+        1.15,
+        p.edge,
+        if p.solid { 255 } else { 215 },
+    );
 
     match ui.overlay {
         Overlay::Appearance => draw_appearance(cv, p, ui, modal, inp),
@@ -74,7 +89,7 @@ fn draw_modal_header(
         Font::Semibold,
         18.0,
         modal.x + 22.0,
-        modal.y + 18.0,
+        modal.y + 16.0,
         p.fg,
         title,
     );
@@ -83,12 +98,12 @@ fn draw_modal_header(
             Font::Regular,
             12.0,
             modal.x + 22.0,
-            modal.y + 42.0,
+            modal.y + 40.0,
             p.muted,
             subtitle,
         );
     }
-    let close_r = Rect::new(modal.x + modal.w - 46.0, modal.y + 16.0, 30.0, 30.0);
+    let close_r = Rect::new(modal.x + modal.w - 46.0, modal.y + 14.0, 30.0, 30.0);
     cv.register(close_r);
     let hov = close_r.contains(inp.mx, inp.my);
     if hov {
@@ -99,7 +114,7 @@ fn draw_modal_header(
     cv.line(cx - 4.5, cy - 4.5, cx + 4.5, cy + 4.5, 1.5, p.fg);
     cv.line(cx + 4.5, cy - 4.5, cx - 4.5, cy + 4.5, 1.5, p.fg);
     cv.fill_ink(
-        Rect::new(modal.x + 22.0, modal.y + 66.0, modal.w - 44.0, 1.0),
+        Rect::new(modal.x + 22.0, modal.y + 62.0, modal.w - 44.0, 1.0),
         p.line,
         190,
     );
@@ -113,12 +128,16 @@ fn draw_appearance(
     modal: Rect,
     inp: InputState,
 ) -> UiAction {
+    let preset_name = NAMES
+        .get(usize::from(ui.settings.theme.index))
+        .copied()
+        .unwrap_or("Dark");
     if draw_modal_header(
         cv,
         p,
         modal,
-        "Appearance",
-        "Liquid Glass translucency, real Windows 11 backdrop blur, and color palette",
+        &format!("Appearance  ·  {preset_name}"),
+        "Windows 11 Liquid Glass translucency, HostBackdrop blur, and visual palette studio",
         inp,
     ) {
         ui.commit_edit();
@@ -127,19 +146,26 @@ fn draw_appearance(
     }
 
     let pad = 22.0;
-    let gap = 24.0;
+    let gap = 26.0;
     let col_w = (modal.w - pad * 2.0 - gap) * 0.5;
     let lx = modal.x + pad;
     let rx = lx + col_w + gap;
-    let top_y = modal.y + 80.0;
+    let top_y = modal.y + 74.0;
 
-    // ── Left Column: Presets + Custom 4-color RGB/Hex Studio ──
-    cv.text(Font::Semibold, 12.5, lx, top_y, p.muted, "THEME PRESET");
+    // Subtle column divider
+    cv.fill_ink(
+        Rect::new(lx + col_w + gap * 0.5, top_y, 1.0, modal.h - 146.0),
+        p.line,
+        140,
+    );
+
+    // ── Left Column: Theme Presets + Visual 2D HSV Color Picker ──
+    cv.text(Font::Semibold, 11.5, lx, top_y, p.muted, "THEME PRESET");
     let pw = (col_w - 16.0) / 3.0;
     for i in 0..6u8 {
         let row = (i / 3) as f32;
         let col = (i % 3) as f32;
-        let r = Rect::new(lx + col * (pw + 8.0), top_y + 22.0 + row * 38.0, pw, 32.0);
+        let r = Rect::new(lx + col * (pw + 8.0), top_y + 18.0 + row * 34.0, pw, 29.0);
         let active = ui.settings.theme.index == i;
         cv.register(r);
         let hov = r.contains(inp.mx, inp.my);
@@ -150,22 +176,28 @@ fn draw_appearance(
         } else {
             p.raised
         };
-        cv.rounded_ink(r, 9.0, fill, 255);
+        cv.rounded(r, 8.5, fill, 255);
         cv.ring_alpha(
             r,
-            9.0,
+            8.5,
             if active { 1.6 } else { 1.0 },
             if active { p.accent } else { p.line },
-            220,
+            if active { 255 } else { 170 },
         );
-        // Dual swatch preview (bg + accent)
+        // 4-color mini swatch strip (always in crisp ink)
         let pr = PRESETS[usize::from(i)];
-        cv.rounded_ink(Rect::new(r.x + 8.0, r.y + 9.0, 12.0, 14.0), 3.0, pr[0], 255);
-        cv.rounded_ink(Rect::new(r.x + 17.0, r.y + 9.0, 9.0, 14.0), 3.0, pr[3], 255);
+        for (si, &sw_col) in pr.iter().enumerate() {
+            cv.fill_ink(
+                Rect::new(r.x + 8.0 + si as f32 * 5.0, r.y + 8.0, 5.0, 13.0),
+                sw_col,
+                255,
+            );
+        }
+        cv.ring_alpha(Rect::new(r.x + 7.5, r.y + 7.5, 21.0, 14.0), 2.5, 0.8, p.edge, 210);
         cv.text_clip(
             if active { Font::Semibold } else { Font::Regular },
-            12.5,
-            Rect::new(r.x + 31.0, r.y, r.w - 35.0, r.h),
+            12.0,
+            Rect::new(r.x + 33.0, r.y, r.w - 37.0, r.h),
             p.fg,
             NAMES[usize::from(i)],
             false,
@@ -176,13 +208,13 @@ fn draw_appearance(
         }
     }
 
-    let custom_y = top_y + 102.0;
+    let custom_y = top_y + 90.0;
     let is_custom = ui.settings.theme.index == 6;
     if draw_btn(
         cv,
         p,
-        Rect::new(lx, custom_y, col_w * 0.48, 30.0),
-        "Custom palette",
+        Rect::new(lx, custom_y, col_w * 0.46, 28.0),
+        "Custom",
         is_custom,
         false,
         inp,
@@ -193,7 +225,7 @@ fn draw_appearance(
     if draw_btn(
         cv,
         p,
-        Rect::new(lx + col_w * 0.52, custom_y, col_w * 0.48, 30.0),
+        Rect::new(lx + col_w * 0.50, custom_y, col_w * 0.50, 28.0),
         "Copy preset → Custom",
         false,
         false,
@@ -202,32 +234,40 @@ fn draw_appearance(
         ui.appearance_undo = Some(ui.settings.theme);
         ui.settings.theme.custom = ui.settings.theme.original();
         ui.settings.theme.index = 6;
+        let slot = ui.color_slot.min(3);
+        let (h, s, v) = theme::rgb_to_hsv(ui.settings.theme.custom[slot]);
+        ui.picker_hsv = Some((slot, h, s, v));
     }
 
-    // 4 custom color slots
-    let slots_y = custom_y + 44.0;
-    cv.text(Font::Semibold, 12.0, lx, slots_y, p.muted, "CUSTOM COLORS");
+    // 4 custom role tabs: BG | Panel | Text | Accent
+    let slots_y = custom_y + 40.0;
     let slot_names = ["BG", "Panel", "Text", "Accent"];
     let sw = (col_w - 18.0) / 4.0;
     for (i, &name) in slot_names.iter().enumerate() {
-        let r = Rect::new(lx + i as f32 * (sw + 6.0), slots_y + 20.0, sw, 32.0);
+        let r = Rect::new(lx + i as f32 * (sw + 6.0), slots_y, sw, 30.0);
         cv.register(r);
         let hov = r.contains(inp.mx, inp.my);
         let sel = ui.color_slot == i;
-        cv.rounded_ink(r, 8.0, p.raised, 255);
+        let fill = if sel {
+            theme::blend(p.raised, p.accent, 0.22)
+        } else {
+            p.raised
+        };
+        cv.rounded(r, 8.0, fill, 255);
         cv.ring_alpha(
             r,
             8.0,
             if sel { 1.6 } else { 1.0 },
             if sel { p.accent } else { p.line },
-            220,
+            if sel { 255 } else { 170 },
         );
         let col = ui.settings.theme.custom[i];
-        cv.dot(r.x + 14.0, r.y + 16.0, 6.0, col);
+        cv.dot(r.x + 13.0, r.y + 15.0, 5.5, col);
+        cv.ring_alpha(Rect::new(r.x + 7.5, r.y + 9.5, 11.0, 11.0), 5.5, 0.9, p.edge, 210);
         cv.text_clip(
             if sel { Font::Semibold } else { Font::Regular },
             11.5,
-            Rect::new(r.x + 24.0, r.y, r.w - 26.0, r.h),
+            Rect::new(r.x + 23.0, r.y, r.w - 25.0, r.h),
             p.fg,
             name,
             false,
@@ -235,162 +275,301 @@ fn draw_appearance(
         if hov && inp.clicked {
             ui.commit_edit();
             ui.color_slot = i;
+            let (h, s, v) = theme::rgb_to_hsv(ui.settings.theme.custom[i]);
+            ui.picker_hsv = Some((i, h, s, v));
         }
     }
 
+    // Keep HSV state synced for the selected slot (preserving Hue when Sat/Val hit 0!)
     let slot = ui.color_slot.min(3);
     let cur_rgb = ui.settings.theme.custom[slot];
-    let hex_y = slots_y + 64.0;
-    cv.text(Font::Semibold, 12.0, lx, hex_y + 7.0, p.muted, "Hex");
-    let hex_str = format!("#{cur_rgb:06X}");
+    let (mut hue_deg, mut sat, mut val) = match ui.picker_hsv {
+        Some((s_idx, h, s, v)) if s_idx == slot => (h, s, v),
+        _ => {
+            let (h, s, v) = theme::rgb_to_hsv(cur_rgb);
+            ui.picker_hsv = Some((slot, h, s, v));
+            (h, s, v)
+        }
+    };
+
+    // ── 2D Saturation × Brightness Color Canvas ──
+    let sv_r = Rect::new(lx, slots_y + 38.0, col_w, 116.0);
+    cv.register(sv_r);
+    cv.hsv_square(sv_r, hue_deg, 10.0);
+    cv.ring_alpha(sv_r, 10.0, 1.0, p.edge, 210);
+
+    let mut color_picked = false;
+    if inp.pressed && sv_r.contains(inp.mx, inp.my) {
+        ui.commit_edit();
+        ui.appearance_undo = Some(ui.settings.theme);
+        ui.drag_slider = Some("hsv_sv");
+    }
+    if inp.down && ui.drag_slider == Some("hsv_sv") {
+        sat = ((inp.mx - sv_r.x) / sv_r.w.max(1.0)).clamp(0.0, 1.0);
+        val = (1.0 - (inp.my - sv_r.y) / sv_r.h.max(1.0)).clamp(0.0, 1.0);
+        color_picked = true;
+    }
+
+    // Tactile crosshair reticle on 2D SV square
+    let rx_dot = sv_r.x + sat * sv_r.w;
+    let ry_dot = sv_r.y + (1.0 - val) * sv_r.h;
+    let picked_preview = theme::hsv_to_rgb(hue_deg, sat, val);
+    cv.dot(rx_dot, ry_dot, 7.5, 0x00_0000);
+    cv.dot(rx_dot, ry_dot, 6.2, 0xff_ffff);
+    cv.dot(rx_dot, ry_dot, 4.2, picked_preview);
+
+    // ── Rainbow Hue Spectrum Bar ──
+    let hue_r = Rect::new(lx, sv_r.y + sv_r.h + 10.0, col_w, 18.0);
+    cv.register(hue_r);
+    cv.hue_bar(hue_r, 9.0, 0.0);
+    cv.ring_alpha(hue_r, 9.0, 0.9, p.edge, 190);
+    if inp.pressed && hue_r.contains(inp.mx, inp.my) {
+        ui.commit_edit();
+        ui.appearance_undo = Some(ui.settings.theme);
+        ui.drag_slider = Some("hsv_hue");
+    }
+    if inp.down && ui.drag_slider == Some("hsv_hue") {
+        hue_deg = (((inp.mx - hue_r.x) / hue_r.w.max(1.0)).clamp(0.0, 0.999) * 360.0)
+            .rem_euclid(360.0);
+        if sat < 0.05 && val < 0.05 {
+            sat = 0.7;
+            val = 0.9;
+        }
+        color_picked = true;
+    }
+    let hx = hue_r.x + (hue_deg / 360.0).clamp(0.0, 1.0) * hue_r.w;
+    let hy = hue_r.y + hue_r.h * 0.5;
+    cv.dot(hx, hy, 8.5, 0x00_0000);
+    cv.dot(hx, hy, 7.2, 0xff_ffff);
+    cv.dot(hx, hy, 4.6, theme::hsv_to_rgb(hue_deg, 1.0, 1.0));
+
+    if color_picked {
+        let next = theme::hsv_to_rgb(hue_deg, sat, val);
+        ui.picker_hsv = Some((slot, hue_deg, sat, val));
+        ui.settings.theme.custom[slot] = next;
+        ui.settings.theme.index = 6;
+    }
+
+    // ── 12 Role-Aware Quick-Pick Swatches ──
+    let sw_y = hue_r.y + hue_r.h + 12.0;
+    let swatches = if slot <= 1 {
+        &SURFACE_SWATCHES
+    } else {
+        &INK_SWATCHES
+    };
+    let step = col_w / 12.0;
+    for (i, &c) in swatches.iter().enumerate() {
+        let cx = lx + (i as f32 + 0.5) * step;
+        let cy = sw_y + 11.0;
+        let hit = Rect::new(cx - 11.5, cy - 11.5, 23.0, 23.0);
+        cv.register(hit);
+        let hov = hit.contains(inp.mx, inp.my);
+        let matched = ui.settings.theme.custom[slot] == c;
+        if matched || hov {
+            cv.ring(
+                Rect::new(cx - 10.5, cy - 10.5, 21.0, 21.0),
+                10.5,
+                if matched { 1.8 } else { 1.2 },
+                if matched { p.fg } else { p.muted },
+            );
+        }
+        cv.dot(cx, cy, 8.0, c);
+        cv.ring_alpha(Rect::new(cx - 8.0, cy - 8.0, 16.0, 16.0), 8.0, 0.8, p.edge, 170);
+        if hov && inp.clicked {
+            ui.commit_edit();
+            ui.appearance_undo = Some(ui.settings.theme);
+            ui.settings.theme.custom[slot] = c;
+            ui.settings.theme.index = 6;
+            let (nh, ns, nv) = theme::rgb_to_hsv(c);
+            ui.picker_hsv = Some((slot, nh, ns, nv));
+        }
+    }
+
+    // ── Hex Field + Live Swatch + Contrast Pill ──
+    let hex_y = sw_y + 32.0;
+    let live_rgb = ui.settings.theme.custom[slot];
+    let hex_str = format!("#{live_rgb:06X}");
     draw_input(
         ui,
         cv,
         p,
         EditField::CustomHex,
-        Rect::new(lx + 42.0, hex_y, 118.0, 30.0),
+        Rect::new(lx, hex_y, 118.0, 30.0),
         &hex_str,
         "#78B7FF",
         inp,
     );
-    cv.rounded_ink(Rect::new(lx + 170.0, hex_y + 2.0, 44.0, 26.0), 7.0, cur_rgb, 255);
-    cv.ring_alpha(Rect::new(lx + 170.0, hex_y + 2.0, 44.0, 26.0), 7.0, 1.0, p.edge, 200);
+    let sample_r = Rect::new(lx + 126.0, hex_y, col_w - 126.0, 30.0);
+    cv.rounded_ink(sample_r, 9.0, live_rgb, 255);
+    cv.ring_alpha(sample_r, 9.0, 1.0, p.edge, 210);
+    let role_full = ["Background", "Panel", "Text", "Accent"][slot];
+    let sample_label = if slot >= 2 {
+        let cr = theme::ratio(live_rgb, ui.settings.theme.custom[1]);
+        format!("{role_full} · {cr:.1}:1")
+    } else {
+        role_full.to_owned()
+    };
+    cv.text_clip(
+        Font::Semibold,
+        12.0,
+        sample_r,
+        theme::ink(live_rgb),
+        &sample_label,
+        true,
+    );
 
-    let mut r_ch = ((cur_rgb >> 16) & 255) as f32;
-    let mut g_ch = ((cur_rgb >> 8) & 255) as f32;
-    let mut b_ch = (cur_rgb & 255) as f32;
-    let mut rgb_changed = false;
-    rgb_changed |= draw_slider(
-        ui,
-        cv,
-        p,
-        "rgb_r",
-        Rect::new(lx, hex_y + 42.0, col_w, 34.0),
-        "Red",
-        &format!("{}", r_ch.round() as u32),
-        &mut r_ch,
-        0.0,
-        255.0,
-        inp,
-    );
-    rgb_changed |= draw_slider(
-        ui,
-        cv,
-        p,
-        "rgb_g",
-        Rect::new(lx, hex_y + 82.0, col_w, 34.0),
-        "Green",
-        &format!("{}", g_ch.round() as u32),
-        &mut g_ch,
-        0.0,
-        255.0,
-        inp,
-    );
-    rgb_changed |= draw_slider(
-        ui,
-        cv,
-        p,
-        "rgb_b",
-        Rect::new(lx, hex_y + 122.0, col_w, 34.0),
-        "Blue",
-        &format!("{}", b_ch.round() as u32),
-        &mut b_ch,
-        0.0,
-        255.0,
-        inp,
-    );
-    if rgb_changed {
-        let next = ((r_ch.round() as u32) << 16)
-            | ((g_ch.round() as u32) << 8)
-            | (b_ch.round() as u32);
-        ui.settings.theme.custom[slot] = next;
-        ui.settings.theme.index = 6;
-    }
-
-    // ── Right Column: Liquid Glass Material, Scale & Accessibility ──
+    // ── Right Column: Nyades Pulse Hue Shift, Glass Opacity & Blur, Scale, Accessibility ──
+    let mut ry = top_y;
+    let shift = ui.settings.theme.hue_shift;
+    cv.text(Font::Semibold, 12.5, rx, ry + 3.0, p.muted, "Accent hue");
+    let shift_txt = if shift == 0 {
+        "0°".to_owned()
+    } else {
+        format!("{shift:+}°")
+    };
     cv.text(
         Font::Semibold,
         12.5,
-        rx,
-        top_y,
-        p.muted,
-        "MATERIAL & ACCESSIBILITY",
+        rx + 84.0,
+        ry + 3.0,
+        theme::blend(p.accent, p.fg, 0.25),
+        &shift_txt,
     );
+    if draw_btn(
+        cv,
+        p,
+        Rect::new(rx + col_w - 80.0, ry - 2.0, 80.0, 26.0),
+        "Reset hue",
+        false,
+        false,
+        inp,
+    ) {
+        ui.settings.theme.hue_shift = 0;
+    }
+    ry += 30.0;
 
-    let mut ry = top_y + 24.0;
-    let mut hue = f32::from(ui.settings.theme.hue_shift);
-    let hue_txt = if ui.settings.theme.hue_shift == 0 {
-        "0°".to_owned()
+    // Full rainbow Accent Hue Shift rail (matching Nyades Pulse)
+    let shift_r = Rect::new(rx, ry, col_w, 24.0);
+    cv.register(shift_r);
+    let bar_r = Rect::new(rx, ry + 7.0, col_w, 10.0);
+    let base_acc = ui.settings.theme.original()[3];
+    let (base_h, _, _) = theme::rgb_to_hsv(if base_acc == 0 || base_acc == 0xffffff {
+        0x6d_dbd9
     } else {
-        format!("{:+}°", ui.settings.theme.hue_shift)
-    };
-    if draw_slider(
-        ui,
-        cv,
-        p,
-        "hue_shift",
-        Rect::new(rx, ry, col_w, 38.0),
-        "Accent hue shift",
-        &hue_txt,
-        &mut hue,
-        -180.0,
-        180.0,
-        inp,
-    ) {
-        ui.settings.theme.hue_shift = hue.round().clamp(-180.0, 180.0) as i16;
+        base_acc
+    });
+    cv.hue_bar(bar_r, 5.0, base_h - 180.0);
+    let sx = bar_r.x + ((f32::from(shift) + 180.0) / 360.0).clamp(0.0, 1.0) * bar_r.w;
+    let sy = bar_r.y + bar_r.h * 0.5;
+    cv.dot(sx, sy, 8.0, p.fg);
+    cv.dot(sx, sy, 5.5, p.accent);
+    if inp.pressed && shift_r.contains(inp.mx, inp.my) {
+        ui.drag_slider = Some("hue_shift");
     }
-    ry += 48.0;
-
-    let mut opacity = f32::from(ui.settings.theme.background_opacity);
-    let op_txt = format!("{}%", ui.settings.theme.background_opacity);
-    if draw_slider(
-        ui,
-        cv,
-        p,
-        "bg_opacity",
-        Rect::new(rx, ry, col_w, 38.0),
-        "Background opacity",
-        &op_txt,
-        &mut opacity,
-        0.0,
-        100.0,
-        inp,
-    ) {
-        ui.settings.theme.background_opacity = opacity.round().clamp(0.0, 100.0) as u8;
+    if inp.down && ui.drag_slider == Some("hue_shift") {
+        let frac = ((inp.mx - bar_r.x) / bar_r.w.max(1.0)).clamp(0.0, 1.0);
+        ui.settings.theme.hue_shift = (frac * 360.0 - 180.0).round().clamp(-180.0, 180.0) as i16;
     }
-    ry += 48.0;
+    ry += 34.0;
 
-    let mut blur = f32::from(ui.settings.theme.background_blur);
-    let blur_txt = format!("{}%", ui.settings.theme.background_blur);
-    if draw_slider(
-        ui,
-        cv,
-        p,
-        "bg_blur",
-        Rect::new(rx, ry, col_w, 38.0),
-        "Background blur",
-        &blur_txt,
-        &mut blur,
-        0.0,
-        100.0,
-        inp,
-    ) {
-        ui.settings.theme.background_blur = blur.round().clamp(0.0, 100.0) as u8;
+    cv.fill_ink(Rect::new(rx, ry, col_w, 1.0), p.line, 160);
+    ry += 12.0;
+    cv.text(Font::Semibold, 11.5, rx, ry, p.muted, "GLASS & EFFECTS");
+    ry += 20.0;
+
+    // Background opacity (0..100%) — pauses when Reduce transparency / OS solid is active
+    if p.solid {
+        cv.text(
+            Font::Semibold,
+            12.5,
+            rx,
+            ry + 8.0,
+            p.muted,
+            &format!(
+                "Background opacity · saved {}%",
+                ui.settings.theme.background_opacity
+            ),
+        );
+    } else {
+        let mut opacity = f32::from(ui.settings.theme.background_opacity);
+        let op_txt = format!("{}%", ui.settings.theme.background_opacity);
+        if draw_slider(
+            ui,
+            cv,
+            p,
+            "bg_opacity",
+            Rect::new(rx, ry, col_w, 38.0),
+            "Background opacity",
+            &op_txt,
+            &mut opacity,
+            0.0,
+            100.0,
+            inp,
+        ) {
+            ui.settings.theme.background_opacity = opacity.round().clamp(0.0, 100.0) as u8;
+        }
+    }
+    ry += 46.0;
+
+    // Background blur (0..100%) — pauses at 100% opacity or Reduce transparency (exact Nyades Pulse)
+    let blur_paused = p.solid || ui.settings.theme.background_opacity >= 100;
+    if blur_paused {
+        cv.text(Font::Semibold, 12.5, rx, ry + 8.0, p.muted, "Background blur");
+        cv.text_right(
+            Font::Semibold,
+            12.5,
+            rx + col_w,
+            ry + 8.0,
+            p.muted,
+            &format!("Paused ({}%)", ui.settings.theme.background_blur),
+        );
+    } else {
+        let mut blur = f32::from(ui.settings.theme.background_blur);
+        let blur_txt = format!("{}%", ui.settings.theme.background_blur);
+        if draw_slider(
+            ui,
+            cv,
+            p,
+            "bg_blur",
+            Rect::new(rx, ry, col_w, 38.0),
+            "Background blur",
+            &blur_txt,
+            &mut blur,
+            0.0,
+            100.0,
+            inp,
+        ) {
+            ui.settings.theme.background_blur = blur.round().clamp(0.0, 100.0) as u8;
+        }
     }
     ry += 42.0;
 
-    let blur_note = if p.solid {
-        "Backdrop blur paused (Reduce Transparency or opaque fallback active)."
-    } else if ui.settings.theme.background_opacity >= 99 {
-        "At 100% opacity, desktop blur is hidden behind solid surface."
+    // Honest Nyades Pulse dynamic blur/transparency hint
+    let blur_note = if cv.accessibility.high_contrast {
+        "Windows high contrast active. Glass effects are paused."
+    } else if cv.accessibility.solid {
+        "Transparency effects are turned off in Windows settings."
+    } else if p.solid && !ui.settings.theme.reduce_transparency {
+        "Desktop glass compositor unavailable. Preferences are saved."
+    } else if p.solid {
+        "Turn off Reduce transparency to adjust opacity and blur."
+    } else if ui.settings.theme.background_opacity >= 100 {
+        "Lower opacity below 100% to see HostBackdrop blur behind the window."
+    } else if ui.settings.theme.background_blur == 0 {
+        "Windows behind Quota Watch stay sharp (0% blur)."
+    } else if ui.settings.theme.background_opacity == 0 {
+        "Zero fill — only desktop HostBackdrop blur is active."
     } else {
-        "Live Windows 11 D2D HostBackdrop blur active behind glass."
+        "Blur softens windows behind Quota Watch, never text or gauges."
     };
     cv.text(Font::Regular, 11.0, rx, ry, p.muted, blur_note);
     ry += 24.0;
 
-    cv.text(Font::Semibold, 12.0, rx, ry, p.muted, "UI SCALE (CTRL + WHEEL)");
-    ry += 20.0;
+    cv.fill_ink(Rect::new(rx, ry, col_w, 1.0), p.line, 160);
+    ry += 12.0;
+
+    cv.text(Font::Semibold, 11.5, rx, ry, p.muted, "UI SCALE (CTRL + WHEEL)");
+    ry += 18.0;
     let labels = scale_stop_labels();
     let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
     let cur_sc = UI_SCALE_STOPS
@@ -401,7 +580,7 @@ fn draw_appearance(
     {
         ui.settings.ui_scale = UI_SCALE_STOPS[idx];
     }
-    ry += 44.0;
+    ry += 42.0;
 
     if draw_toggle(
         cv,
@@ -414,11 +593,16 @@ fn draw_appearance(
         ui.settings.theme.reduce_transparency = !ui.settings.theme.reduce_transparency;
     }
     ry += 38.0;
+    let motion_lbl = if cv.accessibility.still || cv.accessibility.high_contrast {
+        "Reduce motion · Windows"
+    } else {
+        "Reduce motion"
+    };
     if draw_toggle(
         cv,
         p,
         Rect::new(rx, ry, col_w, 30.0),
-        "Reduce motion",
+        motion_lbl,
         ui.settings.theme.reduce_motion,
         inp,
     ) {
@@ -426,7 +610,7 @@ fn draw_appearance(
     }
 
     // ── Modal Footer ──
-    let foot_y = modal.y + modal.h - 52.0;
+    let foot_y = modal.y + modal.h - 48.0;
     cv.fill_ink(
         Rect::new(modal.x + pad, foot_y - 12.0, modal.w - pad * 2.0, 1.0),
         p.line,
@@ -435,7 +619,7 @@ fn draw_appearance(
     if draw_btn(
         cv,
         p,
-        Rect::new(lx, foot_y, 128.0, 32.0),
+        Rect::new(lx, foot_y, 134.0, 32.0),
         "Reset appearance",
         false,
         false,
@@ -444,12 +628,14 @@ fn draw_appearance(
         ui.appearance_undo = Some(ui.settings.theme);
         ui.settings.theme = Theme::default();
         ui.settings.ui_scale = 100;
+        let (h, s, v) = theme::rgb_to_hsv(ui.settings.theme.custom[slot]);
+        ui.picker_hsv = Some((slot, h, s, v));
     }
     if ui.appearance_undo.is_some()
         && draw_btn(
             cv,
             p,
-            Rect::new(lx + 138.0, foot_y, 84.0, 32.0),
+            Rect::new(lx + 144.0, foot_y, 84.0, 32.0),
             "Undo",
             false,
             false,
@@ -458,6 +644,8 @@ fn draw_appearance(
         && let Some(prev) = ui.appearance_undo.take()
     {
         ui.settings.theme = prev;
+        let (h, s, v) = theme::rgb_to_hsv(ui.settings.theme.custom[slot]);
+        ui.picker_hsv = Some((slot, h, s, v));
     }
     if draw_btn(
         cv,
@@ -499,7 +687,7 @@ fn draw_options(
     let pad = 22.0;
     let x = modal.x + pad;
     let w = modal.w - pad * 2.0;
-    let mut y = modal.y + 82.0;
+    let mut y = modal.y + 80.0;
 
     let startup_lbl = match ui.startup {
         Startup::Checking => "Start with Windows (checking…)",
@@ -667,8 +855,8 @@ fn draw_updates(
     let pad = 22.0;
     let x = modal.x + pad;
     let w = modal.w - pad * 2.0;
-    let status_r = Rect::new(x, modal.y + 82.0, w, 118.0);
-    cv.rounded_ink(status_r, 12.0, p.raised, 255);
+    let status_r = Rect::new(x, modal.y + 80.0, w, 118.0);
+    cv.rounded(status_r, 12.0, p.raised, 255);
     cv.ring_alpha(status_r, 12.0, 1.0, p.line, 180);
 
     let (headline, detail, col) = match &snap.update {

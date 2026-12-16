@@ -1,6 +1,7 @@
 // Straight-alpha sRGB app rasters only. No desktop texture or capture.
 // HostBackdropBrush belongs to DWM; it provides real desktop blur beneath this surface.
-// Adapted from Nyades Pulse Liquid Glass optical shader.
+// Matches Nyades Pulse compose_glass.hlsl linear opacity semantics so Background Opacity
+// (0..100%) and adaptive host Tone never double-darken or block Windows 11 backdrop blur.
 Texture2D<float4> content:register(t0);
 Texture2D<float4> ink:register(t1);
 Texture2D<float4> fills:register(t2);
@@ -104,8 +105,10 @@ float4 frag(float4 pos:SV_Position):SV_Target {
     float opacity = saturate(state.x);
     bool solid = (options.y > 0.5) || (opacity >= 0.999);
 
-    // Combine base underlay with matte surface fills (cards, fields, chips).
+    // Exact Nyades Pulse base surface composition: matte cards/modals/controls live on `fills`,
+    // and the whole window surface is modulated directly by `opacity` (zero double-darkening floor).
     float3 color = lerp(base, fill.rgb, fill.a);
+
     float railW = chrome.x;
     float2 panelCenter = float2(railW * 0.5 - 10.0, logical.y * 0.5);
     float2 panelHalf = float2(railW * 0.5 + 10.0, logical.y * 0.5);
@@ -126,9 +129,9 @@ float4 frag(float4 pos:SV_Position):SV_Target {
     float pl = options.w > 1.0 ? -sd(pillQ, float2(options.w, 18.0), 18.0) : -100.0;
     float pill = aa(pl);
 
-    float3 dye = lerp(float3(0.965, 0.972, 0.99), float3(0.088, 0.095, 0.114), dark);
-    float3 active = lerp(dye, accent.rgb, lerp(0.16, 0.22, dark));
-    float3 toolDye = lerp(float3(0.95, 0.96, 0.985), float3(0.135, 0.145, 0.17), dark);
+    float3 dye = lerp(float3(0.955, 0.962, 0.985), float3(0.100, 0.106, 0.125), dark);
+    float3 active = lerp(dye, accent.rgb, lerp(0.18, 0.26, dark));
+    float3 toolDye = lerp(float3(0.945, 0.955, 0.980), float3(0.130, 0.138, 0.162), dark);
 
     float a;
     if (solid) {
@@ -138,19 +141,18 @@ float4 frag(float4 pos:SV_Position):SV_Target {
         a = 1.0;
     } else {
         float focus = lerp(0.45, 1.0, state.y);
-        // Workspace background transparency follows Background Opacity cleanly;
-        // surface cards add modest readable backing without hiding Windows desktop blur.
-        float paper = smoothstep(railW - 12.0, railW + 24.0, p.x);
-        float baseAlpha = lerp(0.16 + 0.50 * opacity, 0.12 + 0.88 * opacity, paper);
-        float cardBoost = fill.a * lerp(0.18, 0.88, opacity);
-        a = saturate(max(baseAlpha, cardBoost));
+        // Nyades Pulse pure linear opacity: 0% = zero-fill pure blur, 9% = silky frosted glass, 100% = solid.
+        // Matte fills (cards/modals) only gently step up when opacity > 0 so 0% stays truly crystal clear.
+        float cardStep = fill.a * lerp(0.0, 0.22, smoothstep(0.02, 0.35, opacity));
+        a = saturate(opacity + cardStep * (1.0 - opacity));
 
         float2 toward = float2(options.x, chrome.w) - p;
         float cursor = state.w * exp(-dot(toward, toward) / 8800.0);
         float2 axis = normalize(float2(-0.49, -0.87) + cursor * toward * 0.004);
+        float modalCover = fill.a;
 
-        // Floating glass sidebar rail (optical shoulder + specular rim + active selection)
-        if (d > -0.8 / frame.z) {
+        // Floating Liquid Glass sidebar rail (specular edge + gentle translucent tint scaled by opacity)
+        if (d > -0.8 / frame.z && modalCover < 0.5) {
             float key = dot(-g, axis);
             float slope = saturate(d / 15.0);
             float edge = 4.0 * slope * (1.0 - slope);
@@ -159,7 +161,7 @@ float4 frag(float4 pos:SV_Position):SV_Target {
             float glint = bell((d - 0.72) / 0.58);
             float rim = bell((d - 1.65) / 0.80);
             float3 env = lerp(float3(0.42, 0.48, 0.60), float3(0.022, 0.026, 0.036), dark);
-            env += focus * ((6.5 + 3.2 * cursor) * studio * glint + 0.28 * rim * studio + 0.10 * edge * cursor);
+            env += focus * ((5.8 + 3.0 * cursor) * studio * glint + 0.26 * rim * studio + 0.10 * edge * cursor);
             env += 0.032 * decode(accent.rgb) * edge;
 
             float2 gn = -outward(itemQ, float2(railW * 0.5 - 14.0, 17.0), 10.0);
@@ -169,50 +171,54 @@ float4 frag(float4 pos:SV_Position):SV_Target {
             float3 light = transmitRGB(p, depth, grad, overItem ? 7.0 : 15.0, env, base);
             float3 glass = encode(light);
             float inside = smoothstep(6.0, 22.0, d);
-            glass = lerp(glass, dye, lerp(0.42, 0.54, dark) * inside);
-            glass = lerp(glass, active, chosen * 0.84);
-            glass *= 1.0 - 0.06 * farSide * bell((d - 1.55) / 0.52);
-            glass += 0.04 * rim * max(key, 0.0);
-            color = lerp(color, glass, panel * (1.0 - fill.a * 0.85));
-            float density = lerp(0.32, 0.44, dark) + 0.54 * opacity;
-            float cov = saturate(density - 0.08 * bell((d - 1.8) / 1.5));
-            cov = lerp(cov, 0.94, glint * studio);
-            cov = lerp(cov, max(cov, 0.84), chosen * 0.85);
+            glass = lerp(glass, dye, lerp(0.32, 0.44, dark) * inside);
+            glass = lerp(glass, active, chosen * 0.86);
+            glass += 0.045 * rim * max(key, 0.0);
+            color = lerp(color, glass, panel);
+
+            // Body follows opacity cleanly (0% opacity -> clear glass with crisp specular rim + active pill)
+            float railBody = saturate(opacity * 1.15 + smoothstep(0.02, 0.25, opacity) * lerp(0.10, 0.16, dark));
+            float rimAlpha = saturate(glint * studio * 0.62 + rim * studio * 0.14);
+            float activeAlpha = chosen * lerp(0.24, 0.72, smoothstep(0.0, 0.35, opacity));
+            float cov = max(max(railBody, rimAlpha), activeAlpha);
             a = lerp(a, max(cov, a), panel);
         }
 
-        // Cast shadow beside sidebar
+        // Subtle cast shadow beside sidebar
         float shadow = sd(panelQ - float2(1.8, 3.2), panelHalf, 20.0);
-        float shade = (1.0 - panel) * (0.09 * exp(-abs(shadow) * 0.34) + 0.07 * exp(-abs(shadow) * 0.085));
+        float shade = (1.0 - panel) * (1.0 - modalCover) * smoothstep(0.0, 0.15, opacity + 0.06)
+            * (0.07 * exp(-abs(shadow) * 0.34) + 0.05 * exp(-abs(shadow) * 0.09));
 
         // Top-right Liquid Glass toolbar capsule (Options | Appearance)
-        if (tl > -20.0) {
+        if (tl > -20.0 && modalCover < 0.5) {
             float2 gtool = -outward(toolsQ, float2(chrome.z, 18.0), 18.0);
             float k = dot(-gtool, axis);
             float lamp = max(k, 0.0) + 0.42 * max(-k, 0.0);
             float3 e = lerp(float3(0.68, 0.72, 0.80), float3(0.06, 0.07, 0.09), dark)
-                + focus * lamp * (4.8 * bell((tl - 0.65) / 0.58) + 0.42 * bell((tl - 2.8) / 1.9));
+                + focus * lamp * (4.4 * bell((tl - 0.65) / 0.58) + 0.38 * bell((tl - 2.8) / 1.9));
             float3 tool = encode(transmitRGB(p, tl, gtool, 13.0, e, base));
-            tool = lerp(tool, toolDye, lerp(0.28, 0.38, dark));
-            color = lerp(color, tool, tools * (1.0 - fill.a * 0.8));
-            float at = lerp(0.42, 0.62 + 0.25 * opacity, smoothstep(0.0, 3.0, tl));
-            a = lerp(a, max(at, a), tools);
-            shade += (1.0 - tools) * (0.07 * exp(-abs(tl) * 0.60) + 0.055 * exp(-abs(tl) * 0.14));
+            tool = lerp(tool, toolDye, lerp(0.24, 0.34, dark));
+            color = lerp(color, tool, tools);
+            float capBody = saturate(opacity * 1.12 + smoothstep(0.02, 0.25, opacity) * 0.16);
+            float capRim = saturate(bell((tl - 0.65) / 0.58) * lamp * 0.55);
+            a = lerp(a, max(max(capBody, capRim), a), tools);
+            shade += (1.0 - tools) * (0.05 * exp(-abs(tl) * 0.60));
         }
 
         // Optional status capsule left of toolbar
-        if (options.w > 1.0 && pl > -18.0) {
+        if (options.w > 1.0 && pl > -18.0 && modalCover < 0.5) {
             float2 gpill = -outward(pillQ, float2(options.w, 18.0), 18.0);
             float k = dot(-gpill, axis);
             float lamp = max(k, 0.0) + 0.40 * max(-k, 0.0);
             float3 e = lerp(float3(0.65, 0.70, 0.78), float3(0.055, 0.065, 0.085), dark)
-                + focus * lamp * (4.2 * bell((pl - 0.65) / 0.58) + 0.36 * bell((pl - 2.6) / 1.8));
+                + focus * lamp * (4.0 * bell((pl - 0.65) / 0.58) + 0.34 * bell((pl - 2.6) / 1.8));
             float3 pcol = encode(transmitRGB(p, pl, gpill, 12.0, e, base));
-            pcol = lerp(pcol, toolDye, lerp(0.26, 0.36, dark));
-            color = lerp(color, pcol, pill * (1.0 - fill.a * 0.8));
-            float ap = lerp(0.38, 0.58 + 0.25 * opacity, smoothstep(0.0, 3.0, pl));
-            a = lerp(a, max(ap, a), pill);
-            shade += (1.0 - pill) * (0.06 * exp(-abs(pl) * 0.60));
+            pcol = lerp(pcol, toolDye, lerp(0.22, 0.32, dark));
+            color = lerp(color, pcol, pill);
+            float capBody = saturate(opacity * 1.10 + smoothstep(0.02, 0.25, opacity) * 0.14);
+            float capRim = saturate(bell((pl - 0.65) / 0.58) * lamp * 0.50);
+            a = lerp(a, max(max(capBody, capRim), a), pill);
+            shade += (1.0 - pill) * (0.045 * exp(-abs(pl) * 0.60));
         }
 
         // Interactive Liquid Glass magnifying inspection loupe over charts
@@ -228,9 +234,9 @@ float4 frag(float4 pos:SV_Position):SV_Target {
                     * (5.2 * bell((depth - 0.80) / 0.70) + 0.72 * bell((depth - 4.5) / 2.4));
                 float3 glass = encode(transmitRGB(p, depth, inward, min(14.0, 0.75 * loupe.z), env, base));
                 color = lerp(color, glass, mask);
-                a = lerp(a, 0.96, mask);
+                a = lerp(a, 0.94, mask);
             }
-            shade += 0.18 * exp(-abs(length(v - float2(0.3, 2.0)) - loupe.z) * 0.34) * (1.0 - mask);
+            shade += 0.16 * exp(-abs(length(v - float2(0.3, 2.0)) - loupe.z) * 0.34) * (1.0 - mask);
         }
 
         float shadowAlpha = saturate(a + shade * (1.0 - a));
@@ -238,7 +244,7 @@ float4 frag(float4 pos:SV_Position):SV_Target {
         a = shadowAlpha;
     }
 
-    // Composite crisp foreground ink on top in premultiplied DXGI space.
+    // Composite crisp foreground ink on top in premultiplied DXGI space (exact compose_glass rule).
     float outA = a * (1.0 - letters.a) + letters.a;
     float3 outRgb = saturate(color) * a * (1.0 - letters.a) + letters.rgb * letters.a;
     return float4(outRgb, outA);

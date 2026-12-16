@@ -274,7 +274,8 @@ pub fn draw(
     for (i, lbl) in [(0, "500k"), (1, "250k"), (2, "0k")] {
         let y = plot.y + (i as f32 * 0.5) * plot.h;
         cv.fill_ink(Rect::new(plot.x, y, plot.w, 1.0), p.fg, 22);
-        cv.text_right(Font::Mono, 10.5, plot.x + plot.w - 2.0, y - 13.0, p.muted, lbl);
+        let label_y = if i == 0 { y + 3.0 } else { y - 13.0 };
+        cv.text_right(Font::Mono, 10.5, plot.x + plot.w - 2.0, label_y, p.muted, lbl);
     }
     let guide_y = plot.y + (1.0 - 200_000.0 / 500_000.0) * plot.h;
     cv.polyline(
