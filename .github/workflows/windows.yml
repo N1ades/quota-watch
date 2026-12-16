@@ -1,0 +1,159 @@
+name: Windows x64
+
+on:
+  push:
+    branches: [master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+
+jobs:
+  server-test:
+    name: Sync Relay Server (Rust)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Test Rust E2E relay server
+        run: cargo test --manifest-path server/Cargo.toml --locked --release
+
+  build:
+    name: Windows x64 Desktop
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Verify stable tag matches master and Cargo version
+        if: github.ref_type == 'tag'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git merge-base --is-ancestor HEAD origin/master
+          if ($LASTEXITCODE -ne 0) { throw 'Release tag must point to a commit on master.' }
+          $meta = cargo metadata --locked --format-version 1 --filter-platform x86_64-pc-windows-msvc | ConvertFrom-Json
+          if ($LASTEXITCODE) { throw 'Cannot read Cargo metadata.' }
+          $ver = ($meta.packages | Where-Object id -EQ $meta.resolve.root).version
+          $expected = "v$ver"
+          if ($env:GITHUB_REF_NAME -cne $expected) {
+            throw "Tag $($env:GITHUB_REF_NAME) must match Cargo version $expected."
+          }
+
+      - name: Run unit, UI, billing, sync, and updater tests
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustc --version
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Build and package verified Windows x64 distribution
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=workspace --remap-path-prefix=$env:GITHUB_WORKSPACE=quota-watch"
+          cargo build --locked --release --bin quota-watch
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./scripts/package-windows.ps1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Quota-Watch-Windows-x64
+          path: |
+            dist/Quota-Watch-Windows-x64.exe
+            dist/Quota-Watch-Windows-x64.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish GitHub Release
+    if: github.ref_type == 'tag' && github.repository == 'N1ades/quota-watch'
+    needs: [build, server-test]
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    concurrency:
+      group: quota-watch-stable-releases
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: Quota-Watch-Windows-x64
+          path: dist
+
+      - name: Verify artifact hashes and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          $ver = $tag.TrimStart('v')
+          $exe = 'dist/Quota-Watch-Windows-x64.exe'
+          $zip = 'dist/Quota-Watch-Windows-x64.zip'
+          $sums = 'dist/SHA256SUMS.txt'
+
+          $expected = @{}
+          foreach ($line in (Get-Content -LiteralPath $sums)) {
+            $hash, $name = $line -split '  ', 2
+            $expected[$name] = $hash.ToLowerInvariant()
+          }
+          foreach ($file in @($exe, $zip)) {
+            $leaf = Split-Path -Leaf $file
+            $actual = (Get-FileHash -LiteralPath $file).Hash.ToLowerInvariant()
+            if ($expected[$leaf] -ne $actual) {
+              throw "SHA-256 mismatch for $leaf"
+            }
+          }
+
+          $published = gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --paginate --jq '.[].tag_name'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ($published -contains $tag) {
+            Write-Output "$tag already exists. Published assets stay unchanged."
+            exit 0
+          }
+
+          $options = @('--title', "Quota Watch $ver")
+          if ($ver.Contains('-')) { $options += '--prerelease' }
+          $notes = "docs/releases/$tag.md"
+          if (Test-Path -LiteralPath $notes) {
+            $options += @('--notes-file', $notes)
+          } else {
+            $options += '--generate-notes'
+          }
+          gh release create $tag $exe $zip $sums --target $env:GITHUB_SHA @options
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+          $digests = gh api "repos/$env:GITHUB_REPOSITORY/releases/tags/$tag" --jq '.assets[].digest'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($leaf in @('Quota-Watch-Windows-x64.exe', 'Quota-Watch-Windows-x64.zip')) {
+            if ($digests -notcontains "sha256:$($expected[$leaf])") {
+              throw "Published GitHub digest mismatch for $leaf"
+            }
+          }

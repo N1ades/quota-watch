@@ -1,0 +1,26 @@
+services:
+  quota-watch-sync:
+    build: .
+    image: quota-watch-sync:local
+    container_name: quota-watch-sync
+    restart: unless-stopped
+    volumes:
+      - ./data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=8m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 64m
+    cpus: 0.5
+    pids_limit: 64
+    networks: [npm]
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+networks:
+  npm:
+    external: true

@@ -1,0 +1,16 @@
+/target/
+/server/target/
+/dist/
+*.pdb
+*.tmp
+*.log
+*.bak
+.DS_Store
+Thumbs.db
+history.tsv
+weekly_cycles.tsv
+settings.ini
+billing.ini
+sync.ini
+last-error.txt
+last-probe.txt
