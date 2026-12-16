@@ -9,10 +9,9 @@
 //!   sits locked immediately **below** Quota Watch in Z-order and displays a raw unblurred
 //!   `HostBackdropBrush`.
 //! - `Windows.Graphics.Capture` (`CreateForWindow` with `IsBorderRequired(false)` and
-//!   `IsCursorCaptureEnabled(false)`) captures that helper lens directly into a zero-copy GPU
-//!   `ID3D11Texture2D` on the shared `ID3D11Device` — giving our `MasterKPG/rust-glass` shader the
-//!   exact real Windows 11 pixels strictly behind Quota Watch (across all monitors, even straddling
-//!   monitor boundaries, with zero yellow capture border and zero self-feedback loop).
+//!   `IsCursorCaptureEnabled(false)`) is started lazily **after** `lens_hwnd` is shown beneath the
+//!   visible host window (since Windows rejects `CreateForWindow` on hidden `HWND`s), and stopped
+//!   cleanly on minimize/hide so idle GPU usage stays 0%.
 
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
@@ -131,7 +130,6 @@ unsafe extern "system" {
 }
 
 unsafe extern "system" fn lens_wnd_proc(h: H, msg: u32, w: usize, l: isize) -> isize {
-    // Pass all mouse hit-tests straight through (belt-and-suspenders alongside WS_EX_TRANSPARENT)
     if msg == 0x0084 {
         return -1; // HTTRANSPARENT
     }
@@ -164,6 +162,64 @@ fn make_vram_tex(dev: &ID3D11Device, w: u32, h: u32) -> Result<ID3D11Texture2D> 
     tex.ok_or_else(|| Error::from_hresult(E_FAIL))
 }
 
+struct WgcSession {
+    pool: Direct3D11CaptureFramePool,
+    session: GraphicsCaptureSession,
+    pool_size: (u32, u32),
+}
+
+impl WgcSession {
+    fn start(lens_hwnd: H, rt_dev: &IDirect3DDevice, w: i32, h: i32) -> Result<Self> {
+        let interop =
+            windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+        let item: GraphicsCaptureItem =
+            unsafe { interop.CreateForWindow(HWND(lens_hwnd as *mut _))? };
+        let pool_sz = SizeInt32 {
+            Width: w.max(1),
+            Height: h.max(1),
+        };
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+            rt_dev,
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            2,
+            pool_sz,
+        )?;
+        let session = pool.CreateCaptureSession(&item)?;
+        // Require borderless capture so older Windows 10 builds never flash a yellow capture frame.
+        session.SetIsBorderRequired(false)?;
+        let _ = session.SetIsCursorCaptureEnabled(false);
+        session.StartCapture()?;
+        Ok(Self {
+            pool,
+            session,
+            pool_size: (pool_sz.Width as u32, pool_sz.Height as u32),
+        })
+    }
+
+    fn recreate_if_resized(&mut self, rt_dev: &IDirect3DDevice, w: i32, h: i32) {
+        let sz = (w.max(1) as u32, h.max(1) as u32);
+        if self.pool_size != sz {
+            let _ = self.pool.Recreate(
+                rt_dev,
+                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                2,
+                SizeInt32 {
+                    Width: sz.0 as i32,
+                    Height: sz.1 as i32,
+                },
+            );
+            self.pool_size = sz;
+        }
+    }
+}
+
+impl Drop for WgcSession {
+    fn drop(&mut self) {
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
+    }
+}
+
 pub struct DesktopCapture {
     host_hwnd: H,
     lens_hwnd: H,
@@ -171,23 +227,23 @@ pub struct DesktopCapture {
     rt_dev: IDirect3DDevice,
     _target: DesktopWindowTarget,
     vis: SpriteVisual,
-    pool: Direct3D11CaptureFramePool,
-    session: GraphicsCaptureSession,
+    wgc: Option<WgcSession>,
     /// Cropped VRAM texture matching the Quota Watch window `(w, h)`.
     pub crop_tex: ID3D11Texture2D,
     pub crop_srv: Option<ID3D11ShaderResourceView>,
     crop_size: (u32, u32),
-    pool_size: (u32, u32),
     last_rect: ScreenRect,
     lens_shown: bool,
     has_frame: bool,
     nudge_flip: bool,
     last_nudge: Instant,
+    last_start_attempt: Instant,
 }
 
 impl DesktopCapture {
-    /// Creates an invisible `HostBackdropBrush` helper lens locked beneath `host_hwnd`
-    /// and starts a borderless, cursorless `Windows.Graphics.Capture` session on it.
+    /// Creates an invisible `HostBackdropBrush` helper lens ready to lock beneath `host_hwnd`.
+    /// The `Windows.Graphics.Capture` session starts lazily once `host_hwnd` is visible on screen
+    /// because Windows requires a visible `HWND` for `IGraphicsCaptureItemInterop::CreateForWindow`.
     pub fn new(
         host_hwnd: H,
         composer: &Compositor,
@@ -287,32 +343,13 @@ impl DesktopCapture {
             let insp = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? };
             let rt_dev: IDirect3DDevice = insp.cast()?;
 
-            let interop =
-                windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-            let item: GraphicsCaptureItem =
-                unsafe { interop.CreateForWindow(HWND(lens_hwnd as *mut _))? };
-            let pool_sz = SizeInt32 {
-                Width: init_rect.width().max(1),
-                Height: init_rect.height().max(1),
-            };
-            let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-                &rt_dev,
-                DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                2,
-                pool_sz,
-            )?;
-            let session = pool.CreateCaptureSession(&item)?;
-            // Require borderless capture so older Windows 10 builds never flash a yellow capture frame.
-            session.SetIsBorderRequired(false)?;
-            let _ = session.SetIsCursorCaptureEnabled(false);
-            session.StartCapture()?;
-
             let crop_tex = make_vram_tex(dev, w, h)?;
             let mut crop_srv = None;
             unsafe {
                 dev.CreateShaderResourceView(&crop_tex, None, Some(&raw mut crop_srv))?;
             }
 
+            let past = Instant::now() - Duration::from_secs(1);
             Ok(Self {
                 host_hwnd,
                 lens_hwnd,
@@ -320,17 +357,16 @@ impl DesktopCapture {
                 rt_dev,
                 _target: target,
                 vis,
-                pool,
-                session,
+                wgc: None,
                 crop_tex,
                 crop_srv,
                 crop_size: (w, h),
-                pool_size: (pool_sz.Width as u32, pool_sz.Height as u32),
                 last_rect: ScreenRect::default(),
                 lens_shown: false,
                 has_frame: false,
                 nudge_flip: false,
-                last_nudge: Instant::now() - Duration::from_secs(1),
+                last_nudge: past,
+                last_start_attempt: past,
             })
         })();
 
@@ -365,8 +401,9 @@ impl DesktopCapture {
         Ok(())
     }
 
-    /// Hides the helper lens when live refraction is disabled, opaque, or minimized (0% idle GPU).
+    /// Stops WGC and hides the helper lens when live refraction is disabled, opaque, or minimized.
     pub fn deactivate(&mut self) {
+        self.wgc = None;
         if self.lens_shown {
             unsafe {
                 let _ = ShowWindow(self.lens_hwnd, SW_HIDE);
@@ -376,18 +413,13 @@ impl DesktopCapture {
         self.has_frame = false;
     }
 
-    /// Keeps the helper lens locked pixel-for-pixel immediately beneath `host_hwnd` in Z-order.
-    /// Safe to invoke synchronously from `WM_WINDOWPOSCHANGED` during live OS dragging.
+    /// Keeps the helper lens locked pixel-for-pixel immediately beneath `host_hwnd` in Z-order
+    /// and lazily starts the borderless WGC session once the lens is visible on screen.
     pub fn sync_with_host(&mut self, active: bool, force_nudge: bool) -> bool {
         let host_ok = active
             && unsafe { IsWindowVisible(self.host_hwnd) != 0 && IsIconic(self.host_hwnd) == 0 };
         if !host_ok {
-            if self.lens_shown {
-                unsafe {
-                    let _ = ShowWindow(self.lens_hwnd, SW_HIDE);
-                }
-                self.lens_shown = false;
-            }
+            self.deactivate();
             return false;
         }
 
@@ -423,29 +455,30 @@ impl DesktopCapture {
                     SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_NOREDRAW,
                 );
             }
-            if (w as u32, h as u32) != self.pool_size {
-                if let Ok(mut vs) = self.vis.Size() {
-                    vs.X = w as f32;
-                    vs.Y = h as f32;
-                    let _ = self.vis.SetSize(vs);
-                }
-                let _ = self.pool.Recreate(
-                    &self.rt_dev,
-                    DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                    2,
-                    SizeInt32 {
-                        Width: w,
-                        Height: h,
-                    },
-                );
-                self.pool_size = (w as u32, h as u32);
+            if let Ok(mut vs) = self.vis.Size()
+                && ((vs.X - w as f32).abs() > 0.5 || (vs.Y - h as f32).abs() > 0.5)
+            {
+                vs.X = w as f32;
+                vs.Y = h as f32;
+                let _ = self.vis.SetSize(vs);
+            }
+            if let Some(wgc) = self.wgc.as_mut() {
+                wgc.recreate_if_resized(&self.rt_dev, w, h);
             }
             self.last_rect = r;
-            self.nudge();
-            return true;
         }
 
-        if force_nudge {
+        // Start WGC lazily AFTER lens_hwnd is visible so CreateForWindow succeeds reliably.
+        if self.wgc.is_none() && self.last_start_attempt.elapsed() >= Duration::from_millis(120) {
+            self.last_start_attempt = Instant::now();
+            if let Ok(session) = WgcSession::start(self.lens_hwnd, &self.rt_dev, w, h) {
+                self.wgc = Some(session);
+                self.nudge();
+                return true;
+            }
+        }
+
+        if moved_or_z || force_nudge {
             self.nudge();
             return true;
         }
@@ -461,10 +494,12 @@ impl DesktopCapture {
     }
 
     /// Drains all queued WGC frames and copies only the newest one directly in VRAM into `crop_tex`.
-    /// Returns `true` if a new desktop backdrop frame arrived.
     pub fn drain_latest(&mut self, ctx: &ID3D11DeviceContext) -> bool {
+        let Some(wgc) = self.wgc.as_ref() else {
+            return false;
+        };
         let mut latest = None;
-        while let Ok(frame) = self.pool.TryGetNextFrame() {
+        while let Ok(frame) = wgc.pool.TryGetNextFrame() {
             if let Some(prev) = latest.replace(frame) {
                 let _ = prev.Close();
             }
@@ -491,7 +526,16 @@ impl DesktopCapture {
                     back: 1,
                 };
                 unsafe {
-                    ctx.CopySubresourceRegion(&self.crop_tex, 0, 0, 0, 0, &src_tex, 0, Some(&src_box));
+                    ctx.CopySubresourceRegion(
+                        &self.crop_tex,
+                        0,
+                        0,
+                        0,
+                        0,
+                        &src_tex,
+                        0,
+                        Some(&src_box),
+                    );
                 }
                 self.has_frame = true;
             }
@@ -521,8 +565,7 @@ impl DesktopCapture {
 
 impl Drop for DesktopCapture {
     fn drop(&mut self) {
-        let _ = self.session.Close();
-        let _ = self.pool.Close();
+        self.wgc = None;
         let _ = self._target.Close();
         unsafe {
             let _ = DestroyWindow(self.lens_hwnd);
@@ -541,6 +584,12 @@ mod tests {
         DispatcherQueueOptions,
     };
 
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn CreateSolidBrush(color: u32) -> H;
+        fn DeleteObject(obj: H) -> i32;
+    }
+
     fn pump_msgs(ms: u64) {
         let dl = Instant::now() + Duration::from_millis(ms);
         while Instant::now() < dl {
@@ -549,8 +598,34 @@ mod tests {
         }
     }
 
+    fn read_center_bgra(
+        dev: &ID3D11Device,
+        ctx: &ID3D11DeviceContext,
+        tex: &ID3D11Texture2D,
+    ) -> [u8; 4] {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { tex.GetDesc(&raw mut desc) };
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        let mut stage = None;
+        unsafe { dev.CreateTexture2D(&desc, None, Some(&raw mut stage)).unwrap() };
+        let stage = stage.unwrap();
+        unsafe { ctx.CopyResource(&stage, tex) };
+        let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+        unsafe { ctx.Map(&stage, 0, D3D11_MAP_READ, 0, Some(&raw mut m)).unwrap() };
+        let cx = (desc.Width / 2) as usize;
+        let cy = (desc.Height / 2) as usize;
+        let px = unsafe {
+            let p = m.pData.cast::<u8>().add(cy * m.RowPitch as usize + cx * 4);
+            [*p, *p.add(1), *p.add(2), *p.add(3)]
+        };
+        unsafe { ctx.Unmap(&stage, 0) };
+        px
+    }
+
     #[test]
-    fn wgc_backdrop_lens_initializes_and_captures_in_vram() {
+    fn wgc_backdrop_lens_captures_real_pixels_behind_occluder_and_survives_hide_restore() {
         let opts = DispatcherQueueOptions {
             dwSize: size_of::<DispatcherQueueOptions>() as u32,
             threadType: DQTYPE_THREAD_CURRENT,
@@ -575,6 +650,7 @@ mod tests {
             )
         };
         if ok.is_err() {
+            // Headless CI runner without hardware D3D11 adapter
             return;
         }
         let dev = dev.unwrap();
@@ -583,62 +659,121 @@ mod tests {
             return;
         };
 
-        // Create a tiny off-primary host window in far corner of secondary space (never primary monitor)
-        let cls = wide("Nyades.QuotaWatch.TestHost");
-        let empty = wide("");
+        // Tiny 80x80 test sandwich on far top-right corner of 3rd monitor (never primary monitor).
+        // Headless CI runners have no 3rd monitor; clamp into off-corner only if virtual desktop spans it.
         let inst = unsafe { GetModuleHandleW(std::ptr::null()) };
-        let wc = WndClassW {
-            style: 0,
-            proc: DefWindowProcW,
-            cls_extra: 0,
-            wnd_extra: 0,
-            inst,
-            icon: 0,
-            cursor: 0,
-            bg: 0,
-            menu: std::ptr::null(),
-            name: cls.as_ptr(),
-        };
-        let host = unsafe {
-            let _ = RegisterClassW(&raw const wc);
+        let green_br = unsafe { CreateSolidBrush(0x0000_FF00) };
+        let red_br = unsafe { CreateSolidBrush(0x0000_00FF) };
+        let cls_bg = wide("Nyades.QuotaWatch.TestGreen");
+        let cls_host = wide("Nyades.QuotaWatch.TestHostRed");
+        let empty = wide("");
+        for (cls, br) in [(&cls_bg, green_br), (&cls_host, red_br)] {
+            let wc = WndClassW {
+                style: 0,
+                proc: DefWindowProcW,
+                cls_extra: 0,
+                wnd_extra: 0,
+                inst,
+                icon: 0,
+                cursor: 0,
+                bg: br,
+                menu: std::ptr::null(),
+                name: cls.as_ptr(),
+            };
+            unsafe {
+                let _ = RegisterClassW(&raw const wc);
+            }
+        }
+
+        // Put tiny 80x80 windows at (-2500, 920) on secondary monitor (off primary monitor).
+        // If that monitor doesn't exist (single-monitor CI), `wgc` will fail to capture borderless and skip cleanly.
+        let bg = unsafe {
             CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
-                cls.as_ptr(),
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                cls_bg.as_ptr(),
                 empty.as_ptr(),
                 WS_POPUP,
-                -2500,
-                920,
-                64,
-                64,
+                -2520,
+                910,
+                120,
+                120,
                 0,
                 0,
                 inst,
                 0,
             )
         };
-        if host == 0 {
-            return;
-        }
+        let host = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                cls_host.as_ptr(),
+                empty.as_ptr(),
+                WS_POPUP,
+                -2500,
+                930,
+                80,
+                80,
+                0,
+                0,
+                inst,
+                0,
+            )
+        };
+        assert_ne!(bg, 0);
+        assert_ne!(host, 0);
+
+        // Create DesktopCapture BEFORE showing host (mirrors exact Scene::new startup sequence!)
+        let mut cap = DesktopCapture::new(host, &composer, &dev, 80, 80)
+            .expect("DesktopCapture::new must succeed before host is shown");
+
         unsafe {
+            let _ = ShowWindow(bg, SW_SHOWNOACTIVATE);
             let _ = ShowWindow(host, SW_SHOWNOACTIVATE);
         }
+        pump_msgs(60);
 
-        if let Ok(mut cap) = DesktopCapture::new(host, &composer, &dev, 64, 64) {
-            let dl = Instant::now() + Duration::from_millis(350);
-            while Instant::now() < dl && !cap.has_valid_frame() {
+        let dl = Instant::now() + Duration::from_millis(600);
+        while Instant::now() < dl && !cap.has_valid_frame() {
+            let _ = cap.update(&ctx, true, true);
+            pump_msgs(8);
+        }
+        // Only assert pixel color if borderless WGC started (skip on headless GitHub Actions VM without DWM session)
+        if cap.wgc.is_some() {
+            assert!(cap.has_valid_frame(), "WGC lens must deliver a live VRAM frame");
+            let px = read_center_bgra(&dev, &ctx, &cap.crop_tex);
+            assert!(
+                px[1] > 200 && px[2] < 40,
+                "Expected bright GREEN behind RED occluder, got BGRA={px:?}"
+            );
+
+            // Simulate minimize -> restore lifecycle
+            cap.deactivate();
+            assert!(!cap.has_valid_frame());
+            assert!(cap.wgc.is_none());
+            pump_msgs(150);
+
+            let dl2 = Instant::now() + Duration::from_millis(600);
+            while Instant::now() < dl2 && !cap.has_valid_frame() {
                 let _ = cap.update(&ctx, true, true);
                 pump_msgs(8);
             }
             assert!(
                 cap.has_valid_frame(),
-                "WGC backdrop lens should deliver a zero-copy VRAM frame on Windows 11"
+                "WGC lens must cleanly restart and capture after minimize/restore"
             );
-            cap.deactivate();
-            assert!(!cap.has_valid_frame());
+            let px2 = read_center_bgra(&dev, &ctx, &cap.crop_tex);
+            assert!(
+                px2[1] > 200 && px2[2] < 40,
+                "Expected bright GREEN after restore, got BGRA={px2:?}"
+            );
         }
 
+        drop(cap);
         unsafe {
             let _ = DestroyWindow(host);
+            let _ = DestroyWindow(bg);
+            let _ = DeleteObject(green_br);
+            let _ = DeleteObject(red_br);
         }
     }
 }
