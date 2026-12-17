@@ -142,6 +142,8 @@ unsafe extern "system" {
     #[allow(clashing_extern_declarations)]
     fn GetMonitorInfoW(monitor: H, info: *mut MonitorInfo) -> i32;
     fn GetDpiForWindow(hwnd: H) -> u32;
+    fn AllowSetForegroundWindow(pid: u32) -> i32;
+    fn SetProcessDpiAwarenessContext(ctx: isize) -> i32;
 }
 
 #[link(name = "shell32")]
@@ -196,6 +198,9 @@ fn icon_cmd(win: H, icon: H, action: u32, tip: &str) -> bool {
 }
 
 pub fn run(background: bool, health_stage: Option<PathBuf>) -> Result<(), String> {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(-4isize);
+    }
     let class = wide(CLASS);
     let mutex = unsafe { CreateMutexW(0, 0, wide("Local\\Nyades.QuotaWatch").as_ptr()) };
     if mutex == 0 {
@@ -294,7 +299,7 @@ pub fn run(background: bool, health_stage: Option<PathBuf>) -> Result<(), String
         updater::install::report_health(&stage)?;
     }
 
-    let result = if background {
+    let result = if background || saved.start_minimized {
         Ok(())
     } else {
         app.open_window()
@@ -334,6 +339,9 @@ impl UiChild {
             worker: None,
         };
         let pid = child.process.id();
+        unsafe {
+            let _ = AllowSetForegroundWindow(pid);
+        }
         let input = child.process.stdout.take().unwrap();
         let output = child.process.stdin.take().unwrap();
         child.worker = Some(
@@ -458,6 +466,7 @@ impl Tray {
         let scale = dpi as f32 / 96.;
         let mut cursor = Point::default();
         unsafe {
+            let _ = SetForegroundWindow(self.win);
             GetCursorPos(&mut cursor);
         }
         let mut position = [cursor.x, cursor.y];
@@ -465,16 +474,20 @@ impl Tray {
         monitor.size = size_of::<MonitorInfo>() as u32;
         let width = (popup::WIDTH as f32 * scale).round() as i32;
         let height = (popup::HEIGHT as f32 * scale).round() as i32;
+        let pad = (8.0 * scale).round() as i32;
         if unsafe { GetMonitorInfoW(MonitorFromPoint(cursor, 2), &mut monitor) } != 0 {
             let [l, t, r, b] = monitor.work;
-            position[0] = (position[0] - width).clamp(l, (r - width).max(l));
-            position[1] = (position[1] - height).clamp(t, (b - height).max(t));
+            position[0] = (position[0] - width / 2).clamp(l + pad, (r - width - pad).max(l));
+            position[1] = (position[1] - height - pad).clamp(t + pad, (b - height - pad).max(t));
         }
+        let badge = self.collector.tray_badge();
+        let badge_bytes: Vec<u8> = badge.bytes().take(64).collect();
         let words = [
             std::process::id(),
             position[0] as u32,
             position[1] as u32,
             dpi,
+            badge_bytes.len() as u32,
         ];
         self.menu = Some(
             UiChild::launch(
@@ -484,6 +497,8 @@ impl Tray {
                 MENU_CLOSED,
                 move |mut input, mut output| {
                     output.write_all(words.map(u32::to_le_bytes).as_flattened())?;
+                    output.write_all(&badge_bytes)?;
+                    output.flush()?;
                     let mut event = [0];
                     while input.read(&mut event)? != 0 {
                         if event[0] == popup::STARTUP_CHANGED {
@@ -553,6 +568,9 @@ impl Tray {
                                 error(&e);
                             }
                         }
+                        Ok(status) if status.code() == Some(popup::Action::Refresh as i32) => {
+                            self.collector.refresh_now();
+                        }
                         Ok(status) if status.code() == Some(popup::Action::Quit as i32) => {
                             return Ok(());
                         }
@@ -576,7 +594,7 @@ impl Tray {
                     TRAY_EVENT => {
                         if let Err(e) = match msg.l as u32 {
                             0x202 | 0x203 | 0x400 | 0x401 => self.open_window(),
-                            0x205 => self.open_menu(),
+                            0x205 | 0x007B => self.open_menu(),
                             _ => Ok(()),
                         } {
                             error(&e);

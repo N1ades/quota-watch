@@ -97,7 +97,7 @@ pub fn draw(
 ) -> UiAction {
     let (mw, mh, ov_tag) = match ui.overlay {
         Overlay::Appearance => (760.0, 520.0, 1u64),
-        Overlay::Options => (496.0, 424.0, 2u64),
+        Overlay::Options => (496.0, 488.0, 2u64),
         Overlay::Updates => (496.0, 336.0, 3u64),
         Overlay::None => return UiAction::None,
     };
@@ -164,13 +164,15 @@ pub fn draw(
         None => modal,
     });
 
+    let text_dragging = ui.active_edit.as_ref().is_some_and(|e| e.drag_selecting);
     // If the Color Picker popover is open, an outside click (press + release outside popover and
-    // outside color chips, while not dragging HSV/Hue/modal) closes ONLY the popover — never Appearance!
+    // outside color chips, while not dragging HSV/Hue/text/modal) closes ONLY the popover — never Appearance!
     if let Some((_, pop_r)) = active_pop
         && inp.clicked
         && ui.color_popup_backdrop_pressed
         && ui.drag_slider.is_none()
         && ui.modal_drag_anchor.is_none()
+        && !text_dragging
         && !pop_r.contains(inp.mx, inp.my)
         && !pointer_on_chip
     {
@@ -182,6 +184,7 @@ pub fn draw(
         && ui.modal_backdrop_pressed
         && ui.drag_slider.is_none()
         && ui.modal_drag_anchor.is_none()
+        && !text_dragging
         && !modal.contains(inp.mx, inp.my)
     {
         // Dismiss modal ONLY when BOTH press AND release occurred cleanly outside the modal
@@ -237,7 +240,7 @@ pub fn draw(
     // While dragging any slider, color picker, or modal sheet, suppress `clicked` so releasing
     // never triggers unintended button activations. Also block underlying modal controls when the
     // pointer is inside the floating Color Picker popover.
-    let mut modal_inp = if ui.drag_slider.is_some() || ui.modal_drag_anchor.is_some() {
+    let mut modal_inp = if ui.drag_slider.is_some() || ui.modal_drag_anchor.is_some() || text_dragging {
         InputState {
             clicked: false,
             ..inp
@@ -246,7 +249,11 @@ pub fn draw(
         inp
     };
     let pop_active_now = ui.overlay == Overlay::Appearance && ui.color_popup.is_some();
-    if pop_active_now && (pointer_in_pop || matches!(ui.drag_slider, Some("hsv_sv" | "hsv_hue"))) {
+    if pop_active_now
+        && (pointer_in_pop
+            || matches!(ui.drag_slider, Some("hsv_sv" | "hsv_hue"))
+            || text_dragging)
+    {
         modal_inp = inert_input(inp);
     }
 
@@ -1174,10 +1181,32 @@ fn draw_options(
         Startup::Enabled(_) => "Start with Windows",
     };
     let startup_on = matches!(ui.startup, Startup::Enabled(true));
-    if draw_toggle(cv, p, Rect::new(x, y, w, 30.0), startup_lbl, startup_on, inp) {
+    if draw_toggle(cv, p, Rect::new(x, y, w, 28.0), startup_lbl, startup_on, inp) {
         act = UiAction::ToggleStartup;
     }
-    y += 44.0;
+    y += 34.0;
+    if draw_toggle(
+        cv,
+        p,
+        Rect::new(x, y, w, 28.0),
+        "Run in background (tray)",
+        ui.settings.close_to_tray,
+        inp,
+    ) {
+        ui.settings.close_to_tray = !ui.settings.close_to_tray;
+    }
+    y += 34.0;
+    if draw_toggle(
+        cv,
+        p,
+        Rect::new(x, y, w, 28.0),
+        "Start minimized to tray",
+        ui.settings.start_minimized,
+        inp,
+    ) {
+        ui.settings.start_minimized = !ui.settings.start_minimized;
+    }
+    y += 40.0;
 
     let mut poll_s = f32::from(ui.settings.poll_secs);
     let poll_txt = format!("{}s", ui.settings.poll_secs);

@@ -317,8 +317,58 @@ impl Paint {
 pub struct ActiveEdit {
     pub field: EditField,
     pub text: String,
+    pub original: String,
     pub cursor: usize,
-    pub select_all: bool,
+    pub anchor: usize,
+    pub scroll_x: f32,
+    pub drag_selecting: bool,
+    pub caret_blink_at: Instant,
+    pub last_click_at: Option<Instant>,
+    pub last_click_x: f32,
+    pub click_streak: u8,
+}
+
+impl ActiveEdit {
+    pub fn selection(&self) -> (usize, usize) {
+        let a = clamp_char_boundary(&self.text, self.anchor);
+        let c = clamp_char_boundary(&self.text, self.cursor);
+        (a.min(c), a.max(c))
+    }
+
+    pub fn has_selection(&self) -> bool {
+        let (lo, hi) = self.selection();
+        lo < hi
+    }
+
+    pub fn selected_text(&self) -> &str {
+        let (lo, hi) = self.selection();
+        if lo < hi {
+            &self.text[lo..hi]
+        } else {
+            &self.text
+        }
+    }
+
+    pub fn delete_selection(&mut self) -> bool {
+        let (lo, hi) = self.selection();
+        if lo < hi {
+            self.text.drain(lo..hi);
+            self.cursor = lo;
+            self.anchor = lo;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn set_cursor(&mut self, pos: usize, extend: bool, now: Instant) {
+        let clamped = clamp_char_boundary(&self.text, pos);
+        self.cursor = clamped;
+        if !extend {
+            self.anchor = clamped;
+        }
+        self.caret_blink_at = now;
+    }
 }
 
 pub struct UiState {
@@ -358,6 +408,9 @@ pub struct UiState {
     pub modal_backdrop_pressed: bool,
     pub last_hover_ibeam: bool,
     pub last_hover_hand: bool,
+    pub hover_input_this_frame: bool,
+    pub input_hit_this_frame: bool,
+    pub caret_blink_visible: bool,
     pub activity_scroll: f32,
     pub chats_scroll: f32,
     pub scroll_drag: Option<(&'static str, f32, f32)>,
@@ -410,6 +463,9 @@ impl UiState {
             modal_backdrop_pressed: false,
             last_hover_ibeam: false,
             last_hover_hand: false,
+            hover_input_this_frame: false,
+            input_hit_this_frame: false,
+            caret_blink_visible: true,
             activity_scroll: 0.0,
             chats_scroll: 0.0,
             scroll_drag: None,
@@ -437,6 +493,15 @@ impl UiState {
             self.confirm_leave_until = None;
             changed = true;
         }
+        if let Some(ed) = &self.active_edit {
+            let phase = self.settings.theme.reduce_motion
+                || ed.drag_selecting
+                || ((now.saturating_duration_since(ed.caret_blink_at).as_millis() / 530) % 2) == 0;
+            if phase != self.caret_blink_visible {
+                self.caret_blink_visible = phase;
+                changed = true;
+            }
+        }
         changed
     }
 
@@ -446,6 +511,7 @@ impl UiState {
             || self.drag_slider.is_some()
             || self.modal_drag_anchor.is_some()
             || self.scroll_drag.is_some()
+            || self.active_edit.as_ref().is_some_and(|e| e.drag_selecting)
     }
 
     pub fn go(&mut self, page: Page) {
@@ -458,13 +524,28 @@ impl UiState {
         }
     }
 
-    pub fn begin_edit(&mut self, field: EditField, initial: String) {
-        let len = initial.len();
+    pub fn begin_edit_at(
+        &mut self,
+        field: EditField,
+        initial: String,
+        cursor: usize,
+        click_x: f32,
+        now: Instant,
+    ) {
+        let pos = clamp_char_boundary(&initial, cursor);
+        self.caret_blink_visible = true;
         self.active_edit = Some(ActiveEdit {
             field,
+            original: initial.clone(),
             text: initial,
-            cursor: len,
-            select_all: true,
+            cursor: pos,
+            anchor: pos,
+            scroll_x: 0.0,
+            drag_selecting: true,
+            caret_blink_at: now,
+            last_click_at: Some(now),
+            last_click_x: click_x,
+            click_streak: 1,
         });
     }
 
@@ -526,12 +607,27 @@ impl UiState {
         UiAction::None
     }
 
-    pub fn on_char(&mut self, ch: char) {
-        let Some(ed) = &mut self.active_edit else {
+    fn apply_live_hex_preview(&mut self) {
+        let Some(ed) = &self.active_edit else {
             return;
         };
-        if ch.is_control() {
+        if ed.field != EditField::CustomHex {
             return;
+        }
+        let hex = ed.text.trim().trim_start_matches('#');
+        if hex.len() == 6
+            && let Ok(val) = u32::from_str_radix(hex, 16)
+        {
+            let slot = self.color_slot.min(theme::COLOR_SLOT_COUNT - 1);
+            self.settings.theme.set_color_slot(slot, val);
+            let (h, s, v) = theme::rgb_to_hsv(val);
+            self.picker_hsv = Some((slot, h, s, v));
+        }
+    }
+
+    fn insert_char_filtered(ed: &mut ActiveEdit, ch: char, now: Instant) -> bool {
+        if ch.is_control() {
+            return false;
         }
         let max_len = match ed.field {
             EditField::CustomHex => 7,
@@ -549,25 +645,53 @@ impl UiState {
             _ => true,
         };
         if !allowed {
-            return;
+            return false;
         }
-        if ed.select_all {
-            ed.text.clear();
-            ed.cursor = 0;
-            ed.select_all = false;
-        }
+        ed.delete_selection();
         if ed.text.chars().count() < max_len {
-            let pos = ed.cursor.min(ed.text.len());
+            let pos = clamp_char_boundary(&ed.text, ed.cursor);
             ed.text.insert(pos, ch);
-            ed.cursor = pos + ch.len_utf8();
+            let next = pos + ch.len_utf8();
+            ed.cursor = next;
+            ed.anchor = next;
+            ed.caret_blink_at = now;
+            return true;
+        }
+        false
+    }
+
+    pub fn on_char(&mut self, ch: char, now: Instant) {
+        let inserted = {
+            let Some(ed) = &mut self.active_edit else {
+                return;
+            };
+            Self::insert_char_filtered(ed, ch, now)
+        };
+        if inserted {
+            self.caret_blink_visible = true;
+            self.apply_live_hex_preview();
         }
     }
 
     pub fn on_key(&mut self, key: Key, clipboard: Option<&str>, now: Instant) -> UiAction {
         if let Some(ed) = &mut self.active_edit {
+            self.caret_blink_visible = true;
             match key {
                 Key::Escape => {
-                    self.active_edit = None;
+                    let prev = self.active_edit.take();
+                    if let Some(ed) = prev
+                        && ed.field == EditField::CustomHex
+                    {
+                        let hex = ed.original.trim().trim_start_matches('#');
+                        if hex.len() == 6
+                            && let Ok(val) = u32::from_str_radix(hex, 16)
+                        {
+                            let slot = self.color_slot.min(theme::COLOR_SLOT_COUNT - 1);
+                            self.settings.theme.set_color_slot(slot, val);
+                            let (h, s, v) = theme::rgb_to_hsv(val);
+                            self.picker_hsv = Some((slot, h, s, v));
+                        }
+                    }
                     return UiAction::None;
                 }
                 Key::Enter => {
@@ -586,64 +710,149 @@ impl UiState {
                     return UiAction::None;
                 }
                 Key::Backspace => {
-                    if ed.select_all {
-                        ed.text.clear();
-                        ed.cursor = 0;
-                        ed.select_all = false;
-                    } else if ed.cursor > 0 {
+                    if !ed.delete_selection() && ed.cursor > 0 {
                         let prev = prev_char_boundary(&ed.text, ed.cursor);
                         ed.text.drain(prev..ed.cursor);
                         ed.cursor = prev;
+                        ed.anchor = prev;
                     }
+                    ed.caret_blink_at = now;
+                    self.apply_live_hex_preview();
+                    return UiAction::None;
+                }
+                Key::BackspaceWord => {
+                    if !ed.delete_selection() && ed.cursor > 0 {
+                        let prev = prev_word_boundary(&ed.text, ed.cursor);
+                        ed.text.drain(prev..ed.cursor);
+                        ed.cursor = prev;
+                        ed.anchor = prev;
+                    }
+                    ed.caret_blink_at = now;
+                    self.apply_live_hex_preview();
                     return UiAction::None;
                 }
                 Key::Delete => {
-                    if ed.select_all {
-                        ed.text.clear();
-                        ed.cursor = 0;
-                        ed.select_all = false;
-                    } else if ed.cursor < ed.text.len() {
+                    if !ed.delete_selection() && ed.cursor < ed.text.len() {
                         let next = next_char_boundary(&ed.text, ed.cursor);
                         ed.text.drain(ed.cursor..next);
+                        ed.anchor = ed.cursor;
                     }
+                    ed.caret_blink_at = now;
+                    self.apply_live_hex_preview();
+                    return UiAction::None;
+                }
+                Key::DeleteWord => {
+                    if !ed.delete_selection() && ed.cursor < ed.text.len() {
+                        let next = next_word_boundary(&ed.text, ed.cursor);
+                        ed.text.drain(ed.cursor..next);
+                        ed.anchor = ed.cursor;
+                    }
+                    ed.caret_blink_at = now;
+                    self.apply_live_hex_preview();
                     return UiAction::None;
                 }
                 Key::Left => {
-                    ed.select_all = false;
-                    ed.cursor = prev_char_boundary(&ed.text, ed.cursor);
+                    if ed.has_selection() {
+                        let (lo, _) = ed.selection();
+                        ed.set_cursor(lo, false, now);
+                    } else {
+                        let prev = prev_char_boundary(&ed.text, ed.cursor);
+                        ed.set_cursor(prev, false, now);
+                    }
                     return UiAction::None;
                 }
                 Key::Right => {
-                    ed.select_all = false;
-                    ed.cursor = next_char_boundary(&ed.text, ed.cursor);
+                    if ed.has_selection() {
+                        let (_, hi) = ed.selection();
+                        ed.set_cursor(hi, false, now);
+                    } else {
+                        let next = next_char_boundary(&ed.text, ed.cursor);
+                        ed.set_cursor(next, false, now);
+                    }
+                    return UiAction::None;
+                }
+                Key::SelectLeft => {
+                    let prev = prev_char_boundary(&ed.text, ed.cursor);
+                    ed.set_cursor(prev, true, now);
+                    return UiAction::None;
+                }
+                Key::SelectRight => {
+                    let next = next_char_boundary(&ed.text, ed.cursor);
+                    ed.set_cursor(next, true, now);
+                    return UiAction::None;
+                }
+                Key::WordLeft => {
+                    let prev = prev_word_boundary(&ed.text, ed.cursor);
+                    ed.set_cursor(prev, false, now);
+                    return UiAction::None;
+                }
+                Key::WordRight => {
+                    let next = next_word_boundary(&ed.text, ed.cursor);
+                    ed.set_cursor(next, false, now);
+                    return UiAction::None;
+                }
+                Key::SelectWordLeft => {
+                    let prev = prev_word_boundary(&ed.text, ed.cursor);
+                    ed.set_cursor(prev, true, now);
+                    return UiAction::None;
+                }
+                Key::SelectWordRight => {
+                    let next = next_word_boundary(&ed.text, ed.cursor);
+                    ed.set_cursor(next, true, now);
                     return UiAction::None;
                 }
                 Key::Home => {
-                    ed.select_all = false;
-                    ed.cursor = 0;
+                    ed.set_cursor(0, false, now);
                     return UiAction::None;
                 }
                 Key::End => {
-                    ed.select_all = false;
-                    ed.cursor = ed.text.len();
+                    let end = ed.text.len();
+                    ed.set_cursor(end, false, now);
+                    return UiAction::None;
+                }
+                Key::SelectHome => {
+                    ed.set_cursor(0, true, now);
+                    return UiAction::None;
+                }
+                Key::SelectEnd => {
+                    let end = ed.text.len();
+                    ed.set_cursor(end, true, now);
                     return UiAction::None;
                 }
                 Key::SelectAll => {
-                    ed.select_all = true;
+                    ed.anchor = 0;
                     ed.cursor = ed.text.len();
+                    ed.caret_blink_at = now;
                     return UiAction::None;
                 }
                 Key::Paste => {
                     if let Some(clip) = clipboard {
-                        for ch in clip.chars().take(64) {
-                            self.on_char(ch);
+                        ed.delete_selection();
+                        for ch in clip.chars().take(128) {
+                            if ch == '\r' || ch == '\n' {
+                                continue;
+                            }
+                            Self::insert_char_filtered(ed, ch, now);
                         }
+                        self.apply_live_hex_preview();
                     }
                     return UiAction::None;
                 }
                 Key::Copy => {
-                    let _ = arboard::Clipboard::new()
-                        .and_then(|mut c| c.set_text(ed.text.clone()));
+                    let text = ed.selected_text().to_owned();
+                    let _ = arboard::Clipboard::new().and_then(|mut c| c.set_text(text));
+                    return UiAction::None;
+                }
+                Key::Cut => {
+                    let text = ed.selected_text().to_owned();
+                    let _ = arboard::Clipboard::new().and_then(|mut c| c.set_text(text));
+                    if !ed.delete_selection() {
+                        ed.text.clear();
+                        ed.cursor = 0;
+                        ed.anchor = 0;
+                    }
+                    ed.caret_blink_at = now;
+                    self.apply_live_hex_preview();
                     return UiAction::None;
                 }
                 Key::Tab | Key::BackTab => {
@@ -757,6 +966,8 @@ impl UiState {
         if inp.pressed || inp.clicked {
             self.by_keyboard = false;
         }
+        self.hover_input_this_frame = false;
+        self.input_hit_this_frame = false;
         if self.overlay == Overlay::None {
             self.modal_offset = (0.0, 0.0);
             self.modal_drag_anchor = None;
@@ -1034,19 +1245,29 @@ impl UiState {
             }
         }
 
-        // Release active drag states AFTER overlays, sliders & scrollbars have processed release
+        // Clicking anywhere outside an active text field commits & unfocuses it immediately.
+        if inp.pressed && !self.input_hit_this_frame && self.active_edit.is_some() {
+            self.commit_edit();
+        }
+
+        // Release active drag states AFTER overlays, inputs, sliders & scrollbars have processed release
         if !inp.down {
             self.drag_slider = None;
             self.modal_drag_anchor = None;
             self.modal_backdrop_pressed = false;
             self.color_popup_backdrop_pressed = false;
             self.scroll_drag = None;
+            if let Some(ed) = &mut self.active_edit {
+                ed.drag_selecting = false;
+            }
         }
         self.animating = anim_end();
 
-        // Update hover cursor hints.
-        self.last_hover_hand = cv.controls.iter().any(|r| r.contains(inp.mx, inp.my));
-        self.last_hover_ibeam = self.active_edit.is_some();
+        // Update hover cursor hints (I-beam strictly on inputs / text drag; Hand on clickable controls).
+        self.last_hover_ibeam = self.hover_input_this_frame
+            || self.active_edit.as_ref().is_some_and(|e| e.drag_selecting);
+        self.last_hover_hand =
+            !self.last_hover_ibeam && cv.controls.iter().any(|r| r.contains(inp.mx, inp.my));
 
         // Clamp keyboard focus index if active.
         if self.by_keyboard && !cv.controls.is_empty() {
@@ -1440,7 +1661,11 @@ impl UiState {
             }
             if hov && inp.clicked {
                 act = if is_close {
-                    UiAction::Hide
+                    if self.settings.close_to_tray {
+                        UiAction::Hide
+                    } else {
+                        UiAction::Quit
+                    }
                 } else {
                     UiAction::Minimize
                 };
@@ -1911,6 +2136,72 @@ pub fn draw_input(
 ) {
     cv.register(r);
     let hov = r.contains(inp.mx, inp.my);
+    if hov {
+        ui.hover_input_this_frame = true;
+    }
+    let text_r = Rect::new(r.x + 10.0, r.y, (r.w - 20.0).max(16.0), r.h);
+
+    // Handle mouse press on input immediately (place caret at exact clicked char, double-click word,
+    // triple-click select-all, and begin smooth drag selection).
+    if inp.pressed && hov {
+        ui.input_hit_this_frame = true;
+        let already = ui.active_edit.as_ref().is_some_and(|e| e.field == field);
+        if !already {
+            ui.commit_edit();
+            let hit = cv.hit_test_text(Font::Regular, 13.0, current, inp.mx - text_r.x);
+            ui.begin_edit_at(field, current.to_owned(), hit, inp.mx, inp.now);
+        } else if let Some(ed) = &mut ui.active_edit {
+            let local_x = (inp.mx - text_r.x) + ed.scroll_x;
+            let hit = cv.hit_test_text(Font::Regular, 13.0, &ed.text, local_x);
+            let rapid = ed
+                .last_click_at
+                .is_some_and(|t| inp.now.saturating_duration_since(t) <= Duration::from_millis(420))
+                && (inp.mx - ed.last_click_x).abs() <= 8.0;
+            ed.click_streak = if rapid {
+                (ed.click_streak % 3) + 1
+            } else {
+                1
+            };
+            ed.last_click_at = Some(inp.now);
+            ed.last_click_x = inp.mx;
+            ed.caret_blink_at = inp.now;
+            ui.caret_blink_visible = true;
+            match ed.click_streak {
+                2 => {
+                    let (lo, hi) = word_bounds_at(&ed.text, hit);
+                    ed.anchor = lo;
+                    ed.cursor = hi;
+                    ed.drag_selecting = false;
+                }
+                3 => {
+                    ed.anchor = 0;
+                    ed.cursor = ed.text.len();
+                    ed.drag_selecting = false;
+                }
+                _ => {
+                    ed.anchor = hit;
+                    ed.cursor = hit;
+                    ed.drag_selecting = true;
+                }
+            }
+        }
+    }
+
+    // Update live drag selection while mouse button is held down (even if pointer leaves input bounds).
+    if inp.down
+        && let Some(ed) = ui.active_edit.as_mut().filter(|e| e.field == field && e.drag_selecting)
+    {
+        if inp.mx < text_r.x {
+            ed.scroll_x = (ed.scroll_x - 6.0).max(0.0);
+        } else if inp.mx > text_r.x + text_r.w {
+            ed.scroll_x += 6.0;
+        }
+        let local_x = (inp.mx - text_r.x) + ed.scroll_x;
+        ed.cursor = cv.hit_test_text(Font::Regular, 13.0, &ed.text, local_x);
+        ed.caret_blink_at = inp.now;
+        ui.caret_blink_visible = true;
+    }
+
     let editing = ui.active_edit.as_ref().is_some_and(|e| e.field == field);
     let ht = anim_step(anim_key(0x1f01, r), if hov { 1.0 } else { 0.0 }, 22.0);
     let ft = anim_step(anim_key(0x1f02, r), if editing { 1.0 } else { 0.0 }, 26.0);
@@ -1940,25 +2231,68 @@ pub fn draw_input(
             0.85 + 0.10 * ft,
         );
     }
-    let shown = if let Some(ed) = ui.active_edit.as_ref().filter(|e| e.field == field) {
-        ed.text.as_str()
-    } else {
-        current
-    };
-    let text_r = Rect::new(r.x + 10.0, r.y, (r.w - 20.0).max(16.0), r.h);
-    if shown.is_empty() && !editing {
+
+    if editing {
+        let ed = ui.active_edit.as_mut().unwrap();
+        let caret_pos = clamp_char_boundary(&ed.text, ed.cursor);
+        ed.cursor = caret_pos;
+        ed.anchor = clamp_char_boundary(&ed.text, ed.anchor);
+
+        let caret_adv = cv.measure(Font::Regular, 13.0, &ed.text[..caret_pos]);
+        let total_w = cv.measure(Font::Regular, 13.0, &ed.text);
+        if total_w <= text_r.w - 2.0 {
+            ed.scroll_x = 0.0;
+        } else {
+            if caret_adv - ed.scroll_x > text_r.w - 3.0 {
+                ed.scroll_x = caret_adv - (text_r.w - 3.0);
+            }
+            if caret_adv - ed.scroll_x < 2.0 {
+                ed.scroll_x = (caret_adv - 2.0).max(0.0);
+            }
+            ed.scroll_x = ed.scroll_x.clamp(0.0, (total_w - text_r.w + 4.0).max(0.0));
+        }
+
+        // Visual selection highlight strictly inside the field
+        let (sel_lo, sel_hi) = ed.selection();
+        if sel_lo < sel_hi {
+            let sx0 = (text_r.x + cv.measure(Font::Regular, 13.0, &ed.text[..sel_lo]) - ed.scroll_x)
+                .clamp(text_r.x, text_r.x + text_r.w);
+            let sx1 = (text_r.x + cv.measure(Font::Regular, 13.0, &ed.text[..sel_hi]) - ed.scroll_x)
+                .clamp(text_r.x, text_r.x + text_r.w);
+            if sx1 > sx0 + 0.5 {
+                cv.rounded_ink(
+                    Rect::new(sx0, r.y + 5.0, sx1 - sx0, r.h - 10.0),
+                    4.0,
+                    p.accent,
+                    if p.dark { 112 } else { 88 },
+                );
+            }
+        }
+
+        let text_y = text_r.y + (text_r.h - 13.0) * 0.5 - 1.0;
+        if ed.text.is_empty() {
+            cv.text_in_clip(Font::Regular, 13.0, text_r.x, text_y, text_r, p.muted, placeholder);
+        } else {
+            cv.text_in_clip(
+                Font::Regular,
+                13.0,
+                text_r.x - ed.scroll_x,
+                text_y,
+                text_r,
+                p.fg,
+                &ed.text,
+            );
+        }
+
+        // Crisp vertical blinking caret at exact `ed.cursor` pixel offset
+        if p.still || ui.caret_blink_visible || ed.drag_selecting {
+            let cx = (text_r.x + caret_adv - ed.scroll_x).clamp(text_r.x, text_r.x + text_r.w - 1.8);
+            cv.rounded_ink(Rect::new(cx, r.y + 6.0, 1.8, r.h - 12.0), 0.9, p.accent, 255);
+        }
+    } else if current.is_empty() {
         cv.text_clip(Font::Regular, 13.0, text_r, p.muted, placeholder, false);
     } else {
-        let display = if editing {
-            format!("{shown}|")
-        } else {
-            shown.to_owned()
-        };
-        cv.text_clip(Font::Regular, 13.0, text_r, p.fg, &display, false);
-    }
-    if hov && inp.clicked && !editing {
-        ui.commit_edit();
-        ui.begin_edit(field, current.to_owned());
+        cv.text_clip(Font::Regular, 13.0, text_r, p.fg, current, false);
     }
 }
 
@@ -2015,14 +2349,122 @@ fn draw_nav_icon(cv: &mut Canvas, page: Page, x: f32, y: f32, col: u32) {
     }
 }
 
+fn clamp_char_boundary(s: &str, idx: usize) -> usize {
+    let mut c = idx.min(s.len());
+    while c > 0 && !s.is_char_boundary(c) {
+        c -= 1;
+    }
+    c
+}
+
 fn prev_char_boundary(s: &str, idx: usize) -> usize {
-    let c = idx.min(s.len());
+    let c = clamp_char_boundary(s, idx);
     s[..c].char_indices().next_back().map_or(0, |(i, _)| i)
 }
 
 fn next_char_boundary(s: &str, idx: usize) -> usize {
-    let c = idx.min(s.len());
+    let c = clamp_char_boundary(s, idx);
     s[c..].chars().next().map_or(s.len(), |ch| c + ch.len_utf8())
+}
+
+fn char_class(ch: char) -> u8 {
+    if ch.is_whitespace() {
+        0
+    } else if ch.is_alphanumeric() || ch == '_' {
+        1
+    } else {
+        2
+    }
+}
+
+fn prev_word_boundary(s: &str, idx: usize) -> usize {
+    let mut c = clamp_char_boundary(s, idx);
+    if c == 0 {
+        return 0;
+    }
+    while c > 0 {
+        let p = prev_char_boundary(s, c);
+        if s[p..c].chars().next().is_some_and(char::is_whitespace) {
+            c = p;
+        } else {
+            break;
+        }
+    }
+    if c == 0 {
+        return 0;
+    }
+    let p0 = prev_char_boundary(s, c);
+    let cls = s[p0..c].chars().next().map_or(0, char_class);
+    c = p0;
+    while c > 0 {
+        let p = prev_char_boundary(s, c);
+        if s[p..c].chars().next().map_or(0, char_class) == cls {
+            c = p;
+        } else {
+            break;
+        }
+    }
+    c
+}
+
+fn next_word_boundary(s: &str, idx: usize) -> usize {
+    let mut c = clamp_char_boundary(s, idx);
+    if c >= s.len() {
+        return s.len();
+    }
+    let first_cls = s[c..].chars().next().map_or(0, char_class);
+    while c < s.len() {
+        let Some(ch) = s[c..].chars().next() else {
+            break;
+        };
+        if char_class(ch) != first_cls {
+            break;
+        }
+        c += ch.len_utf8();
+    }
+    while c < s.len() {
+        let Some(ch) = s[c..].chars().next() else {
+            break;
+        };
+        if !ch.is_whitespace() {
+            break;
+        }
+        c += ch.len_utf8();
+    }
+    c
+}
+
+fn word_bounds_at(s: &str, idx: usize) -> (usize, usize) {
+    if s.is_empty() {
+        return (0, 0);
+    }
+    let c = clamp_char_boundary(s, idx);
+    let probe = if c < s.len() {
+        c
+    } else {
+        prev_char_boundary(s, c)
+    };
+    let cls = s[probe..].chars().next().map_or(0, char_class);
+    let mut lo = probe;
+    while lo > 0 {
+        let p = prev_char_boundary(s, lo);
+        if s[p..lo].chars().next().map_or(0, char_class) == cls {
+            lo = p;
+        } else {
+            break;
+        }
+    }
+    let mut hi = probe;
+    while hi < s.len() {
+        let Some(ch) = s[hi..].chars().next() else {
+            break;
+        };
+        if char_class(ch) != cls {
+            break;
+        }
+        hi += ch.len_utf8();
+    }
+    (lo, hi)
 }
 
 pub fn scale_stop_labels() -> Vec<String> {
@@ -2339,5 +2781,151 @@ mod tests {
         );
         draw_step(&mut ui, &mut cv, make_inp(sb_x, thumb_start_y + 180.0, false, false, true));
         assert!(ui.scroll_drag.is_none(), "scroll_drag should release on mouse up");
+    }
+
+    #[test]
+    fn text_input_caret_click_drag_selection_and_keyboard_editing() {
+        let now_utc = 1_796_700_000i64;
+        let snap = crate::tracker::demo_snapshot_with_team(now_utc);
+        let mut cv = Canvas::new().expect("Canvas::new");
+        let mut sync_cfg = SyncConfig::default();
+        sync_cfg.member_name = "Alex Mercer".into();
+        let mut ui = UiState::new(
+            Settings::default(),
+            sync_cfg,
+            BillingStore::default(),
+            now_utc,
+            0,
+        );
+        ui.page = Page::Team;
+        ui.lens_y = Page::Team.nav_y();
+
+        let t0 = Instant::now();
+        let make_inp = |mx: f32, my: f32, pressed: bool, down: bool, clicked: bool, now: Instant| {
+            InputState {
+                mx,
+                my,
+                pressed,
+                down,
+                clicked,
+                wheel: 0.0,
+                ctrl: false,
+                now,
+            }
+        };
+        let draw_step = |ui: &mut UiState, cv: &mut Canvas, inp: InputState| {
+            let [bg, _, _, _] = ui.settings.theme.palette();
+            cv.begin(LOGICAL_W as u32, LOGICAL_H as u32, 1.0, bg);
+            let _ = ui.draw(cv, &snap, inp, true, now_utc);
+        };
+
+        // Display name input rect in Team Sync left card:
+        // area.x = 252, lx = 270, text_r.x = 280; y = 78 + 46 + 18 + 32 + 18 = 192, h = 32
+        let inp_text_x = RAIL_W + 24.0 + 18.0 + 10.0;
+        let inp_y = HEADER_H + 14.0 + 46.0 + 18.0 + 32.0 + 18.0 + 16.0;
+
+        // 1. Click right after "Alex" (~4 chars in): caret MUST land in the middle, NOT at the end!
+        let w_alex = cv.measure(Font::Regular, 13.0, "Alex");
+        draw_step(
+            &mut ui,
+            &mut cv,
+            make_inp(inp_text_x + w_alex, inp_y, true, true, false, t0),
+        );
+        assert!(ui.last_hover_ibeam, "Hovering input must activate I-beam cursor");
+        let ed = ui.active_edit.as_ref().expect("active_edit should focus on mouse-down");
+        assert_eq!(ed.field, EditField::MemberName);
+        assert_eq!(ed.cursor, 4, "Clicking after 'Alex' must place caret at byte 4");
+        assert_eq!(ed.anchor, 4, "Single click must start with empty selection");
+
+        // 2. Drag right across " Mer" to select a substring
+        let w_alex_mer = cv.measure(Font::Regular, 13.0, "Alex Mer");
+        draw_step(
+            &mut ui,
+            &mut cv,
+            make_inp(inp_text_x + w_alex_mer, inp_y, false, true, false, t0),
+        );
+        draw_step(
+            &mut ui,
+            &mut cv,
+            make_inp(inp_text_x + w_alex_mer, inp_y, false, false, true, t0),
+        );
+        let ed = ui.active_edit.as_ref().expect("active_edit stays open after drag");
+        assert_eq!(ed.selection(), (4, 8), "Dragging across ' Mer' must select bytes 4..8");
+        assert!(!ed.drag_selecting, "drag_selecting must clear on release");
+
+        // 3. Typing replaces ONLY the selection and keeps caret right after inserted text
+        ui.on_char(' ', t0);
+        ui.on_char('N', t0);
+        let ed = ui.active_edit.as_ref().unwrap();
+        assert_eq!(ed.text, "Alex Ncer");
+        assert_eq!(ed.cursor, 6);
+
+        // 4. Keyboard navigation: Shift+Right, Ctrl+Left, BackspaceWord, Home, Paste
+        let _ = ui.on_key(Key::SelectRight, None, t0);
+        let _ = ui.on_key(Key::SelectRight, None, t0);
+        assert_eq!(ui.active_edit.as_ref().unwrap().selected_text(), "ce");
+        let _ = ui.on_key(Key::Backspace, None, t0);
+        assert_eq!(ui.active_edit.as_ref().unwrap().text, "Alex Nr");
+        let _ = ui.on_key(Key::End, None, t0);
+        let _ = ui.on_key(Key::BackspaceWord, None, t0);
+        assert_eq!(ui.active_edit.as_ref().unwrap().text, "Alex ");
+        let _ = ui.on_key(Key::Paste, Some("Nyades"), t0);
+        assert_eq!(ui.active_edit.as_ref().unwrap().text, "Alex Nyades");
+
+        // 5. Clicking again inside an ALREADY-editing input repositions the caret!
+        let click2_t = t0 + Duration::from_millis(600);
+        let w_al = cv.measure(Font::Regular, 13.0, "Al");
+        draw_step(
+            &mut ui,
+            &mut cv,
+            make_inp(inp_text_x + w_al, inp_y, true, true, false, click2_t),
+        );
+        draw_step(
+            &mut ui,
+            &mut cv,
+            make_inp(inp_text_x + w_al, inp_y, false, false, true, click2_t),
+        );
+        assert_eq!(
+            ui.active_edit.as_ref().unwrap().cursor,
+            2,
+            "Clicking inside focused input must move caret to byte 2"
+        );
+
+        // 6. Double-click selects the clicked word ("Alex"); triple-click selects all!
+        let dbl_t = click2_t + Duration::from_millis(120);
+        draw_step(
+            &mut ui,
+            &mut cv,
+            make_inp(inp_text_x + w_al, inp_y, true, true, false, dbl_t),
+        );
+        draw_step(
+            &mut ui,
+            &mut cv,
+            make_inp(inp_text_x + w_al, inp_y, false, false, true, dbl_t),
+        );
+        assert_eq!(ui.active_edit.as_ref().unwrap().selected_text(), "Alex");
+
+        let tri_t = dbl_t + Duration::from_millis(120);
+        draw_step(
+            &mut ui,
+            &mut cv,
+            make_inp(inp_text_x + w_al, inp_y, true, true, false, tri_t),
+        );
+        draw_step(
+            &mut ui,
+            &mut cv,
+            make_inp(inp_text_x + w_al, inp_y, false, false, true, tri_t),
+        );
+        assert_eq!(ui.active_edit.as_ref().unwrap().selected_text(), "Alex Nyades");
+
+        // 7. Clicking outside the input commits the edited text, unfocuses it, and clears I-beam!
+        draw_step(
+            &mut ui,
+            &mut cv,
+            make_inp(700.0, 500.0, true, true, false, tri_t + Duration::from_millis(200)),
+        );
+        assert!(ui.active_edit.is_none(), "Outside click must commit & unfocus text field");
+        assert!(!ui.last_hover_ibeam, "I-beam cursor must clear when hovering outside inputs");
+        assert_eq!(ui.sync_cfg.member_name, "Alex Nyades");
     }
 }

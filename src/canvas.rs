@@ -832,6 +832,42 @@ impl Canvas {
         self.run_span(font, px, text, width, tail).0
     }
 
+    /// Maps a logical horizontal offset `local_x` relative to the start of `text` to the
+    /// nearest UTF-8 byte boundary (snapping at each glyph's midpoint, matching native OS inputs).
+    pub fn hit_test_text(&self, font: Font, px: f32, text: &str, local_x: f32) -> usize {
+        if local_x <= 0.0 || text.is_empty() {
+            return 0;
+        }
+        let font = self.typeface(font, px);
+        let spx = px * self.scale;
+        let f_main = &self.fonts[font as usize];
+        let f_sym = &self.fonts[3];
+        let primary = f_main.as_scaled(em(f_main, spx));
+        let symbols = f_sym.as_scaled(em(f_sym, spx));
+        let target_px = local_x * self.scale;
+        let mut cx = 0.0f32;
+        for (byte_idx, ch) in text.char_indices() {
+            let gid = primary.glyph_id(ch);
+            let adv = if gid.0 != 0 {
+                primary.h_advance(gid)
+            } else {
+                let sg = symbols.glyph_id(ch);
+                if sg.0 != 0 {
+                    symbols.h_advance(sg)
+                } else if let Some((_, fb, fg)) = resolve_fallback(ch) {
+                    fb.as_scaled(em(fb, spx)).h_advance(fg)
+                } else {
+                    primary.h_advance(primary.glyph_id(' '))
+                }
+            };
+            if target_px < cx + adv * 0.5 {
+                return byte_idx;
+            }
+            cx += adv;
+        }
+        text.len()
+    }
+
     fn run_span(&self, font: Font, px: f32, text: &str, width: f32, tail: bool) -> (usize, f32) {
         let font = self.typeface(font, px);
         let spx = px * self.scale;
@@ -866,6 +902,51 @@ impl Canvas {
     }
 
     pub fn text(&mut self, font: Font, px: f32, x: f32, y: f32, rgb: u32, text: &str) {
+        self.text_clipped_bounds(font, px, x, y, 0, self.w as i32, 0, self.h as i32, rgb, text);
+    }
+
+    /// Draws `text` starting at `(x, y)` while hard-clipping all glyph pixels to `clip`
+    /// (used for horizontally scrolled text input fields so long strings never overflow).
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_in_clip(
+        &mut self,
+        font: Font,
+        px: f32,
+        x: f32,
+        y: f32,
+        clip: Rect,
+        rgb: u32,
+        text: &str,
+    ) {
+        let sc = self.scale;
+        let cx0 = ((clip.x + self.origin_x) * sc).floor().clamp(0.0, self.w as f32) as i32;
+        let cx1 = ((clip.x + clip.w + self.origin_x) * sc)
+            .ceil()
+            .clamp(0.0, self.w as f32) as i32;
+        let cy0 = ((clip.y + self.origin_y) * sc).floor().clamp(0.0, self.h as f32) as i32;
+        let cy1 = ((clip.y + clip.h + self.origin_y) * sc)
+            .ceil()
+            .clamp(0.0, self.h as f32) as i32;
+        if cx1 <= cx0 || cy1 <= cy0 {
+            return;
+        }
+        self.text_clipped_bounds(font, px, x, y, cx0, cx1, cy0, cy1, rgb, text);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn text_clipped_bounds(
+        &mut self,
+        font: Font,
+        px: f32,
+        x: f32,
+        y: f32,
+        clip_x0: i32,
+        clip_x1: i32,
+        clip_y0: i32,
+        clip_y1: i32,
+        rgb: u32,
+        text: &str,
+    ) {
         let font = self.typeface(font, px);
         let spx = px * self.scale;
         let key_px = (spx * 16.0).round() as u32;
@@ -904,28 +985,28 @@ impl Canvas {
             if let Some(gh) = g.alpha.len().checked_div(g.w) {
                 let gx0 = cx.round() as i32 + g.left;
                 let gy0 = baseline + g.top;
-                let cw = self.w as i32;
-                let ch_i = self.h as i32;
-                for row in 0..gh {
-                    let py = gy0 + row as i32;
-                    if py < 0 || py >= ch_i {
-                        continue;
-                    }
-                    let dst_row = (py as usize) * (self.w as usize);
-                    let src_row = row * g.w;
-                    for col in 0..g.w {
-                        let px_i = gx0 + col as i32;
-                        if px_i < 0 || px_i >= cw {
+                if gx0 + g.w as i32 > clip_x0 && gx0 < clip_x1 {
+                    for row in 0..gh {
+                        let py = gy0 + row as i32;
+                        if py < clip_y0 || py >= clip_y1 {
                             continue;
                         }
-                        let a = g.alpha[src_row + col];
-                        if a > 0 {
-                            let dst = &mut self.pixels[dst_row + px_i as usize];
-                            *dst = if a == 255 {
-                                rgb | 0xFF00_0000
-                            } else {
-                                blend_px(*dst, rgb, a)
-                            };
+                        let dst_row = (py as usize) * (self.w as usize);
+                        let src_row = row * g.w;
+                        for col in 0..g.w {
+                            let px_i = gx0 + col as i32;
+                            if px_i < clip_x0 || px_i >= clip_x1 {
+                                continue;
+                            }
+                            let a = g.alpha[src_row + col];
+                            if a > 0 {
+                                let dst = &mut self.pixels[dst_row + px_i as usize];
+                                *dst = if a == 255 {
+                                    rgb | 0xFF00_0000
+                                } else {
+                                    blend_px(*dst, rgb, a)
+                                };
+                            }
                         }
                     }
                 }

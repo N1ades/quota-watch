@@ -179,7 +179,7 @@ pub fn run(
 
         let mut action = UiAction::None;
         for ch in chars {
-            ui.on_char(ch);
+            ui.on_char(ch, now);
             surface.dirty = true;
         }
         for key in keys {
@@ -450,13 +450,15 @@ pub fn run(
             settings_save_due = None;
         }
 
-        // Sleep efficiently at ~0.1% idle CPU while keeping live desktop refraction responsive
+        // Sleep efficiently at ~0.1% idle CPU while keeping live desktop refraction & caret blink responsive
         let wait = if surface.dirty || ui.wants_animation() || surface.is_dragging() {
             Duration::from_millis(8)
         } else if surface.minimized() {
             Duration::from_millis(250)
         } else if want_live_refract {
             Duration::from_millis(if focused { 33 } else { 66 })
+        } else if focused && ui.active_edit.is_some() && !ui.settings.theme.reduce_motion {
+            Duration::from_millis(90)
         } else if !focused {
             Duration::from_millis(250)
         } else {

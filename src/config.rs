@@ -183,6 +183,10 @@ pub struct Settings {
     pub chat_sort_asc: bool,
     pub family_only: bool,
     pub ui_scale: u16,
+    /// When true, closing the main window hides it to the system tray and keeps background tracking alive.
+    pub close_to_tray: bool,
+    /// When true, launching Quota Watch opens directly in the system tray without popping the main window.
+    pub start_minimized: bool,
 }
 
 impl Default for Settings {
@@ -198,6 +202,8 @@ impl Default for Settings {
             chat_sort_asc: false,
             family_only: false,
             ui_scale: 100,
+            close_to_tray: true,
+            start_minimized: false,
         }
     }
 }
@@ -326,6 +332,8 @@ impl Settings {
                         s.ui_scale = n.clamp(UI_SCALE_MIN, UI_SCALE_MAX);
                     }
                 }
+                "close_to_tray" => s.close_to_tray = v == "true" || v == "1",
+                "start_minimized" => s.start_minimized = v == "true" || v == "1",
                 _ => {}
             }
         }
@@ -346,7 +354,7 @@ impl Settings {
         let [a, b, c, d] = self.theme.custom;
         let [e0, e1, e2, e3] = self.theme.custom_ext;
         format!(
-            "theme={}\ncustom={a:06X} {b:06X} {c:06X} {d:06X}\ncustom_ext={e0:06X} {e1:06X} {e2:06X} {e3:06X} {}\nhue_shift={}\nbg_opacity={}\nbg_blur={}\nglass_refraction={}\nglass_dispersion={}\nglass_depth={}\nlive_refraction={}\nreduce_motion={}\nreduce_transparency={}\npoll_secs={}\ngrace_secs={}\ngroup={}\nrange={}\nchart_mode={}\nchat_sort={}\nchat_sort_asc={}\nfamily_only={}\nui_scale={}\n",
+            "theme={}\ncustom={a:06X} {b:06X} {c:06X} {d:06X}\ncustom_ext={e0:06X} {e1:06X} {e2:06X} {e3:06X} {}\nhue_shift={}\nbg_opacity={}\nbg_blur={}\nglass_refraction={}\nglass_dispersion={}\nglass_depth={}\nlive_refraction={}\nreduce_motion={}\nreduce_transparency={}\npoll_secs={}\ngrace_secs={}\ngroup={}\nrange={}\nchart_mode={}\nchat_sort={}\nchat_sort_asc={}\nfamily_only={}\nui_scale={}\nclose_to_tray={}\nstart_minimized={}\n",
             self.theme.index,
             self.theme.custom_ext_mask,
             self.theme.hue_shift,
@@ -367,6 +375,8 @@ impl Settings {
             self.chat_sort_asc,
             self.family_only,
             self.ui_scale,
+            self.close_to_tray,
+            self.start_minimized,
         )
     }
 
@@ -410,6 +420,8 @@ mod tests {
             chat_sort_asc: true,
             family_only: true,
             ui_scale: 125,
+            close_to_tray: false,
+            start_minimized: true,
         };
         assert_eq!(Settings::parse(&s.encode()), s);
         let bad = Settings::parse(

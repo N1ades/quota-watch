@@ -1362,5 +1362,126 @@ mod tests {
             crate::canvas::write_rgb_png(&dir.join(format!("{name}.png")), w, h, &out)
                 .expect("write png");
         }
+
+        // Also render an audit frame of Team Sync with an active mid-string caret + selection
+        // AND the new Apple Liquid Glass 2026 system tray right-click menu!
+        {
+            let mut settings = Settings::default();
+            settings.theme.apply_glass_preset(2);
+            settings.theme.reduce_motion = true;
+            let mut sync_cfg = SyncConfig::default();
+            sync_cfg.enabled = true;
+            sync_cfg.member_name = "Alex Nyades".into();
+            sync_cfg.group_code = "QW-7F4K-9M2P-X8V3-R5Q1".into();
+            let mut ui = UiState::new(settings, sync_cfg, BillingStore::default(), now_utc, 0);
+            ui.page = Page::Team;
+            ui.lens_y = Page::Team.nav_y();
+            ui.begin_edit_at(crate::ui::EditField::MemberName, "Alex Nyades".into(), 5, 300.0, Instant::now());
+            if let Some(ed) = &mut ui.active_edit {
+                ed.anchor = 5;
+                ed.cursor = 11;
+                ed.drag_selecting = false;
+            }
+            let [bg, _, _, _] = ui.settings.theme.palette();
+            cv.begin(w, h, 1.0, bg);
+            ui.draw(
+                &mut cv,
+                &snap,
+                InputState {
+                    mx: -100.0,
+                    my: -100.0,
+                    pressed: false,
+                    down: false,
+                    clicked: false,
+                    wheel: 0.0,
+                    ctrl: false,
+                    now: Instant::now(),
+                },
+                true,
+                now_utc,
+            );
+            pass.paint(&ctx, &rt_tex, w, h, &cv, &cv.glass, Some((&desk_dark_tex, desk_dark_srv.as_ref())))
+                .expect("paint team input");
+            let mut out = vec![0u32; (w * h) as usize];
+            unsafe {
+                ctx.CopyResource(&stage, &rt_tex);
+                let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+                ctx.Map(&stage, 0, D3D11_MAP_READ, 0, Some(&raw mut m)).expect("map");
+                let data = std::slice::from_raw_parts(m.pData.cast::<u8>(), (m.RowPitch as usize) * h as usize);
+                for y in 0..h {
+                    let row = &data[y as usize * m.RowPitch as usize..];
+                    for x in 0..w {
+                        let o = x as usize * 4;
+                        out[(y * w + x) as usize] =
+                            0xFF00_0000 | (u32::from(row[o + 2]) << 16) | (u32::from(row[o + 1]) << 8) | u32::from(row[o]);
+                    }
+                }
+                ctx.Unmap(&stage, 0);
+            }
+            crate::canvas::write_rgb_png(&dir.join("refract_team_input.png"), w, h, &out).expect("write png");
+
+            // Render Liquid Glass 2026 Tray Right-Click Menu at 2x HiDPI crispness
+            let tw = crate::popup::WIDTH * 2;
+            let th = crate::popup::HEIGHT * 2;
+            let t_rt = create_tex(
+                &dev,
+                tw,
+                th,
+                1,
+                (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+            )
+            .expect("tray rt");
+            let mut t_stage_desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { t_rt.GetDesc(&raw mut t_stage_desc) };
+            t_stage_desc.Usage = D3D11_USAGE_STAGING;
+            t_stage_desc.BindFlags = 0;
+            t_stage_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            let mut t_stage = None;
+            unsafe { dev.CreateTexture2D(&raw const t_stage_desc, None, Some(&raw mut t_stage)).expect("tray stage") };
+            let t_stage = t_stage.unwrap();
+
+            let mut t_cv = Canvas::new().expect("tray canvas");
+            let hover_t = [0.0, 1.0, 0.0, 0.0, 0.0];
+            let press_t = [0.0; 5];
+            crate::popup::render_menu(
+                &mut t_cv,
+                settings.theme,
+                crate::canvas::Accessibility::default(),
+                true,
+                tw,
+                th,
+                2.0,
+                "Quota Watch",
+                "74% · 79%",
+                true,
+                Some(1),
+                None,
+                &hover_t,
+                &press_t,
+                1.0,
+                (120.0, 105.0),
+            );
+            let t_pass = Pass::new(dev.clone(), tw, th).expect("tray pass");
+            t_pass
+                .paint(&ctx, &t_rt, tw, th, &t_cv, &t_cv.glass, Some((&desk_dark_tex, desk_dark_srv.as_ref())))
+                .expect("paint tray menu");
+            let mut tout = vec![0u32; (tw * th) as usize];
+            unsafe {
+                ctx.CopyResource(&t_stage, &t_rt);
+                let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+                ctx.Map(&t_stage, 0, D3D11_MAP_READ, 0, Some(&raw mut m)).expect("map");
+                let data = std::slice::from_raw_parts(m.pData.cast::<u8>(), (m.RowPitch as usize) * th as usize);
+                for y in 0..th {
+                    let row = &data[y as usize * m.RowPitch as usize..];
+                    for x in 0..tw {
+                        let o = x as usize * 4;
+                        tout[(y * tw + x) as usize] =
+                            0xFF00_0000 | (u32::from(row[o + 2]) << 16) | (u32::from(row[o + 1]) << 8) | u32::from(row[o]);
+                    }
+                }
+                ctx.Unmap(&t_stage, 0);
+            }
+            crate::canvas::write_rgb_png(&dir.join("refract_tray_menu.png"), tw, th, &tout).expect("write tray png");
+        }
     }
 }

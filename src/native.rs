@@ -248,18 +248,29 @@ pub enum Key {
     PreviousPage,
     Left,
     Right,
+    SelectLeft,
+    SelectRight,
+    WordLeft,
+    WordRight,
+    SelectWordLeft,
+    SelectWordRight,
     Up,
     Down,
     Home,
     End,
+    SelectHome,
+    SelectEnd,
     Enter,
     Escape,
     Space,
     Backspace,
+    BackspaceWord,
     Delete,
+    DeleteWord,
     SelectAll,
     Paste,
     Copy,
+    Cut,
     ScaleUp,
     ScaleDown,
     ScaleReset,
@@ -320,6 +331,7 @@ thread_local! {
     static IN_SIZEMOVE: Cell<bool> = const { Cell::new(false) };
     static LAST_DRAG_PAINT: Cell<Option<Instant>> = const { Cell::new(None) };
     static DRAG_REGION: RefCell<DragRegion> = RefCell::new(DragRegion::default());
+    static DESIRED_CURSOR: Cell<usize> = const { Cell::new(32512) };
 }
 
 fn with_active_scene<F: FnOnce(&mut compositor::Scene)>(f: F) {
@@ -354,21 +366,55 @@ fn post(e: Event) {
 }
 
 fn map_vk(vk: usize, ctrl: bool, shift: bool, repeat: bool) -> Option<Key> {
-    if repeat && !matches!(vk, 8 | 37 | 38 | 39 | 40 | 46) {
+    if repeat && !matches!(vk, 8 | 35 | 36 | 37 | 38 | 39 | 40 | 46) {
         return None;
     }
     Some(match vk {
-        8 => Key::Backspace,
+        8 => {
+            if ctrl {
+                Key::BackspaceWord
+            } else {
+                Key::Backspace
+            }
+        }
         13 => Key::Enter,
         27 => Key::Escape,
         32 => Key::Space,
-        35 => Key::End,
-        36 => Key::Home,
-        37 => Key::Left,
+        35 => {
+            if shift {
+                Key::SelectEnd
+            } else {
+                Key::End
+            }
+        }
+        36 => {
+            if shift {
+                Key::SelectHome
+            } else {
+                Key::Home
+            }
+        }
+        37 => match (ctrl, shift) {
+            (true, true) => Key::SelectWordLeft,
+            (true, false) => Key::WordLeft,
+            (false, true) => Key::SelectLeft,
+            (false, false) => Key::Left,
+        },
         38 => Key::Up,
-        39 => Key::Right,
+        39 => match (ctrl, shift) {
+            (true, true) => Key::SelectWordRight,
+            (true, false) => Key::WordRight,
+            (false, true) => Key::SelectRight,
+            (false, false) => Key::Right,
+        },
         40 => Key::Down,
-        46 => Key::Delete,
+        46 => {
+            if ctrl {
+                Key::DeleteWord
+            } else {
+                Key::Delete
+            }
+        }
         9 => match (ctrl, shift) {
             (true, true) => Key::PreviousPage,
             (true, false) => Key::NextPage,
@@ -378,6 +424,7 @@ fn map_vk(vk: usize, ctrl: bool, shift: bool, repeat: bool) -> Option<Key> {
         65 if ctrl => Key::SelectAll,
         67 if ctrl => Key::Copy,
         86 if ctrl => Key::Paste,
+        88 if ctrl => Key::Cut,
         83 if ctrl && shift => Key::Screenshot,
         0xBB | 0x6B if ctrl => Key::ScaleUp,
         0xBD | 0x6D if ctrl => Key::ScaleDown,
@@ -519,8 +566,22 @@ unsafe extern "system" fn window_proc(h: H, msg: u32, w: usize, l: isize) -> isi
             }
         }
         0x0215 => post(Event::LostCapture),
+        0x0020 => {
+            // WM_SETCURSOR: keep our chosen I-beam / hand / arrow cursor steady without Win32 flicker.
+            if (l & 0xFFFF) == 1 {
+                let id = DESIRED_CURSOR.with(Cell::get);
+                unsafe {
+                    let _ = SetCursor(LoadCursorW(0, std::ptr::dangling::<u16>().with_addr(id)));
+                }
+                return 1;
+            }
+            return unsafe { DefWindowProcW(h, msg, w, l) };
+        }
         0x0102 => {
-            if w >= 32 && unsafe { GetKeyState(17) >= 0 } {
+            // Allow normal typing AND AltGr (Ctrl+Alt on European layouts) while filtering Ctrl+A/C/V/X.
+            let ctrl = unsafe { GetKeyState(17) < 0 };
+            let alt = unsafe { GetKeyState(18) < 0 };
+            if w >= 32 && (!ctrl || alt) {
                 post(Event::Char(w as u16));
             }
         }
@@ -927,10 +988,6 @@ impl Surface {
     }
 
     pub fn set_cursor(&self, ibeam: bool, hand: bool) {
-        let mut pt = Point::default();
-        if unsafe { GetCursorPos(&raw mut pt) == 0 || WindowFromPoint(pt) != self.hwnd } {
-            return;
-        }
         let id = if ibeam {
             32513usize
         } else if hand {
@@ -938,6 +995,11 @@ impl Surface {
         } else {
             32512usize
         };
+        DESIRED_CURSOR.with(|c| c.set(id));
+        let mut pt = Point::default();
+        if unsafe { GetCursorPos(&raw mut pt) == 0 || WindowFromPoint(pt) != self.hwnd } {
+            return;
+        }
         unsafe {
             let _ = SetCursor(LoadCursorW(0, std::ptr::dangling::<u16>().with_addr(id)));
         }

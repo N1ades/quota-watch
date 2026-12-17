@@ -112,6 +112,18 @@ impl Collector {
         self.shared.0.lock().unwrap().tray_tip.clone()
     }
 
+    pub fn tray_badge(&self) -> String {
+        let g = self.shared.0.lock().unwrap();
+        let snap = g.tracker.snapshot();
+        if snap.connected {
+            let gw = snap.bucket(crate::antigravity::BucketId::GeminiWeekly);
+            let cw = snap.bucket(crate::antigravity::BucketId::ThirdPartyWeekly);
+            format!("{:.0}% · {:.0}%", gw.remaining_pct, cw.remaining_pct)
+        } else {
+            "Offline".into()
+        }
+    }
+
     pub fn apply(&self, settings: Settings) {
         let (lock, cv) = &*self.shared;
         let mut s = lock.lock().unwrap();
