@@ -3,10 +3,10 @@
 
 use super::{
     EditField, Paint, UiAction, UiState, anim_key, anim_step, draw_btn, draw_card, draw_input,
-    draw_segment, draw_toggle, group_index, group_tabs,
+    draw_segment, draw_toggle, group_index, group_tabs, spring_step,
 };
 use crate::antigravity::BucketId;
-use crate::canvas::{Canvas, Font, Rect};
+use crate::canvas::{Canvas, Font, GlassCorner, GlassKind, Rect};
 use crate::config::ModelGroup;
 use crate::native::InputState;
 use crate::sync;
@@ -111,31 +111,12 @@ pub fn draw(
 
     cv.text(Font::Semibold, 12.0, lx, y, p.muted, "Member color");
     y += 22.0;
+    let cy = y + 8.0;
     for i in 0..6u8 {
         let cx = lx + 14.0 + f32::from(i) * 34.0;
-        let cy = y + 8.0;
         let hit = Rect::new(cx - 13.0, cy - 13.0, 26.0, 26.0);
         cv.register(hit);
-        let col = sync::peer_color(i, p.dark);
-        let selected = ui.sync_cfg.color_idx % 6 == i;
-        let hov = hit.contains(inp.mx, inp.my);
-        let ht = anim_step(0x7e00 + u64::from(i), if hov { 1.0 } else { 0.0 }, 24.0);
-        let pt = anim_step(
-            0x7e10 + u64::from(i),
-            if hov && inp.down { 1.0 } else { 0.0 },
-            34.0,
-        );
-        if selected || ht > 0.02 {
-            let rr = 12.0 + 1.0 * ht - 0.8 * pt;
-            cv.ring(
-                Rect::new(cx - rr, cy - rr, rr * 2.0, rr * 2.0),
-                rr,
-                if selected { 2.0 } else { 1.2 },
-                if selected { p.fg } else { p.muted },
-            );
-        }
-        cv.dot(cx, cy, (if selected { 8.5 } else { 9.3 }) + 0.8 * ht - 0.9 * pt, col);
-        if hov && inp.clicked {
+        if hit.contains(inp.mx, inp.my) && inp.clicked {
             ui.sync_cfg.color_idx = i;
             ui.sync_dirty = true;
             if ui.sync_cfg.enabled {
@@ -144,6 +125,60 @@ pub fn draw(
             }
         }
     }
+    let cur_col_idx = ui.sync_cfg.color_idx % 6;
+    let (sel_f, sel_vel) = spring_step(0x7e20_0001, f32::from(cur_col_idx), 340.0, 25.0);
+    let sel_cx = lx + 14.0 + sel_f * 34.0;
+    let sel_speed = sel_vel.abs();
+    let sel_motion = (sel_speed / 12.0).clamp(0.0, 1.0);
+    let sel_stretch = (sel_speed * 0.95).min(14.0);
+    let ring_r = 12.4 + 0.8 * sel_motion;
+    let ring_rect = Rect::new(
+        sel_cx - ring_r - sel_stretch * 0.5,
+        cy - ring_r,
+        ring_r * 2.0 + sel_stretch,
+        ring_r * 2.0,
+    );
+    if !p.solid && sel_motion > 0.06 {
+        cv.push_glass(
+            ring_rect.inflate(1.5),
+            ring_r + 1.5,
+            GlassCorner::Capsule,
+            GlassKind::ActiveBlob,
+            3,
+            sync::peer_color(cur_col_idx, p.dark),
+            0.22 * sel_motion,
+            1.0,
+            0.0,
+            1.0,
+            1.25,
+        );
+    }
+    for i in 0..6u8 {
+        let cx = lx + 14.0 + f32::from(i) * 34.0;
+        let hit = Rect::new(cx - 13.0, cy - 13.0, 26.0, 26.0);
+        let col = sync::peer_color(i, p.dark);
+        let selected = cur_col_idx == i;
+        let hov = hit.contains(inp.mx, inp.my);
+        let ht = anim_step(0x7e00 + u64::from(i), if hov { 1.0 } else { 0.0 }, 24.0);
+        let pt = anim_step(
+            0x7e10 + u64::from(i),
+            if hov && inp.down { 1.0 } else { 0.0 },
+            34.0,
+        );
+        if !selected && ht > 0.02 {
+            let rr = 12.0 + 1.0 * ht - 0.8 * pt;
+            cv.ring(
+                Rect::new(cx - rr, cy - rr, rr * 2.0, rr * 2.0),
+                rr,
+                1.2,
+                p.muted,
+            );
+        }
+        let prox = (1.0 - (f32::from(i) - sel_f).abs()).clamp(0.0, 1.0);
+        let dot_r = (9.3 - 0.8 * prox) + 0.8 * ht - 0.9 * pt;
+        cv.dot(cx, cy, dot_r, col);
+    }
+    cv.ring(ring_rect, ring_r, 2.0, p.fg);
     y += 32.0;
 
     cv.text(
@@ -520,6 +555,21 @@ pub fn draw(
                     p.panel,
                 );
             }
+        }
+        if let Some((frac, _)) = super::overview::cycle_elapsed(bucket, b.reset_ts, now_utc) {
+            let nx = (bar.x + frac * bar.w).clamp(bar.x + 1.5, bar.x + bar.w - 1.5);
+            cv.rounded_ink(
+                Rect::new(nx - 2.3, bar.y - 2.0, 4.6, bar.h + 4.0),
+                2.3,
+                if p.dark { 0x09_0b10 } else { 0xff_ffff },
+                200,
+            );
+            cv.rounded_ink(
+                Rect::new(nx - 1.2, bar.y - 1.2, 2.4, bar.h + 2.4),
+                1.2,
+                if p.dark { 0xff_ffff } else { 0x16_1820 },
+                245,
+            );
         }
     }
 

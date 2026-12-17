@@ -3,8 +3,9 @@
 //! and Software Updates sheet.
 
 use super::{
-    EditField, Overlay, Paint, Startup, UiAction, UiState, anim_key, anim_step, anim_step_from,
-    draw_btn, draw_input, draw_segment, draw_slider, draw_toggle, scale_stop_labels,
+    EditField, Overlay, Paint, Startup, UiAction, UiState, anim_key, anim_peek, anim_step,
+    anim_step_from, draw_btn, draw_input, draw_segment, draw_slider, draw_toggle,
+    scale_stop_labels, spring_peek, spring_step_px, spring_step_snap,
 };
 use crate::canvas::{Canvas, Font, GlassCorner, GlassKind, Rect};
 use crate::config::UI_SCALE_STOPS;
@@ -387,12 +388,32 @@ fn draw_appearance(
     // ── Left Column: 6 Theme Presets + 8 Element Color Groups (popover) + UI Scale ──
     cv.text(Font::Semibold, 11.5, lx, top_y, p.muted, "THEME PRESET");
     let pw = (col_w - 16.0) / 3.0;
-    for i in 0..6u8 {
+    let preset_rect = |i: u8| -> Rect {
         let row = (i / 3) as f32;
         let col = (i % 3) as f32;
-        let r = Rect::new(lx + col * (pw + 8.0), top_y + 20.0 + row * 40.0, pw, 33.0);
-        let active = ui.settings.theme.index == i && ui.settings.theme.custom_ext_mask == 0;
+        Rect::new(lx + col * (pw + 8.0), top_y + 20.0 + row * 40.0, pw, 33.0)
+    };
+    // Detect preset clicks FIRST so the 2D Liquid Glass capsule glides on frame 0!
+    for i in 0..6u8 {
+        let r = preset_rect(i);
         cv.register(r);
+        if r.contains(inp.mx, inp.my) && inp.clicked {
+            ui.commit_edit();
+            ui.settings.theme.apply_preset(i);
+            if let Some(open_slot) = ui.color_popup {
+                let c = ui.settings.theme.color_slot(open_slot);
+                let (h, s, v) = theme::rgb_to_hsv(c);
+                ui.picker_hsv = Some((open_slot, h, s, v));
+            }
+        }
+    }
+    let active_preset = (ui.settings.theme.custom_ext_mask == 0 && ui.settings.theme.index < 6)
+        .then_some(ui.settings.theme.index);
+
+    // Base recessed preset buttons
+    for i in 0..6u8 {
+        let r = preset_rect(i);
+        let active = active_preset == Some(i);
         let hov = r.contains(inp.mx, inp.my);
         let ht = anim_step(0xaa10 + u64::from(i), if hov { 1.0 } else { 0.0 }, 22.0);
         let pt = anim_step(
@@ -401,40 +422,91 @@ fn draw_appearance(
             34.0,
         );
         let dr = r.inflate(-1.0 * pt + 0.25 * ht * (1.0 - pt));
-        let fill = if active {
-            theme::blend(p.raised, p.accent, 0.24 + 0.08 * ht)
-        } else {
-            theme::blend(p.raised, p.fg, 0.09 * ht)
-        };
+        let fill = theme::blend(p.raised, p.fg, 0.09 * ht);
         cv.rounded(dr, 9.0, fill, 255);
         if p.solid {
-            cv.ring_alpha(
-                dr,
-                9.0,
-                if active { 1.6 } else { 1.0 },
-                if active { p.accent } else { p.line },
-                if active { 255 } else { (165.0 + 70.0 * ht) as u8 },
-            );
+            if !active {
+                cv.ring_alpha(dr, 9.0, 1.0, p.line, (165.0 + 70.0 * ht) as u8);
+            }
         } else {
             cv.push_glass(
                 dr,
                 9.0,
                 GlassCorner::Squircle,
-                if active {
-                    GlassKind::ActiveBlob
-                } else {
-                    GlassKind::Button
-                },
+                GlassKind::Button,
                 1,
                 fill,
-                if active { 0.58 } else { 0.44 },
-                ht,
+                0.42,
+                if active { 0.0 } else { ht },
                 pt,
-                if active { 1.0 } else { 0.0 },
-                0.82 + 0.14 * pt,
+                0.0,
+                0.80 + 0.12 * pt,
             );
         }
-        // 4-color mini swatch strip
+    }
+
+    // ONE unified 2D gliding Liquid Glass capsule across the 2x3 Theme Preset grid!
+    let prev_pr_vis = anim_peek(0xaa50_0003).unwrap_or(if active_preset.is_some() { 1.0 } else { 0.0 });
+    let pr_vis = anim_step(
+        0xaa50_0003,
+        if active_preset.is_some() { 1.0 } else { 0.0 },
+        24.0,
+    );
+    let pr_snap = active_preset.is_some() && prev_pr_vis <= 0.02;
+    let tgt_pcol = active_preset
+        .map(|i| (i % 3) as f32)
+        .or_else(|| spring_peek(0xaa50_0001))
+        .unwrap_or(0.0);
+    let tgt_prow = active_preset
+        .map(|i| (i / 3) as f32)
+        .or_else(|| spring_peek(0xaa50_0002))
+        .unwrap_or(0.0);
+    let (pcol_f, pvx) = spring_step_snap(0xaa50_0001, tgt_pcol, 330.0, 24.5, pr_snap);
+    let (prow_f, pvy) = spring_step_snap(0xaa50_0002, tgt_prow, 330.0, 24.5, pr_snap);
+    if pr_vis > 0.01 {
+        let pmotion = ((pvx * pvx + pvy * pvy).sqrt() / 10.0).clamp(0.0, 1.0);
+        let sx = (pvx.abs() * 1.6).min(12.0);
+        let sy = (pvy.abs() * 1.5).min(8.0);
+        let bx = lx + pcol_f * (pw + 8.0) - sx * 0.5;
+        let by = top_y + 20.0 + prow_f * 40.0 - sy * 0.5;
+        let blob = Rect::new(bx, by, pw + sx, 33.0 + sy);
+        let bhov = blob.contains(inp.mx, inp.my);
+        let bpt = anim_step(
+            0xaa50_0004,
+            if bhov && inp.down { 1.0 } else { 0.0 },
+            32.0,
+        );
+        let bdraw = blob.inflate(-1.0 * bpt);
+        let bfill = theme::blend(p.raised, p.accent, 0.24 + 0.08 * if bhov { 1.0 } else { 0.0 });
+        if p.solid {
+            cv.rounded(bdraw, 9.0, bfill, (255.0 * pr_vis) as u8);
+            cv.ring_alpha(bdraw, 9.0, 1.6, p.accent, (255.0 * pr_vis) as u8);
+        } else {
+            cv.push_glass(
+                bdraw,
+                9.0,
+                GlassCorner::Squircle,
+                GlassKind::ActiveBlob,
+                2,
+                bfill,
+                (0.60 - 0.18 * pmotion) * pr_vis,
+                (if bhov { 0.85_f32 } else { 0.30_f32 }).max(0.95 * pmotion) * pr_vis,
+                bpt,
+                pr_vis,
+                0.88 + 0.50 * pmotion + 0.16 * bpt,
+            );
+        }
+    }
+
+    // Crisp swatches & labels on top of the gliding 2D capsule
+    for i in 0..6u8 {
+        let r = preset_rect(i);
+        let hov = r.contains(inp.mx, inp.my);
+        let ht = anim_peek(0xaa10 + u64::from(i)).unwrap_or(0.0);
+        let pt = anim_peek(0xaa20 + u64::from(i)).unwrap_or(0.0);
+        let dr = r.inflate(-1.0 * pt + 0.25 * ht * (1.0 - pt));
+        let dist = (((i % 3) as f32 - pcol_f).hypot((i / 3) as f32 - prow_f)).clamp(0.0, 1.0);
+        let prox = (1.0 - dist) * pr_vis;
         let pr = PRESETS[usize::from(i)];
         for (si, &sw_col) in pr.iter().enumerate() {
             cv.fill_ink(
@@ -451,7 +523,7 @@ fn draw_appearance(
             210,
         );
         cv.text_clip(
-            if active || hov {
+            if prox > 0.5 || hov {
                 Font::Semibold
             } else {
                 Font::Regular
@@ -462,29 +534,40 @@ fn draw_appearance(
             NAMES[usize::from(i)],
             false,
         );
-        if hov && inp.clicked {
-            ui.commit_edit();
-            ui.settings.theme.apply_preset(i);
-            if let Some(open_slot) = ui.color_popup {
-                let c = ui.settings.theme.color_slot(open_slot);
-                let (h, s, v) = theme::rgb_to_hsv(c);
-                ui.picker_hsv = Some((open_slot, h, s, v));
-            }
-        }
     }
 
     cv.fill_ink(Rect::new(lx, top_y + 106.0, col_w, 1.0), p.line, 150);
     cv.text(Font::Semibold, 11.5, lx, top_y + 118.0, p.muted, "ELEMENT COLORS");
 
-    // 8 Element Color Group chips — clicking any chip opens/switches the floating Color Picker popover.
-    for (i, &label) in GROUP_LABELS.iter().enumerate() {
+    // Detect Element Color chip clicks FIRST so the 2D highlight & floating Color Popover glide immediately!
+    let pop_blocks_ptr = ui.color_popup.is_some_and(|open| {
+        color_popover_rect(modal, open.min(COLOR_SLOT_COUNT - 1), lw, lh)
+            .contains(raw_inp.mx, raw_inp.my)
+    });
+    for i in 0..COLOR_SLOT_COUNT {
         let r = color_chip_rect(modal, i);
         cv.register(r);
-        let hov = r.contains(raw_inp.mx, raw_inp.my)
-            && !ui.color_popup.is_some_and(|open| {
-                color_popover_rect(modal, open, lw, lh).contains(raw_inp.mx, raw_inp.my)
-            });
-        let open = ui.color_popup == Some(i);
+        let hov = r.contains(raw_inp.mx, raw_inp.my) && !pop_blocks_ptr;
+        if hov && raw_inp.clicked && ui.drag_slider.is_none() && ui.modal_drag_anchor.is_none() {
+            ui.commit_edit();
+            if ui.color_popup == Some(i) {
+                ui.color_popup = None;
+            } else {
+                ui.color_slot = i;
+                ui.color_popup = Some(i);
+                let col = ui.settings.theme.color_slot(i);
+                let (h, s, v) = theme::rgb_to_hsv(col);
+                ui.picker_hsv = Some((i, h, s, v));
+            }
+        }
+    }
+
+    // Base Element Color chips
+    let open_slot = ui.color_popup.map(|s| s.min(COLOR_SLOT_COUNT - 1));
+    for i in 0..COLOR_SLOT_COUNT {
+        let r = color_chip_rect(modal, i);
+        let hov = r.contains(raw_inp.mx, raw_inp.my) && !pop_blocks_ptr;
+        let open = open_slot == Some(i);
         let ht = anim_step(0xab10 + i as u64, if hov { 1.0 } else { 0.0 }, 22.0);
         let pt = anim_step(
             0xab20 + i as u64,
@@ -492,40 +575,89 @@ fn draw_appearance(
             34.0,
         );
         let dr = r.inflate(-1.0 * pt + 0.3 * ht * (1.0 - pt));
-        let fill = if open {
-            theme::blend(p.raised, p.accent, 0.24)
-        } else {
-            theme::blend(p.raised, p.fg, 0.09 * ht)
-        };
+        let fill = theme::blend(p.raised, p.fg, 0.09 * ht);
         cv.rounded(dr, 9.0, fill, 255);
         if p.solid {
-            cv.ring_alpha(
-                dr,
-                9.0,
-                if open { 1.6 } else { 1.0 },
-                if open { p.accent } else { p.line },
-                if open { 255 } else { (165.0 + 75.0 * ht) as u8 },
-            );
+            if !open {
+                cv.ring_alpha(dr, 9.0, 1.0, p.line, (165.0 + 75.0 * ht) as u8);
+            }
         } else {
             cv.push_glass(
                 dr,
                 9.0,
                 GlassCorner::Squircle,
-                if open {
-                    GlassKind::ActiveBlob
-                } else {
-                    GlassKind::Button
-                },
+                GlassKind::Button,
                 1,
                 fill,
-                if open { 0.58 } else { 0.44 },
-                ht,
+                0.42,
+                if open { 0.0 } else { ht },
                 pt,
-                if open { 1.0 } else { 0.0 },
-                0.80 + 0.16 * pt,
+                0.0,
+                0.80 + 0.14 * pt,
             );
         }
+    }
 
+    // ONE unified 2D gliding Liquid Glass capsule across the 2x4 Element Color chips!
+    let prev_ch_vis = anim_peek(0xab50_0003).unwrap_or(0.0);
+    let ch_vis = anim_step(
+        0xab50_0003,
+        if open_slot.is_some() { 1.0 } else { 0.0 },
+        24.0,
+    );
+    let ch_snap = open_slot.is_some() && prev_ch_vis <= 0.02;
+    let tgt_ccol = open_slot
+        .map(|s| (s % 2) as f32)
+        .or_else(|| spring_peek(0xab50_0001))
+        .unwrap_or(0.0);
+    let tgt_crow = open_slot
+        .map(|s| (s / 2) as f32)
+        .or_else(|| spring_peek(0xab50_0002))
+        .unwrap_or(0.0);
+    let (ccol_f, cvx) = spring_step_snap(0xab50_0001, tgt_ccol, 330.0, 24.5, ch_snap);
+    let (crow_f, cvy) = spring_step_snap(0xab50_0002, tgt_crow, 330.0, 24.5, ch_snap);
+    let chip_w = (col_w - 8.0) * 0.5;
+    if ch_vis > 0.01 {
+        let cmotion = ((cvx * cvx + cvy * cvy).sqrt() / 10.0).clamp(0.0, 1.0);
+        let sx = (cvx.abs() * 1.8).min(14.0);
+        let sy = (cvy.abs() * 1.6).min(10.0);
+        let bx = lx + ccol_f * (chip_w + 8.0) - sx * 0.5;
+        let by = top_y + 138.0 + crow_f * 42.0 - sy * 0.5;
+        let blob = Rect::new(bx, by, chip_w + sx, 34.0 + sy);
+        let bfill = theme::blend(p.raised, p.accent, 0.24);
+        if p.solid {
+            cv.rounded(blob, 9.0, bfill, (255.0 * ch_vis) as u8);
+            cv.ring_alpha(blob, 9.0, 1.6, p.accent, (255.0 * ch_vis) as u8);
+        } else {
+            cv.push_glass(
+                blob,
+                9.0,
+                GlassCorner::Squircle,
+                GlassKind::ActiveBlob,
+                2,
+                bfill,
+                (0.60 - 0.18 * cmotion) * ch_vis,
+                (0.45 + 0.50 * cmotion) * ch_vis,
+                0.0,
+                ch_vis,
+                0.88 + 0.52 * cmotion,
+            );
+        }
+    }
+
+    // Crisp swatches, labels & hex tags on top of the 2D gliding Element Color capsule
+    for (i, &label) in GROUP_LABELS.iter().enumerate() {
+        let r = color_chip_rect(modal, i);
+        let hov = r.contains(raw_inp.mx, raw_inp.my) && !pop_blocks_ptr;
+        let open = open_slot == Some(i);
+        let ht = anim_peek(0xab10 + i as u64).unwrap_or(0.0);
+        let pt = anim_peek(0xab20 + i as u64).unwrap_or(0.0);
+        let dr = r.inflate(-1.0 * pt + 0.3 * ht * (1.0 - pt));
+        let fill = if open {
+            theme::blend(p.raised, p.accent, 0.24)
+        } else {
+            theme::blend(p.raised, p.fg, 0.09 * ht)
+        };
         let col = ui.settings.theme.color_slot(i);
         let dot_r = 6.0 + 0.8 * ht;
         cv.dot(dr.x + 15.0, dr.y + dr.h * 0.5, dot_r, col);
@@ -566,18 +698,6 @@ fn draw_appearance(
             },
             &hex_tag,
         );
-
-        if hov && raw_inp.clicked && ui.drag_slider.is_none() && ui.modal_drag_anchor.is_none() {
-            ui.commit_edit();
-            if ui.color_popup == Some(i) {
-                ui.color_popup = None;
-            } else {
-                ui.color_slot = i;
-                ui.color_popup = Some(i);
-                let (h, s, v) = theme::rgb_to_hsv(col);
-                ui.picker_hsv = Some((i, h, s, v));
-            }
-        }
     }
 
     // ── UI Scale cleanly anchored at bottom of Left Column ──
@@ -902,10 +1022,16 @@ fn draw_color_popover(
     p: Paint,
     ui: &mut UiState,
     slot: usize,
-    pop: Rect,
+    target_pop: Rect,
     inp: InputState,
 ) {
-    let pop_t = anim_step_from(0xc010_0000 + slot as u64, 0.0, 1.0, 30.0);
+    // Shared entrance spring + gliding (x, y) spring so switching element chips glides the popover!
+    let pop_t = anim_step_from(0xc010_0000, 0.0, 1.0, 28.0);
+    let snap_pos = ui.modal_drag_anchor.is_some();
+    let (px, _) = spring_step_px(0xc010_0001, target_pop.x, 300.0, 25.0, snap_pos);
+    let (py, _) = spring_step_px(0xc010_0002, target_pop.y, 300.0, 25.0, snap_pos);
+    let pop = Rect::new(px, py, target_pop.w, target_pop.h);
+
     let inset = -4.0 * (1.0 - pop_t);
     let vis_pop = Rect::new(
         pop.x - inset,
@@ -1077,7 +1203,7 @@ fn draw_color_popover(
         ui.settings.theme.set_color_slot(slot, next);
     }
 
-    // ── 12 Role-Aware Quick Swatches ──
+    // ── 12 Role-Aware Quick Swatches with Gliding Selection Ring ──
     let sw_y = hue_r.y + hue_r.h + 12.0;
     let swatches = if matches!(slot, 0 | 1 | 4 | 5) {
         &SURFACE_SWATCHES
@@ -1085,22 +1211,51 @@ fn draw_color_popover(
         &INK_SWATCHES
     };
     let step = iw / 12.0;
-    let live_now = ui.settings.theme.color_slot(slot);
     for (i, &c) in swatches.iter().enumerate() {
         let cx = ix + (i as f32 + 0.5) * step;
         let cy = sw_y + 10.0;
         let hit = Rect::new(cx - 11.0, cy - 11.0, 22.0, 22.0);
         cv.register(hit);
+        if hit.contains(inp.mx, inp.my) && inp.clicked {
+            ui.commit_edit();
+            ui.settings.theme.set_color_slot(slot, c);
+            let (nh, ns, nv) = theme::rgb_to_hsv(c);
+            ui.picker_hsv = Some((slot, nh, ns, nv));
+        }
+    }
+    let live_now = ui.settings.theme.color_slot(slot);
+    let matched_idx = swatches.iter().position(|&c| c == live_now);
+    let prev_sw_vis = anim_peek(0xc010_5101).unwrap_or(if matched_idx.is_some() { 1.0 } else { 0.0 });
+    let sw_vis = anim_step(
+        0xc010_5101,
+        if matched_idx.is_some() { 1.0 } else { 0.0 },
+        24.0,
+    );
+    let sw_tgt = matched_idx
+        .map(|i| i as f32)
+        .or_else(|| spring_peek(0xc010_5102))
+        .unwrap_or(0.0);
+    let (sw_f, sw_vel) = spring_step_snap(
+        0xc010_5102,
+        sw_tgt,
+        360.0,
+        26.0,
+        matched_idx.is_some() && prev_sw_vis <= 0.02,
+    );
+    for (i, &c) in swatches.iter().enumerate() {
+        let cx = ix + (i as f32 + 0.5) * step;
+        let cy = sw_y + 10.0;
+        let hit = Rect::new(cx - 11.0, cy - 11.0, 22.0, 22.0);
         let hov = hit.contains(inp.mx, inp.my);
-        let matched = live_now == c;
+        let matched = matched_idx == Some(i);
         let st = anim_step(0xc010_5000 + i as u64, if hov { 1.0 } else { 0.0 }, 26.0);
-        if matched || st > 0.02 {
+        if !matched && st > 0.02 {
             let rr = 9.5 + 1.2 * st;
             cv.ring(
                 Rect::new(cx - rr, cy - rr, rr * 2.0, rr * 2.0),
                 rr,
-                if matched { 1.8 } else { 1.2 },
-                if matched { p.fg } else { p.muted },
+                1.2,
+                p.muted,
             );
         }
         let dr = 7.4 + 0.9 * st;
@@ -1112,12 +1267,19 @@ fn draw_color_popover(
             p.edge,
             175,
         );
-        if hov && inp.clicked {
-            ui.commit_edit();
-            ui.settings.theme.set_color_slot(slot, c);
-            let (nh, ns, nv) = theme::rgb_to_hsv(c);
-            ui.picker_hsv = Some((slot, nh, ns, nv));
-        }
+    }
+    if sw_vis > 0.02 {
+        let sx = ix + (sw_f + 0.5) * step;
+        let sy = sw_y + 10.0;
+        let stretch = (sw_vel.abs() * 0.65).min(10.0);
+        let rr = 9.8;
+        cv.ring_alpha(
+            Rect::new(sx - rr - stretch * 0.5, sy - rr, rr * 2.0 + stretch, rr * 2.0),
+            rr,
+            1.8,
+            p.fg,
+            (255.0 * sw_vis) as u8,
+        );
     }
 
     // ── Hex Input + Live Swatch / Contrast Badge ──

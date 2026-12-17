@@ -3,9 +3,9 @@
 
 use super::{
     Paint, UiAction, UiState, anim_key, anim_step, draw_card, draw_scrollbar, draw_segment,
-    range_index, sort_chats,
+    range_index, sort_chats, spring_step_px,
 };
-use crate::canvas::{Canvas, Font, Rect};
+use crate::canvas::{Canvas, Font, GlassCorner, GlassKind, Rect};
 use crate::config::{ChartRange, ChatSort};
 use crate::native::InputState;
 use crate::sync;
@@ -93,16 +93,67 @@ pub fn draw(
     ];
 
     let hdr_y = card.y + 12.0;
-    for (idx, &(sort_key, label, frac, right)) in cols.iter().enumerate() {
+    // Detect column sort clicks first so the active sort capsule glides immediately on frame 0
+    for (idx, &(sort_key, _, frac, _)) in cols.iter().enumerate() {
         let next_frac = cols.get(idx + 1).map_or(1.0, |c| c.2);
         let x0 = card.x + pad + frac * inner_w;
         let w = (next_frac - frac) * inner_w;
         let hr = Rect::new(x0, hdr_y, w.max(36.0), 22.0);
         cv.register(hr);
+        if hr.contains(inp.mx, inp.my) && inp.clicked {
+            if ui.settings.chat_sort == sort_key {
+                ui.settings.chat_sort_asc = !ui.settings.chat_sort_asc;
+            } else {
+                ui.settings.chat_sort = sort_key;
+                ui.settings.chat_sort_asc = sort_key.default_asc();
+            }
+        }
+    }
+
+    // Gliding Liquid Glass highlight pill behind the active sort column
+    let act_col_idx = cols
+        .iter()
+        .position(|c| c.0 == ui.settings.chat_sort)
+        .unwrap_or(0);
+    let act_x0 = card.x + pad + cols[act_col_idx].2 * inner_w;
+    let act_next = cols.get(act_col_idx + 1).map_or(1.0, |c| c.2);
+    let act_w = ((act_next - cols[act_col_idx].2) * inner_w).max(36.0);
+    let (pill_tgt_x, pill_tgt_w) = if cols[act_col_idx].3 {
+        (act_x0 + 4.0, (act_w - 2.0).max(32.0))
+    } else {
+        (act_x0 - 4.0, act_w)
+    };
+    let (sx, svx) = spring_step_px(0xc4a9_0001, pill_tgt_x, 340.0, 25.0, false);
+    let (sw, _) = spring_step_px(0xc4a9_0002, pill_tgt_w, 340.0, 25.0, false);
+    let smotion = (svx.abs() / 900.0).clamp(0.0, 1.0);
+    let sort_pill = Rect::new(sx, hdr_y - 1.0, sw, 22.0);
+    if p.solid {
+        cv.rounded_ink(sort_pill, 7.0, p.accent, 34);
+    } else {
+        cv.push_glass(
+            sort_pill,
+            7.0,
+            GlassCorner::Squircle,
+            GlassKind::ActiveBlob,
+            2,
+            theme::blend(p.raised, p.accent, 0.22),
+            0.44 - 0.12 * smotion,
+            0.25_f32.max(0.85 * smotion),
+            0.0,
+            1.0,
+            0.78 + 0.35 * smotion,
+        );
+    }
+
+    for (idx, &(sort_key, label, frac, right)) in cols.iter().enumerate() {
+        let next_frac = cols.get(idx + 1).map_or(1.0, |c| c.2);
+        let x0 = card.x + pad + frac * inner_w;
+        let w = (next_frac - frac) * inner_w;
+        let hr = Rect::new(x0, hdr_y, w.max(36.0), 22.0);
         let active = ui.settings.chat_sort == sort_key;
         let hov = hr.contains(inp.mx, inp.my);
-        let ht = anim_step(0xc4a0 + idx as u64, if hov { 1.0 } else { 0.0 }, 24.0);
-        if ht > 0.02 {
+        let ht = anim_step(0xc4a0 + idx as u64, if hov && !active { 1.0 } else { 0.0 }, 24.0);
+        if ht > 0.02 && !active {
             cv.rounded_ink(hr.inflate(2.0), 6.0, p.fg, (16.0 * ht) as u8);
         }
         let txt = if active {
@@ -115,14 +166,6 @@ pub fn draw(
             cv.text_right(Font::Semibold, 11.0, x0 + w - 2.0, hdr_y + 4.0, col, &txt);
         } else {
             cv.text(Font::Semibold, 11.0, x0, hdr_y + 4.0, col, &txt);
-        }
-        if hov && inp.clicked {
-            if ui.settings.chat_sort == sort_key {
-                ui.settings.chat_sort_asc = !ui.settings.chat_sort_asc;
-            } else {
-                ui.settings.chat_sort = sort_key;
-                ui.settings.chat_sort_asc = sort_key.default_asc();
-            }
         }
     }
     cv.fill_ink(Rect::new(card.x + pad, hdr_y + 24.0, inner_w, 1.0), p.line, 200);

@@ -84,6 +84,7 @@ pub struct Scene {
     layer: ContainerVisual,
     backdrop: SpriteVisual,
     content: SpriteVisual,
+    factory: Dxgi::IDXGIFactory2,
     swap: Dxgi::IDXGISwapChain1,
     ctx: ID3D11DeviceContext,
     size: (u32, u32),
@@ -99,6 +100,36 @@ pub struct Scene {
     softness: host_glass::Backdrop,
     bands: Option<host_glass::EdgeBands>,
     tone: host_glass::Tone,
+}
+
+fn create_composition_swapchain(
+    factory: &Dxgi::IDXGIFactory2,
+    dev: &ID3D11Device,
+    w: u32,
+    h: u32,
+) -> Result<Dxgi::IDXGISwapChain1> {
+    let mut desc = Dxgi::DXGI_SWAP_CHAIN_DESC1 {
+        Width: w.max(1),
+        Height: h.max(1),
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        BufferUsage: Dxgi::DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        BufferCount: 2,
+        Scaling: Dxgi::DXGI_SCALING_STRETCH,
+        SwapEffect: Dxgi::DXGI_SWAP_EFFECT_FLIP_DISCARD,
+        AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+        ..Default::default()
+    };
+    match unsafe { factory.CreateSwapChainForComposition(dev, &raw const desc, None) } {
+        Ok(s) => Ok(s),
+        Err(_) => {
+            desc.SwapEffect = Dxgi::DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+            unsafe { factory.CreateSwapChainForComposition(dev, &raw const desc, None) }
+        }
+    }
 }
 
 impl Scene {
@@ -143,28 +174,7 @@ impl Scene {
         }
         let factory: Dxgi::IDXGIFactory2 =
             unsafe { Dxgi::CreateDXGIFactory2(Dxgi::DXGI_CREATE_FACTORY_FLAGS(0))? };
-        let mut desc = Dxgi::DXGI_SWAP_CHAIN_DESC1 {
-            Width: w,
-            Height: h,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            BufferUsage: Dxgi::DXGI_USAGE_RENDER_TARGET_OUTPUT,
-            BufferCount: 2,
-            Scaling: Dxgi::DXGI_SCALING_STRETCH,
-            SwapEffect: Dxgi::DXGI_SWAP_EFFECT_FLIP_DISCARD,
-            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-            ..Default::default()
-        };
-        let swap = match unsafe { factory.CreateSwapChainForComposition(&dev, &raw const desc, None) } {
-            Ok(s) => s,
-            Err(_) => {
-                desc.SwapEffect = Dxgi::DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
-                unsafe { factory.CreateSwapChainForComposition(&dev, &raw const desc, None)? }
-            }
-        };
+        let swap = create_composition_swapchain(&factory, &dev, w, h)?;
         let front = unsafe { raw.CreateCompositionSurfaceForSwapChain(&swap)? };
         let brush = composer.CreateSurfaceBrushWithSurface(&front)?;
         content.SetBrush(&brush)?;
@@ -182,6 +192,7 @@ impl Scene {
             layer,
             backdrop,
             content,
+            factory,
             swap,
             ctx,
             size: (w, h),
@@ -404,8 +415,21 @@ impl Scene {
     pub fn present(&mut self, cv: &Canvas, want_live_desktop: bool) -> Result<()> {
         let (w, h) = cv.size();
         let (w, h) = (w as u32, h as u32);
-        if self.size != (w, h) || self.layout_size != (w, h) {
-            if self.size != (w, h) {
+        let resizing = self.size != (w, h);
+
+        // Zero-flicker cross-monitor DPI resize:
+        // Keep the old swapchain displaying smoothly while we allocate the new-size textures,
+        // preserve & update the live backdrop, and render+flush a brand-new composition swapchain
+        // offscreen — then atomically attach its finished surface brush in one DWM transaction!
+        let mut staged_swap = None;
+        if resizing {
+            self.pipeline.textures = Textures::new(&self.pipeline.dev, w, h)?;
+            if let Some(cap) = self.capture.as_mut() {
+                let _ = cap.resize(&self.ctx, w, h);
+            }
+            if let Ok(fresh) = create_composition_swapchain(&self.factory, &self.pipeline.dev, w, h) {
+                staged_swap = Some(fresh);
+            } else {
                 unsafe {
                     self.ctx.ClearState();
                     self.swap.ResizeBuffers(
@@ -416,13 +440,8 @@ impl Scene {
                         Dxgi::DXGI_SWAP_CHAIN_FLAG(0),
                     )?;
                 }
-                self.pipeline.textures = Textures::new(&self.pipeline.dev, w, h)?;
-                if let Some(cap) = self.capture.as_mut() {
-                    let _ = cap.resize(w, h);
-                }
                 self.size = (w, h);
             }
-            self.layout(w, h)?;
         }
 
         let params = &cv.glass;
@@ -484,25 +503,53 @@ impl Scene {
             }
         }
 
-        let desktop_tex = if desktop_active {
-            self.capture.as_ref().map(|c| (&c.crop_tex, c.crop_srv.as_ref()))
-        } else {
-            None
-        };
-
         let mut cached_u = *params;
         cached_u[27] = cv.glass_elements.len().min(MAX_GLASS_ELEMENTS) as f32;
         cached_u[28] = if desktop_active { 1.0 } else { 0.0 };
         self.last_uniforms = cached_u;
         self.last_has_overlay_bg = cv.has_overlay_bg && cv.overlay_bg.len() == (w as usize) * (h as usize);
 
-        unsafe {
-            let buffer: ID3D11Texture2D = self.swap.GetBuffer(0)?;
-            self.pipeline
-                .paint(&self.ctx, &buffer, w, h, cv, params, desktop_tex)?;
-            self.ctx
-                .CopyResource(&self.pipeline.textures.last_frame, &buffer);
-            self.swap.Present(0, Dxgi::DXGI_PRESENT(0)).ok()?;
+        if let Some(new_swap) = staged_swap {
+            let desktop_tex = if desktop_active {
+                self.capture.as_ref().map(|c| (&c.crop_tex, c.crop_srv.as_ref()))
+            } else {
+                None
+            };
+            unsafe {
+                let buffer: ID3D11Texture2D = new_swap.GetBuffer(0)?;
+                self.pipeline
+                    .paint(&self.ctx, &buffer, w, h, cv, params, desktop_tex)?;
+                self.ctx
+                    .CopyResource(&self.pipeline.textures.last_frame, &buffer);
+                new_swap.Present(0, Dxgi::DXGI_PRESENT(0)).ok()?;
+                self.ctx.Flush();
+            }
+            let raw: ICompositorInterop = self.composer.cast()?;
+            let front = unsafe { raw.CreateCompositionSurfaceForSwapChain(&new_swap)? };
+            let brush = self.composer.CreateSurfaceBrushWithSurface(&front)?;
+            self.content.SetBrush(&brush)?;
+            if self.layout_size != (w, h) {
+                self.layout(w, h)?;
+            }
+            self.swap = new_swap;
+            self.size = (w, h);
+        } else {
+            if self.layout_size != (w, h) {
+                self.layout(w, h)?;
+            }
+            let desktop_tex = if desktop_active {
+                self.capture.as_ref().map(|c| (&c.crop_tex, c.crop_srv.as_ref()))
+            } else {
+                None
+            };
+            unsafe {
+                let buffer: ID3D11Texture2D = self.swap.GetBuffer(0)?;
+                self.pipeline
+                    .paint(&self.ctx, &buffer, w, h, cv, params, desktop_tex)?;
+                self.ctx
+                    .CopyResource(&self.pipeline.textures.last_frame, &buffer);
+                self.swap.Present(0, Dxgi::DXGI_PRESENT(0)).ok()?;
+            }
         }
         self.has_painted = true;
         Ok(())
@@ -551,6 +598,109 @@ fn compile(entry: &'static [u8], target: &'static [u8]) -> Result<Vec<u8>> {
                 .to_vec(),
         )
     }
+}
+
+const SHADER_CACHE_MAGIC: &[u8; 4] = b"QWS1";
+
+fn shader_cache_path() -> Option<std::path::PathBuf> {
+    crate::config::data_dir().ok().map(|d| d.join("shader-cache.dxbc"))
+}
+
+fn read_shader_cache(expected_hash: &[u8; 32]) -> Option<[Vec<u8>; 4]> {
+    let bytes = std::fs::read(shader_cache_path()?).ok()?;
+    if bytes.len() < 4 + 32 + 16 || &bytes[..4] != SHADER_CACHE_MAGIC || &bytes[4..36] != expected_hash
+    {
+        return None;
+    }
+    let mut off = 36usize;
+    let mut lens = [0usize; 4];
+    for len in &mut lens {
+        *len = u32::from_le_bytes(bytes[off..off + 4].try_into().ok()?) as usize;
+        off += 4;
+        if *len == 0 || *len > 2 * 1024 * 1024 {
+            return None;
+        }
+    }
+    let total: usize = lens.iter().sum();
+    if off + total != bytes.len() {
+        return None;
+    }
+    let mut out = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    for (slot, len) in out.iter_mut().zip(lens) {
+        *slot = bytes[off..off + len].to_vec();
+        off += len;
+    }
+    Some(out)
+}
+
+fn write_shader_cache(hash: &[u8; 32], blobs: &[Vec<u8>; 4]) {
+    let Some(path) = shader_cache_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let total: usize = 4 + 32 + 16 + blobs.iter().map(Vec::len).sum::<usize>();
+    let mut buf = Vec::with_capacity(total);
+    buf.extend_from_slice(SHADER_CACHE_MAGIC);
+    buf.extend_from_slice(hash);
+    for b in blobs {
+        buf.extend_from_slice(&(b.len() as u32).to_le_bytes());
+    }
+    for b in blobs {
+        buf.extend_from_slice(b);
+    }
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, &buf).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+fn compile_all_shaders() -> Result<[Vec<u8>; 4]> {
+    Ok([
+        compile(b"vert\0", b"vs_5_0\0")?,
+        compile(b"compose_bg\0", b"ps_5_0\0")?,
+        compile(b"downsample\0", b"ps_5_0\0")?,
+        compile(b"frag\0", b"ps_5_0\0")?,
+    ])
+}
+
+fn load_or_compile_shaders() -> Result<([Vec<u8>; 4], bool)> {
+    let hash = crate::crypto::sha256(include_bytes!("material.hlsl")).ok();
+    if let Some(h) = &hash
+        && let Some(cached) = read_shader_cache(h)
+    {
+        return Ok((cached, true));
+    }
+    let compiled = compile_all_shaders()?;
+    if let Some(h) = &hash {
+        write_shader_cache(h, &compiled);
+    }
+    Ok((compiled, false))
+}
+
+fn create_shaders(
+    dev: &ID3D11Device,
+    blobs: &[Vec<u8>; 4],
+) -> Result<(
+    ID3D11VertexShader,
+    ID3D11PixelShader,
+    ID3D11PixelShader,
+    ID3D11PixelShader,
+)> {
+    let (mut v, mut p_compose, mut p_blur, mut p_main) = (None, None, None, None);
+    unsafe {
+        dev.CreateVertexShader(&blobs[0], None, Some(&raw mut v))?;
+        dev.CreatePixelShader(&blobs[1], None, Some(&raw mut p_compose))?;
+        dev.CreatePixelShader(&blobs[2], None, Some(&raw mut p_blur))?;
+        dev.CreatePixelShader(&blobs[3], None, Some(&raw mut p_main))?;
+    }
+    Ok((
+        v.ok_or_else(|| Error::from_hresult(E_FAIL))?,
+        p_compose.ok_or_else(|| Error::from_hresult(E_FAIL))?,
+        p_blur.ok_or_else(|| Error::from_hresult(E_FAIL))?,
+        p_main.ok_or_else(|| Error::from_hresult(E_FAIL))?,
+    ))
 }
 
 struct Textures {
@@ -703,26 +853,21 @@ struct Pass {
 
 impl Pass {
     fn new(dev: ID3D11Device, w: u32, h: u32) -> Result<Self> {
-        let (mut v, mut p_compose, mut p_blur, mut p_main) = (None, None, None, None);
+        let (blobs, from_cache) = load_or_compile_shaders()?;
+        let (v, p_compose, p_blur, p_main) = match create_shaders(&dev, &blobs) {
+            Ok(s) => s,
+            Err(_) if from_cache => {
+                let fresh = compile_all_shaders()?;
+                if let Ok(hash) = crate::crypto::sha256(include_bytes!("material.hlsl")) {
+                    write_shader_cache(&hash, &fresh);
+                }
+                create_shaders(&dev, &fresh)?
+            }
+            Err(e) => return Err(e),
+        };
         let (mut b_frame, mut b_blur, mut b_elem, mut elem_srv, mut s) =
             (None, None, None, None, None);
         unsafe {
-            dev.CreateVertexShader(&compile(b"vert\0", b"vs_5_0\0")?, None, Some(&raw mut v))?;
-            dev.CreatePixelShader(
-                &compile(b"compose_bg\0", b"ps_5_0\0")?,
-                None,
-                Some(&raw mut p_compose),
-            )?;
-            dev.CreatePixelShader(
-                &compile(b"downsample\0", b"ps_5_0\0")?,
-                None,
-                Some(&raw mut p_blur),
-            )?;
-            dev.CreatePixelShader(
-                &compile(b"frag\0", b"ps_5_0\0")?,
-                None,
-                Some(&raw mut p_main),
-            )?;
 
             let frame_desc = D3D11_BUFFER_DESC {
                 ByteWidth: (size_of::<[f32; 32]>()) as u32,
@@ -775,15 +920,14 @@ impl Pass {
             };
             dev.CreateSamplerState(&sampler, Some(&raw mut s))?;
 
-            let missing = || Error::from_hresult(E_FAIL);
             let textures = Textures::new(&dev, w, h)?;
             Ok(Self {
                 dev,
                 textures,
-                v: v.ok_or_else(missing)?,
-                p_compose: p_compose.ok_or_else(missing)?,
-                p_blur: p_blur.ok_or_else(missing)?,
-                p_main: p_main.ok_or_else(missing)?,
+                v,
+                p_compose,
+                p_blur,
+                p_main,
                 uniforms: [b_frame],
                 blur_cb: [b_blur],
                 elem_buf,
@@ -1420,34 +1564,15 @@ mod tests {
             }
             crate::canvas::write_rgb_png(&dir.join("refract_team_input.png"), w, h, &out).expect("write png");
 
-            // Render Liquid Glass 2026 Tray Right-Click Menu at 2x HiDPI crispness
+            // Render Instant Liquid Glass 2026 Tray Right-Click Menu at 2x HiDPI over simulated backdrop
             let tw = crate::popup::WIDTH * 2;
             let th = crate::popup::HEIGHT * 2;
-            let t_rt = create_tex(
-                &dev,
-                tw,
-                th,
-                1,
-                (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
-            )
-            .expect("tray rt");
-            let mut t_stage_desc = D3D11_TEXTURE2D_DESC::default();
-            unsafe { t_rt.GetDesc(&raw mut t_stage_desc) };
-            t_stage_desc.Usage = D3D11_USAGE_STAGING;
-            t_stage_desc.BindFlags = 0;
-            t_stage_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-            let mut t_stage = None;
-            unsafe { dev.CreateTexture2D(&raw const t_stage_desc, None, Some(&raw mut t_stage)).expect("tray stage") };
-            let t_stage = t_stage.unwrap();
-
             let mut t_cv = Canvas::new().expect("tray canvas");
-            let hover_t = [0.0, 1.0, 0.0, 0.0, 0.0];
-            let press_t = [0.0; 5];
-            crate::popup::render_menu(
+            let mut premul = vec![0u32; (tw * th) as usize];
+            crate::popup::render_menu_premultiplied(
                 &mut t_cv,
                 settings.theme,
                 crate::canvas::Accessibility::default(),
-                true,
                 tw,
                 th,
                 2.0,
@@ -1455,31 +1580,32 @@ mod tests {
                 "74% · 79%",
                 true,
                 Some(1),
-                None,
-                &hover_t,
-                &press_t,
+                90.0,
+                0.0,
                 1.0,
-                (120.0, 105.0),
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                &mut premul,
             );
-            let t_pass = Pass::new(dev.clone(), tw, th).expect("tray pass");
-            t_pass
-                .paint(&ctx, &t_rt, tw, th, &t_cv, &t_cv.glass, Some((&desk_dark_tex, desk_dark_srv.as_ref())))
-                .expect("paint tray menu");
+            // Composite premultiplied tray glass over a simulated blurred colorful desktop
             let mut tout = vec![0u32; (tw * th) as usize];
-            unsafe {
-                ctx.CopyResource(&t_stage, &t_rt);
-                let mut m = D3D11_MAPPED_SUBRESOURCE::default();
-                ctx.Map(&t_stage, 0, D3D11_MAP_READ, 0, Some(&raw mut m)).expect("map");
-                let data = std::slice::from_raw_parts(m.pData.cast::<u8>(), (m.RowPitch as usize) * th as usize);
-                for y in 0..th {
-                    let row = &data[y as usize * m.RowPitch as usize..];
-                    for x in 0..tw {
-                        let o = x as usize * 4;
-                        tout[(y * tw + x) as usize] =
-                            0xFF00_0000 | (u32::from(row[o + 2]) << 16) | (u32::from(row[o + 1]) << 8) | u32::from(row[o]);
-                    }
+            for y in 0..th as usize {
+                for x in 0..tw as usize {
+                    let fx = x as f32 / tw as f32;
+                    let fy = y as f32 / th as f32;
+                    let br = (28.0 + 70.0 * fx) as u32;
+                    let bg = (34.0 + 55.0 * (1.0 - fy)) as u32;
+                    let bb = (58.0 + 80.0 * fy) as u32;
+                    let px = premul[y * tw as usize + x];
+                    let a = (px >> 24) & 0xFF;
+                    let inv = 255 - a;
+                    let r = (((px >> 16) & 0xFF) + (br * inv + 127) / 255).min(255);
+                    let g = (((px >> 8) & 0xFF) + (bg * inv + 127) / 255).min(255);
+                    let b = ((px & 0xFF) + (bb * inv + 127) / 255).min(255);
+                    tout[y * tw as usize + x] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
                 }
-                ctx.Unmap(&t_stage, 0);
             }
             crate::canvas::write_rgb_png(&dir.join("refract_tray_menu.png"), tw, th, &tout).expect("write tray png");
         }

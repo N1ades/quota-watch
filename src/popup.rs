@@ -1,16 +1,17 @@
-//! Apple Liquid Glass 2026 system tray right-click menu (`--menu-child`).
-//! Renders via the same DirectComposition + D3D11 optical refraction engine (`compositor::Scene`)
-//! and 8-group theme palette as the main Quota Watch window, with automatic themed GDI fallback.
+//! Instant (< 25 ms) Apple Liquid Glass 2026 system tray right-click menu (`--menu-child`).
+//! Uses Windows 11 hardware DWM Acrylic (`DWMSBT_TRANSIENTWINDOW`) + `DwmExtendFrameIntoClientArea`
+//! + per-pixel premultiplied alpha Liquid Glass bevel/prism shading, matching all 8 user theme
+//! color groups with zero shader-compilation delay and bulletproof outside-click dismissal.
 
-use crate::canvas::{Accessibility, Canvas, Font, GlassCorner, GlassKind, Rect};
-use crate::native::{self, compositor};
+use crate::canvas::{Accessibility, Canvas, Font, Rect};
+use crate::native;
 use crate::startup;
 use crate::theme::{self, Theme};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::mem::zeroed;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub const WIDTH: u32 = 264;
 pub const HEIGHT: u32 = 248;
@@ -18,11 +19,13 @@ pub const TITLE: &str = "Quota Watch — Tray";
 pub const STARTUP_CHANGED: u8 = b'S';
 
 const CLASS_NAME: &str = "Nyades.QuotaWatch.TrayMenu";
-const WS_EX_NOREDIRECTIONBITMAP: u32 = 0x0020_0000;
 const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
 const DWMWA_BORDER_COLOR: u32 = 34;
+const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
 const DWMWCP_ROUND: u32 = 2;
+const DWMSBT_NONE: u32 = 1;
+const DWMSBT_TRANSIENTWINDOW: u32 = 3;
 const ROW_COUNT: usize = 5;
 
 #[repr(i32)]
@@ -41,6 +44,23 @@ type H = isize;
 struct Point {
     x: i32,
     y: i32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct WinRect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[repr(C)]
+struct Margins {
+    left: i32,
+    right: i32,
+    top: i32,
+    bottom: i32,
 }
 
 #[repr(C)]
@@ -115,6 +135,7 @@ unsafe extern "system" {
         value: *const std::ffi::c_void,
         size: u32,
     ) -> i32;
+    fn DwmExtendFrameIntoClientArea(hwnd: H, margins: *const Margins) -> i32;
 }
 
 #[link(name = "user32")]
@@ -138,9 +159,12 @@ unsafe extern "system" {
     fn DestroyWindow(hwnd: H) -> i32;
     fn ShowWindow(hwnd: H, cmd: i32) -> i32;
     fn SetForegroundWindow(hwnd: H) -> i32;
-    fn GetWindowLongW(hwnd: H, index: i32) -> i32;
-    fn SetWindowLongW(hwnd: H, index: i32, value: i32) -> i32;
-    fn SetWindowPos(hwnd: H, after: H, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32;
+    fn GetForegroundWindow() -> H;
+    fn BringWindowToTop(hwnd: H) -> i32;
+    fn SetActiveWindow(hwnd: H) -> H;
+    fn GetWindowRect(hwnd: H, r: *mut WinRect) -> i32;
+    fn GetCursorPos(pt: *mut Point) -> i32;
+    fn GetAsyncKeyState(vkey: i32) -> i16;
     fn PeekMessageW(msg: *mut Msg, hwnd: H, low: u32, high: u32, how: u32) -> i32;
     fn TranslateMessage(msg: *const Msg) -> i32;
     fn DispatchMessageW(msg: *const Msg) -> isize;
@@ -176,7 +200,8 @@ unsafe extern "system" fn menu_proc(hwnd: H, msg: u32, w: usize, l: isize) -> is
     let x = i32::from(l as i16);
     let y = i32::from((l >> 16) as i16);
     match msg {
-        0x0006 if (w & 0xFFFF) == 0 => push(MenuEvent::Deactivate),
+        0x0006 if (w & 0xFFFF) == 0 => push(MenuEvent::Deactivate), // WM_ACTIVATE -> WA_INACTIVE
+        0x0008 | 0x001F => push(MenuEvent::Deactivate),             // WM_KILLFOCUS | WM_CANCELMODE
         0x0010 => push(MenuEvent::Close),
         0x000F => {
             push(MenuEvent::Repaint);
@@ -244,14 +269,46 @@ fn hit_row(x: f32, y: f32) -> Option<usize> {
     (0..ROW_COUNT).find(|&i| row_rect(i).contains(x, y))
 }
 
-/// Renders the complete Apple Liquid Glass 2026 tray menu onto `cv` (shared by both
-/// the live `--menu-child` popup and the offscreen GPU visual audit test).
+#[inline]
+fn premul_bgra(rgb: u32, a: u8) -> u32 {
+    let alpha = u32::from(a);
+    let r = (((rgb >> 16) & 0xFF) * alpha + 127) / 255;
+    let g = (((rgb >> 8) & 0xFF) * alpha + 127) / 255;
+    let b = ((rgb & 0xFF) * alpha + 127) / 255;
+    (alpha << 24) | (r << 16) | (g << 8) | b
+}
+
+#[inline]
+fn over_premul(dst: u32, src_rgb: u32, src_a: u8) -> u32 {
+    if src_a == 0 {
+        return dst;
+    }
+    if src_a == 255 {
+        return 0xFF00_0000 | (src_rgb & 0x00FF_FFFF);
+    }
+    let sa = u32::from(src_a);
+    let inv = 255 - sa;
+    let da = (dst >> 24) & 0xFF;
+    let dr = (dst >> 16) & 0xFF;
+    let dg = (dst >> 8) & 0xFF;
+    let db = dst & 0xFF;
+    let sr = (((src_rgb >> 16) & 0xFF) * sa + 127) / 255;
+    let sg = (((src_rgb >> 8) & 0xFF) * sa + 127) / 255;
+    let sb = ((src_rgb & 0xFF) * sa + 127) / 255;
+    let oa = sa + (da * inv + 127) / 255;
+    let or = (sr + (dr * inv + 127) / 255).min(oa);
+    let og = (sg + (dg * inv + 127) / 255).min(oa);
+    let ob = (sb + (db * inv + 127) / 255).min(oa);
+    (oa << 24) | (or << 16) | (og << 8) | ob
+}
+
+/// Renders the Apple Liquid Glass 2026 tray menu directly into premultiplied BGRA pixels
+/// ready for hardware Windows 11 DWM Acrylic (`DWMSBT_TRANSIENTWINDOW`) compositing.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn render_menu(
+pub(crate) fn render_menu_premultiplied(
     cv: &mut Canvas,
     theme: Theme,
     acc: Accessibility,
-    layered: bool,
     w: u32,
     h: u32,
     scale: f32,
@@ -259,76 +316,48 @@ pub(crate) fn render_menu(
     badge: &str,
     startup_on: bool,
     choice: Option<usize>,
-    pressed: Option<usize>,
-    hover_t: &[f32; ROW_COUNT],
-    press_t: &[f32; ROW_COUNT],
+    pill_y: f32,
+    pill_vel: f32,
+    pill_vis: f32,
+    pill_press: f32,
+    pill_quit: f32,
     toggle_t: f32,
-    ptr: (f32, f32),
+    toggle_vel: f32,
+    out: &mut [u32],
 ) {
     let [bg, panel, fg, accent, _sidebar, raised, edge, family] = theme.resolved_colors();
     let dark = theme::is_dark(bg);
-    let solid = theme.reduce_transparency || acc.solid || acc.high_contrast || !layered;
+    let solid = theme.reduce_transparency || acc.solid || acc.high_contrast;
     let custom_border = theme.has_custom_border();
-    let muted = theme::blend(fg, panel, if dark { 0.30 } else { 0.36 });
+    let muted = theme::blend(fg, panel, if dark { 0.28 } else { 0.36 });
     let line_col = if custom_border {
-        theme::blend(panel, edge, 0.55)
+        theme::blend(panel, edge, 0.58)
     } else {
-        theme::blend(panel, fg, if dark { 0.16 } else { 0.14 })
+        theme::blend(panel, fg, if dark { 0.18 } else { 0.15 })
     };
     let err_col = if dark { 0xf8_7171 } else { 0xdc_2626 };
 
-    cv.begin(w, h, scale, bg);
-    let ch = |c: u32, n: u32| ((c >> n) & 255) as f32 / 255.0;
-    cv.glass = [
-        w as f32,
-        h as f32,
-        scale,
-        if dark { 1.0 } else { 0.0 },
-        if solid {
-            1.0
-        } else {
-            (f32::from(theme.background_opacity) / 100.0).max(0.16)
-        },
-        1.0,
-        0.0,
-        0.55,
-        ch(accent, 16),
-        ch(accent, 8),
-        ch(accent, 0),
-        (f32::from(theme.background_blur) / 100.0).max(0.32),
-        ch(edge, 16),
-        ch(edge, 8),
-        ch(edge, 0),
-        if custom_border { 0.92 } else { 0.0 },
-        0.0,
-        0.0,
-        0.0,
-        ptr.1,
-        ptr.0,
-        if solid { 1.0 } else { 0.0 },
-        0.0,
-        0.0,
-        f32::from(theme.glass_refraction) / 100.0,
-        f32::from(theme.glass_dispersion) / 100.0,
-        f32::from(theme.glass_depth) / 100.0,
-        0.0,
-        0.0,
-        ch(bg, 16),
-        ch(bg, 8),
-        ch(bg, 0),
-    ];
+    // Paint all crisp foreground ink & Liquid Glass control surfaces cleanly into `cv.pixels`
+    // (starts fully transparent 0x0000_0000 so per-pixel alpha blends smoothly over DWM Acrylic!)
+    cv.begin(w, h, scale, 0);
+    cv.begin_ink_layer(true);
 
-    if !solid {
-        cv.ambient_wash(44.0, 28.0, 140.0, accent, if dark { 24 } else { 15 });
-        cv.ambient_wash(WIDTH as f32 - 36.0, HEIGHT as f32 - 30.0, 150.0, family, if dark { 20 } else { 12 });
-    }
-    cv.begin_ink_layer(!solid);
-
+    // Subtle specular glass sheen & outer Liquid Glass rim inside the ink layer
     let outer = Rect::new(0.5, 0.5, WIDTH as f32 - 1.0, HEIGHT as f32 - 1.0);
-    if solid {
-        cv.rounded_ink(outer, 12.0, panel, 255);
-        cv.ring_alpha(outer, 12.0, 1.1, edge, 255);
-    }
+    let rim_col = if custom_border {
+        edge
+    } else if dark {
+        theme::blend(0xff_ffff, accent, 0.24)
+    } else {
+        theme::blend(0xff_ffff, edge, 0.45)
+    };
+    cv.ring_alpha(outer, 10.0, 1.25, rim_col, if dark { 125 } else { 150 });
+    // Subtle top specular highlight band (classic Apple Liquid Glass top-edge light catch)
+    cv.fill_ink(
+        Rect::new(14.0, 1.0, WIDTH as f32 - 28.0, 1.2),
+        0xff_ffff,
+        if dark { 90 } else { 145 },
+    );
 
     // ── Header: Mini Brand Mark + Title + Live Quota Badge Pill ──
     draw_mini_brand(cv, 14.0, 15.0, accent, family);
@@ -340,29 +369,50 @@ pub(crate) fn render_menu(
     };
     let pw = (cv.measure(Font::Semibold, 11.0, &pill_txt) + 16.0).clamp(52.0, 108.0);
     let pr = Rect::new(WIDTH as f32 - 12.0 - pw, 13.0, pw, 22.0);
-    if solid {
-        cv.rounded_ink(pr, 11.0, raised, 255);
-        cv.ring_alpha(pr, 11.0, 1.0, line_col, 200);
-    } else {
-        cv.push_glass(
-            pr,
-            11.0,
-            GlassCorner::Capsule,
-            GlassKind::Capsule,
-            1,
-            raised,
-            0.44,
-            0.0,
-            0.0,
-            0.0,
-            0.82,
-        );
-    }
+    cv.rounded_ink(pr, 11.0, raised, if solid { 255 } else { 155 });
+    cv.ring_alpha(pr, 11.0, 1.0, rim_col, if dark { 95 } else { 120 });
     cv.text_clip(Font::Semibold, 11.0, pr, fg, &pill_txt, true);
 
-    cv.fill_ink(Rect::new(14.0, 47.0, WIDTH as f32 - 28.0, 1.0), line_col, 190);
+    cv.fill_ink(
+        Rect::new(14.0, 47.0, WIDTH as f32 - 28.0, 1.0),
+        line_col,
+        if dark { 130 } else { 165 },
+    );
+    cv.fill_ink(
+        Rect::new(14.0, 200.0, WIDTH as f32 - 28.0, 1.0),
+        line_col,
+        if dark { 120 } else { 155 },
+    );
 
-    // ── Menu Rows with Vector Icons & Animated Liquid Glass Pills ──
+    // ── ONE Unified Gliding Liquid Glass Hover Pill Across All Menu Rows ──
+    if pill_vis > 0.01 {
+        let stretch_y = (pill_vel.abs() * 0.008).min(6.5);
+        let pill_r = Rect::new(
+            8.0,
+            pill_y - stretch_y * 0.5,
+            WIDTH as f32 - 16.0,
+            34.0 + stretch_y,
+        )
+        .inflate(-0.9 * pill_press + 0.25 * pill_vis * (1.0 - pill_press));
+        let normal_tint = theme::blend(raised, accent, if dark { 0.30 } else { 0.20 });
+        let quit_tint = theme::blend(raised, err_col, if dark { 0.44 } else { 0.28 });
+        let tint = theme::blend(normal_tint, quit_tint, pill_quit);
+        let fill_a = if solid {
+            ((225.0 + 30.0 * pill_press) * pill_vis).min(255.0) as u8
+        } else {
+            ((148.0 + 42.0 * pill_press) * pill_vis).min(255.0) as u8
+        };
+        cv.rounded_ink(pill_r, 10.0, tint, fill_a);
+        let normal_rim = if custom_border {
+            edge
+        } else {
+            theme::blend(0xff_ffff, accent, 0.35)
+        };
+        let pill_rim = theme::blend(normal_rim, err_col, pill_quit);
+        cv.ring_alpha(pill_r, 10.0, 1.05, pill_rim, (145.0 * pill_vis) as u8);
+    }
+
+    // ── Menu Rows with Vector Icons & Spring Switch ──
     let items = [
         "Open Quota Watch",
         "Start with Windows",
@@ -372,65 +422,28 @@ pub(crate) fn render_menu(
     ];
     for (i, label) in items.into_iter().enumerate() {
         let r = row_rect(i);
-        let ht = hover_t[i];
-        let pt = press_t[i];
         let is_quit = i == 4;
         let active = choice == Some(i);
-        let draw_r = r.inflate(-0.9 * pt + 0.25 * ht * (1.0 - pt));
+        let prox = (1.0 - ((r.y - pill_y).abs() / 34.0).clamp(0.0, 1.0)) * pill_vis;
+        let draw_r = if active { r.inflate(-0.8 * pill_press) } else { r };
 
-        if ht > 0.01 {
-            let tint = if is_quit {
-                theme::blend(raised, err_col, 0.42)
-            } else {
-                theme::blend(raised, accent, if dark { 0.28 } else { 0.18 })
-            };
-            if solid {
-                cv.rounded_ink(
-                    draw_r,
-                    10.0,
-                    tint,
-                    ((215.0 + 40.0 * pt) * ht).min(255.0) as u8,
-                );
-            } else {
-                cv.push_glass(
-                    draw_r,
-                    10.0,
-                    GlassCorner::Squircle,
-                    if is_quit {
-                        GlassKind::PrimaryBtn
-                    } else {
-                        GlassKind::ActiveBlob
-                    },
-                    2,
-                    tint,
-                    (if is_quit { 0.62 } else { 0.54 }) * ht,
-                    ht,
-                    pt,
-                    ht,
-                    0.85 + 0.16 * pt,
-                );
-            }
-        }
-
-        let icon_col = if is_quit && (active || ht > 0.4) {
-            err_col
-        } else if active || (i == 1 && startup_on) {
+        let icon_col = if is_quit {
+            theme::blend(muted, err_col, prox)
+        } else if i == 1 && startup_on {
             theme::blend(accent, fg, 0.22)
         } else {
-            muted
+            theme::blend(muted, theme::blend(accent, fg, 0.22), prox)
         };
         draw_menu_icon(cv, i, draw_r.x + 11.0, draw_r.y + 9.0, icon_col);
 
-        let text_col = if is_quit && active {
-            err_col
-        } else if active {
-            fg
+        let text_col = if is_quit {
+            theme::blend(theme::blend(fg, muted, 0.12), err_col, prox)
         } else {
-            theme::blend(fg, muted, 0.12)
+            theme::blend(theme::blend(fg, muted, 0.12), fg, prox)
         };
         let right_reserve = if i == 1 { 50.0 } else { 12.0 };
         cv.text_clip(
-            if active { Font::Semibold } else { Font::Regular },
+            if prox > 0.5 { Font::Semibold } else { Font::Regular },
             13.0,
             Rect::new(
                 draw_r.x + 34.0,
@@ -443,7 +456,7 @@ pub(crate) fn render_menu(
             false,
         );
 
-        // Live Apple Liquid Glass 2026 toggle switch on "Start with Windows" row
+        // Live Apple Liquid Glass 2026 underdamped spring toggle switch on "Start with Windows" row
         if i == 1 {
             let sw_w = 36.0;
             let sw_h = 20.0;
@@ -453,33 +466,15 @@ pub(crate) fn render_menu(
                 sw_w,
                 sw_h,
             );
-            let off_col = theme::blend(raised, fg, 0.24 + 0.10 * ht);
-            let base = theme::blend(off_col, accent, toggle_t);
-            if solid {
-                cv.rounded_ink(sw, sw_h * 0.5, base, 255);
-            } else {
-                cv.push_glass(
-                    sw,
-                    sw_h * 0.5,
-                    GlassCorner::Capsule,
-                    if toggle_t > 0.5 {
-                        GlassKind::PrimaryBtn
-                    } else {
-                        GlassKind::Toggle
-                    },
-                    3,
-                    base,
-                    0.56 + 0.30 * toggle_t,
-                    ht,
-                    pt,
-                    toggle_t,
-                    0.78,
-                );
-            }
+            let tt = toggle_t.clamp(0.0, 1.0);
+            let off_col = theme::blend(raised, fg, 0.24 + 0.10 * prox);
+            let base = theme::blend(off_col, accent, tt);
+            cv.rounded_ink(sw, sw_h * 0.5, base, if solid { 255 } else { 225 });
+            cv.ring_alpha(sw, sw_h * 0.5, 0.9, rim_col, 95);
             let travel = sw_w - sw_h;
-            let mid = (toggle_t * std::f32::consts::PI).sin();
-            let kw = 15.2 + 3.6 * mid + 1.8 * pt;
-            let kh = 15.2 - 0.6 * mid + 0.5 * pt;
+            let stretch = (toggle_vel.abs() * 0.95).min(6.5) + if active { 1.8 * pill_press } else { 0.0 };
+            let kw = 15.2 + stretch;
+            let kh = 15.2 + (toggle_vel.abs() / 8.0).clamp(0.0, 1.0) * 0.9;
             let kx = sw.x + sw_h * 0.5 + travel * toggle_t;
             let ky = sw.y + sw_h * 0.5;
             let knob = Rect::new(
@@ -490,16 +485,43 @@ pub(crate) fn render_menu(
             );
             cv.rounded_ink(knob, kh * 0.5, 0xff_ffff, 255);
         }
+    }
 
-        if i == 3 {
-            cv.fill_ink(Rect::new(14.0, 200.0, WIDTH as f32 - 28.0, 1.0), line_col, 175);
+    // Compose translucent Liquid Glass backdrop tint + subtle ambient corner glow + crisp ink
+    let base_col = theme::blend(bg, panel, if dark { 0.45 } else { 0.65 });
+    let op_frac = f32::from(theme.background_opacity) / 100.0;
+    let base_alpha = if solid {
+        255u8
+    } else {
+        // Translucent over live Windows 11 DWM Acrylic blur (respects user's Background opacity!)
+        ((0.26 + op_frac * 0.66) * 255.0).round().clamp(56.0, 242.0) as u8
+    };
+    let w_usize = w as usize;
+    let h_usize = h as usize;
+    let inv_w = 1.0 / (w_usize.max(1) as f32);
+    let inv_h = 1.0 / (h_usize.max(1) as f32);
+    for y in 0..h_usize {
+        let fy = y as f32 * inv_h;
+        let row = y * w_usize;
+        for x in 0..w_usize {
+            let fx = x as f32 * inv_w;
+            // Subtle top-left accent + bottom-right family glass tint gradient
+            let tl = ((1.0 - fx) * (1.0 - fy)).powi(2) * if dark { 0.16 } else { 0.10 };
+            let br = (fx * fy).powi(2) * if dark { 0.12 } else { 0.08 };
+            let glass_rgb = theme::blend(theme::blend(base_col, accent, tl), family, br);
+            let mut px = premul_bgra(glass_rgb, base_alpha);
+            let ink = cv.pixels[row + x];
+            let ia = ((ink >> 24) & 0xFF) as u8;
+            if ia > 0 {
+                px = over_premul(px, ink & 0x00FF_FFFF, ia);
+            }
+            out[row + x] = px;
         }
     }
-    let _ = pressed;
 }
 
 fn draw_mini_brand(cv: &mut Canvas, x: f32, y: f32, primary: u32, secondary: u32) {
-    cv.ring_alpha(Rect::new(x, y, 18.0, 18.0), 5.5, 1.4, primary, 225);
+    cv.ring_alpha(Rect::new(x, y, 18.0, 18.0), 5.5, 1.4, primary, 235);
     cv.rounded_ink(Rect::new(x + 3.0, y + 4.5, 6.8, 3.6), 1.8, primary, 255);
     cv.rounded_ink(Rect::new(x + 10.8, y + 4.5, 4.2, 3.6), 1.8, secondary, 255);
     cv.rounded_ink(Rect::new(x + 3.0, y + 10.0, 9.0, 3.6), 1.8, primary, 255);
@@ -513,30 +535,28 @@ fn draw_menu_icon(cv: &mut Canvas, idx: usize, x: f32, y: f32, col: u32) {
     };
     match idx {
         0 => {
-            // Open dashboard window
             cv.ring(Rect::new(x + 1.5, y + 2.0, 13.0, 11.5), 2.5, 1.4, col);
             poly(cv, &[(1.5, 5.5), (14.5, 5.5)]);
             poly(cv, &[(5.5, 10.5), (8.0, 8.0), (10.5, 10.5)]);
         }
         1 => {
-            // Start with Windows (power / launch bolt)
-            poly(cv, &[(8.5, 1.5), (4.0, 8.5), (8.2, 8.5), (7.5, 14.5), (12.0, 7.5), (7.8, 7.5)]);
+            poly(
+                cv,
+                &[(8.5, 1.5), (4.0, 8.5), (8.2, 8.5), (7.5, 14.5), (12.0, 7.5), (7.8, 7.5)],
+            );
         }
         2 => {
-            // Refresh cycle arrows
             poly(cv, &[(3.0, 7.5), (4.2, 4.0), (8.0, 2.8), (11.8, 4.2), (13.0, 7.0)]);
             poly(cv, &[(10.2, 6.8), (13.2, 7.2), (13.4, 4.0)]);
             poly(cv, &[(13.0, 8.8), (11.8, 12.0), (8.0, 13.2), (4.2, 11.8), (3.0, 9.0)]);
             poly(cv, &[(5.8, 9.2), (2.8, 8.8), (2.6, 12.0)]);
         }
         3 => {
-            // Check for updates (up arrow inside circle)
             cv.ring(Rect::new(x + 1.5, y + 1.5, 13.0, 13.0), 6.5, 1.4, col);
             poly(cv, &[(8.0, 11.2), (8.0, 4.8)]);
             poly(cv, &[(5.2, 7.4), (8.0, 4.6), (10.8, 7.4)]);
         }
         _ => {
-            // Quit (door + exit arrow)
             poly(cv, &[(8.5, 2.5), (3.0, 2.5), (3.0, 13.5), (8.5, 13.5)]);
             poly(cv, &[(6.8, 8.0), (13.5, 8.0)]);
             poly(cv, &[(10.8, 5.2), (13.6, 8.0), (10.8, 10.8)]);
@@ -544,19 +564,37 @@ fn draw_menu_icon(cv: &mut Canvas, idx: usize, x: f32, y: f32, col: u32) {
     }
 }
 
-fn switch_to_opaque_redirection(hwnd: H) {
+fn any_mouse_button_down() -> bool {
     unsafe {
-        let ex = GetWindowLongW(hwnd, -20) as u32;
-        let _ = SetWindowLongW(hwnd, -20, (ex & !WS_EX_NOREDIRECTIONBITMAP) as i32);
-        let _ = SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0037);
+        (GetAsyncKeyState(0x01) as u16 & 0x8000) != 0
+            || (GetAsyncKeyState(0x02) as u16 & 0x8000) != 0
+            || (GetAsyncKeyState(0x04) as u16 & 0x8000) != 0
     }
 }
 
-fn apply_dwm_chrome(hwnd: H, theme: Theme) {
+fn cursor_inside_window(hwnd: H) -> bool {
+    let mut r = WinRect::default();
+    let mut pt = Point::default();
+    unsafe {
+        if GetWindowRect(hwnd, &raw mut r) == 0 || GetCursorPos(&raw mut pt) == 0 {
+            return false;
+        }
+    }
+    pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom
+}
+
+fn apply_dwm_glass(hwnd: H, theme: Theme, solid: bool) {
     let [bg, _, _, _, _, _, edge, _] = theme.resolved_colors();
     let dark = i32::from(theme::is_dark(bg));
     let corner = DWMWCP_ROUND;
     let border_cref = ((edge & 0xFF) << 16) | (edge & 0xFF00) | ((edge >> 16) & 0xFF);
+    let backdrop = if solid { DWMSBT_NONE } else { DWMSBT_TRANSIENTWINDOW };
+    let margins = Margins {
+        left: -1,
+        right: -1,
+        top: -1,
+        bottom: -1,
+    };
     unsafe {
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -576,6 +614,15 @@ fn apply_dwm_chrome(hwnd: H, theme: Theme) {
             (&raw const border_cref).cast(),
             4,
         );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            (&raw const backdrop).cast(),
+            4,
+        );
+        if !solid {
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &raw const margins);
+        }
     }
 }
 
@@ -610,7 +657,7 @@ fn run(
     let hwnd = unsafe {
         let _ = RegisterClassW(&raw const wc);
         CreateWindowExW(
-            WS_EX_NOREDIRECTIONBITMAP | 0x0000_0088, // WS_EX_TOPMOST | WS_EX_TOOLWINDOW
+            0x0000_0088, // WS_EX_TOPMOST | WS_EX_TOOLWINDOW
             cls.as_ptr(),
             title.as_ptr(),
             0x8000_0000, // WS_POPUP
@@ -638,14 +685,9 @@ fn run(
     let _guard = Guard(hwnd);
 
     let acc = native::read_accessibility();
-    apply_dwm_chrome(hwnd, theme);
+    let solid = theme.reduce_transparency || acc.solid || acc.high_contrast;
+    apply_dwm_glass(hwnd, theme, solid);
 
-    let mut scene = compositor::Scene::new(hwnd, w as u32, h as u32).ok();
-    if scene.is_none() {
-        switch_to_opaque_redirection(hwnd);
-    }
-
-    // Fallback 32-bit DIB for solid/GDI fallback when GPU scene is unavailable
     let info = BitmapInfo {
         size: 40,
         width: w,
@@ -678,24 +720,28 @@ fn run(
         }
     }
     let _dib = DibGuard(dc, bmp, old);
+    if dc == 0 || bmp == 0 || bits.is_null() {
+        return Err("Failed to allocate tray menu DIB".into());
+    }
 
     let mut cv = Canvas::new()?;
     let mut enabled = startup::status().ok();
     let mut heading = "Quota Watch";
     let mut choice: Option<usize> = None;
     let mut pressed: Option<usize> = None;
-    let mut hover_t = [0.0f32; ROW_COUNT];
-    let mut press_t = [0.0f32; ROW_COUNT];
+    let mut pill_y = row_rect(0).y;
+    let mut pill_vel = 0.0f32;
+    let mut pill_vis = 0.0f32;
+    let mut pill_press = 0.0f32;
+    let mut pill_quit = 0.0f32;
     let mut toggle_t = if enabled == Some(true) { 1.0f32 } else { 0.0f32 };
-    let mut ptr = (-100.0f32, -100.0f32);
+    let mut toggle_vel = 0.0f32;
     let mut dirty = true;
     let mut visible = false;
+    let mut shown_at = Instant::now();
+    let mut became_foreground = false;
+    let mut prev_mouse_down = any_mouse_button_down();
     let mut last_tick = Instant::now();
-    let want_live_refract = theme.live_desktop_refraction
-        && !theme.reduce_transparency
-        && !acc.solid
-        && !acc.high_contrast
-        && theme.background_opacity < 100;
     let still = theme.reduce_motion || acc.still || acc.high_contrast;
 
     MENU_EVENTS.with(|q| q.borrow_mut().clear());
@@ -719,25 +765,22 @@ fn run(
                 MenuEvent::Deactivate | MenuEvent::Close => return Ok(Action::Dismiss),
                 MenuEvent::Repaint => dirty = true,
                 MenuEvent::Move(mx, my) => {
-                    ptr = (mx as f32 / scale, my as f32 / scale);
-                    let row = hit_row(ptr.0, ptr.1);
+                    let row = hit_row(mx as f32 / scale, my as f32 / scale);
                     MENU_CURSOR.with(|c| c.set(if row.is_some() { 32649 } else { 32512 }));
                     if row != choice {
                         choice = row;
+                        dirty = true;
                     }
-                    dirty = true;
                 }
                 MenuEvent::Down(mx, my) => {
-                    ptr = (mx as f32 / scale, my as f32 / scale);
-                    pressed = hit_row(ptr.0, ptr.1);
+                    pressed = hit_row(mx as f32 / scale, my as f32 / scale);
                     if pressed.is_some() {
                         choice = pressed;
                     }
                     dirty = true;
                 }
                 MenuEvent::Up(mx, my) => {
-                    ptr = (mx as f32 / scale, my as f32 / scale);
-                    let hit = hit_row(ptr.0, ptr.1);
+                    let hit = hit_row(mx as f32 / scale, my as f32 / scale);
                     if hit.is_some() && hit == pressed {
                         choice = hit;
                         activate = true;
@@ -771,6 +814,27 @@ fn run(
             }
         }
 
+        // Bulletproof outside-click & focus-loss dismissal watchdog:
+        // guarantees clicking ANYWHERE outside the menu (desktop, taskbar, another app, tray)
+        // ALWAYS dismisses immediately even if Windows denied SetForegroundWindow!
+        if visible {
+            let fg_now = unsafe { GetForegroundWindow() == hwnd };
+            if fg_now {
+                became_foreground = true;
+            } else if became_foreground {
+                return Ok(Action::Dismiss);
+            }
+            let mouse_down = any_mouse_button_down();
+            if mouse_down
+                && !prev_mouse_down
+                && shown_at.elapsed() >= Duration::from_millis(50)
+                && !cursor_inside_window(hwnd)
+            {
+                return Ok(Action::Dismiss);
+            }
+            prev_mouse_down = mouse_down;
+        }
+
         if activate && let Some(idx) = choice {
             match idx {
                 0 => return Ok(Action::Open),
@@ -797,12 +861,15 @@ fn run(
             }
         }
 
-        // Advance Liquid Glass 2026 springs (settles cleanly to 0% idle CPU)
+        // Advance Liquid Glass 2026 2nd-order underdamped springs (settles to 0% idle CPU)
         let now = Instant::now();
-        let dt = now.saturating_duration_since(last_tick).as_secs_f32().clamp(0.001, 0.032);
+        let dt = now
+            .saturating_duration_since(last_tick)
+            .as_secs_f32()
+            .clamp(0.001, 0.032);
         last_tick = now;
         let mut animating = false;
-        let step_spring = |cur: &mut f32, target: f32, speed: f32, animating: &mut bool| {
+        let step_exp = |cur: &mut f32, target: f32, speed: f32, animating: &mut bool| {
             if still || (*cur - target).abs() < 0.004 {
                 *cur = target;
             } else {
@@ -815,28 +882,66 @@ fn run(
                 }
             }
         };
-        for i in 0..ROW_COUNT {
-            step_spring(&mut hover_t[i], if choice == Some(i) { 1.0 } else { 0.0 }, 24.0, &mut animating);
-            step_spring(&mut press_t[i], if pressed == Some(i) { 1.0 } else { 0.0 }, 36.0, &mut animating);
-        }
-        step_spring(
-            &mut toggle_t,
-            if enabled == Some(true) { 1.0 } else { 0.0 },
-            22.0,
+        let was_hidden = pill_vis <= 0.02;
+        step_exp(
+            &mut pill_vis,
+            if choice.is_some() { 1.0 } else { 0.0 },
+            24.0,
             &mut animating,
         );
+        step_exp(
+            &mut pill_press,
+            if pressed.is_some() { 1.0 } else { 0.0 },
+            36.0,
+            &mut animating,
+        );
+        step_exp(
+            &mut pill_quit,
+            if choice == Some(4) { 1.0 } else { 0.0 },
+            20.0,
+            &mut animating,
+        );
+        if let Some(idx) = choice {
+            let target_y = row_rect(idx).y;
+            if was_hidden || still {
+                pill_y = target_y;
+                pill_vel = 0.0;
+            } else if crate::ui::integrate_spring(
+                &mut pill_y,
+                &mut pill_vel,
+                target_y,
+                dt,
+                340.0,
+                25.5,
+                0.15,
+                false,
+            ) {
+                animating = true;
+            }
+        }
+        if crate::ui::integrate_spring(
+            &mut toggle_t,
+            &mut toggle_vel,
+            if enabled == Some(true) { 1.0 } else { 0.0 },
+            dt,
+            380.0,
+            26.0,
+            0.002,
+            still,
+        ) {
+            animating = true;
+        }
         if animating {
             dirty = true;
         }
 
         if dirty {
             dirty = false;
-            let layered = scene.is_some();
-            render_menu(
+            let dst = unsafe { std::slice::from_raw_parts_mut(bits, (w * h) as usize) };
+            render_menu_premultiplied(
                 &mut cv,
                 theme,
                 acc,
-                layered,
                 w as u32,
                 h as u32,
                 scale,
@@ -844,72 +949,37 @@ fn run(
                 badge,
                 enabled == Some(true),
                 choice,
-                pressed,
-                &hover_t,
-                &press_t,
+                pill_y,
+                pill_vel,
+                pill_vis,
+                pill_press,
+                pill_quit,
                 toggle_t,
-                ptr,
+                toggle_vel,
+                dst,
             );
-
-            let mut presented_gpu = false;
-            if let Some(s) = scene.as_mut() {
-                if s.present(&cv, want_live_refract).is_ok() {
-                    presented_gpu = true;
-                    if !visible {
-                        unsafe {
-                            let _ = ShowWindow(hwnd, 5);
-                            let _ = SetForegroundWindow(hwnd);
-                        }
-                        visible = true;
-                        // Capture live desktop/taskbar right behind the now-visible popup and refract immediately!
-                        if want_live_refract && s.poll_desktop_dirty(true) {
-                            let _ = s.present_backdrop_only();
-                        }
-                    }
-                } else {
-                    scene = None;
-                    switch_to_opaque_redirection(hwnd);
-                }
-            }
-
-            if !presented_gpu && dc != 0 && bmp != 0 && !bits.is_null() {
-                let [_, panel, _, _] = theme.palette();
-                let flat = cv.flatten_opaque(panel);
-                let dst = unsafe { std::slice::from_raw_parts_mut(bits, (w * h) as usize) };
-                for (d, &s) in dst.iter_mut().zip(flat.iter()) {
-                    *d = s | 0xFF00_0000;
-                }
-                if !visible {
-                    unsafe {
-                        let _ = ShowWindow(hwnd, 5);
-                        let _ = SetForegroundWindow(hwnd);
-                    }
-                    visible = true;
-                }
+            if !visible {
                 unsafe {
-                    let wdc = GetDC(hwnd);
-                    if wdc != 0 {
-                        let _ = BitBlt(wdc, 0, 0, w, h, dc, 0, 0, 0x00CC_0020);
-                        let _ = GdiFlush();
-                        let _ = ReleaseDC(hwnd, wdc);
-                    }
+                    let _ = ShowWindow(hwnd, 5);
+                    let _ = BringWindowToTop(hwnd);
+                    let _ = SetForegroundWindow(hwnd);
+                    let _ = SetActiveWindow(hwnd);
+                }
+                visible = true;
+                shown_at = Instant::now();
+                prev_mouse_down = any_mouse_button_down();
+            }
+            unsafe {
+                let wdc = GetDC(hwnd);
+                if wdc != 0 {
+                    let _ = BitBlt(wdc, 0, 0, w, h, dc, 0, 0, 0x00CC_0020);
+                    let _ = GdiFlush();
+                    let _ = ReleaseDC(hwnd, wdc);
                 }
             }
-        } else if visible
-            && want_live_refract
-            && let Some(s) = scene.as_mut()
-            && s.poll_desktop_dirty(true)
-        {
-            let _ = s.present_backdrop_only();
         }
 
-        let wait_ms = if animating {
-            8
-        } else if want_live_refract {
-            33
-        } else {
-            50
-        };
+        let wait_ms = if animating { 8 } else { 16 };
         unsafe {
             let _ = MsgWaitForMultipleObjectsEx(0, std::ptr::null(), wait_ms, 0x04FF, 4);
         }

@@ -18,7 +18,7 @@ use crate::tracker::DashboardSnapshot;
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
-// ── Liquid Glass 2026 Critically-Damped Spring Animator (0% idle CPU when settled) ──
+// ── Liquid Glass 2026 Underdamped 2nd-Order Spring Animator (0% idle CPU when settled) ──
 
 struct AnimBank {
     dt: f32,
@@ -26,6 +26,7 @@ struct AnimBank {
     active: bool,
     frame: u64,
     entries: Vec<(u64, f32, u64)>,
+    springs: Vec<(u64, f32, f32, u64)>,
 }
 
 impl AnimBank {
@@ -36,6 +37,7 @@ impl AnimBank {
             active: false,
             frame: 0,
             entries: Vec::new(),
+            springs: Vec::new(),
         }
     }
 }
@@ -59,8 +61,132 @@ fn anim_end() -> bool {
         let mut bank = b.borrow_mut();
         let cur = bank.frame;
         bank.entries.retain(|e| cur.wrapping_sub(e.2) <= 2);
+        bank.springs.retain(|s| cur.wrapping_sub(s.3) <= 2);
         bank.active
     })
+}
+
+/// Integrates a 2nd-order harmonic spring (2 substeps of semi-implicit Euler for rock-solid
+/// stability across 30–240 Hz frame times). Returns `true` while still in motion.
+#[allow(clippy::too_many_arguments)]
+pub fn integrate_spring(
+    pos: &mut f32,
+    vel: &mut f32,
+    target: f32,
+    dt: f32,
+    stiffness: f32,
+    damping: f32,
+    eps: f32,
+    still: bool,
+) -> bool {
+    let vel_eps = eps * 8.0;
+    if still || ((*pos - target).abs() <= eps && vel.abs() <= vel_eps) {
+        *pos = target;
+        *vel = 0.0;
+        return false;
+    }
+    let h = dt.clamp(0.001, 0.032) * 0.5;
+    for _ in 0..2 {
+        let acc = stiffness * (target - *pos) - damping * *vel;
+        *vel += acc * h;
+        *pos += *vel * h;
+    }
+    if (*pos - target).abs() <= eps && vel.abs() <= vel_eps {
+        *pos = target;
+        *vel = 0.0;
+        false
+    } else {
+        true
+    }
+}
+
+pub fn spring_peek(key: u64) -> Option<f32> {
+    ANIM.with(|b| b.borrow().springs.iter().find(|s| s.0 == key).map(|s| s.1))
+}
+
+pub fn anim_peek(key: u64) -> Option<f32> {
+    ANIM.with(|b| b.borrow().entries.iter().find(|e| e.0 == key).map(|e| e.1))
+}
+
+fn spring_step_inner(
+    key: u64,
+    target: f32,
+    stiffness: f32,
+    damping: f32,
+    eps: f32,
+    snap_now: bool,
+) -> (f32, f32) {
+    ANIM.with(|b| {
+        let mut bank = b.borrow_mut();
+        let cur_frame = bank.frame;
+        let still = bank.still;
+        let dt = bank.dt;
+        let mut active = false;
+        let out = if let Some(entry) = bank.springs.iter_mut().find(|s| s.0 == key) {
+            entry.3 = cur_frame;
+            if snap_now {
+                entry.1 = target;
+                entry.2 = 0.0;
+            } else {
+                active = integrate_spring(
+                    &mut entry.1,
+                    &mut entry.2,
+                    target,
+                    dt,
+                    stiffness,
+                    damping,
+                    eps,
+                    still,
+                );
+            }
+            (entry.1, entry.2)
+        } else {
+            bank.springs.push((key, target, 0.0, cur_frame));
+            (target, 0.0)
+        };
+        if active {
+            bank.active = true;
+        }
+        out
+    })
+}
+
+/// 2nd-order Liquid Glass spring for normalized indices / toggles (`eps = 0.002`).
+pub fn spring_step(key: u64, target: f32, stiffness: f32, damping: f32) -> (f32, f32) {
+    spring_step_inner(key, target, stiffness, damping, 0.002, false)
+}
+
+/// 2nd-order Liquid Glass spring for normalized indices with optional instant snap.
+pub fn spring_step_snap(
+    key: u64,
+    target: f32,
+    stiffness: f32,
+    damping: f32,
+    snap_now: bool,
+) -> (f32, f32) {
+    spring_step_inner(key, target, stiffness, damping, 0.002, snap_now)
+}
+
+/// 2nd-order Liquid Glass spring for pixel coordinates (`eps = 0.15 px`).
+pub fn spring_step_px(
+    key: u64,
+    target: f32,
+    stiffness: f32,
+    damping: f32,
+    snap_now: bool,
+) -> (f32, f32) {
+    spring_step_inner(key, target, stiffness, damping, 0.15, snap_now)
+}
+
+#[cfg(test)]
+pub(crate) fn anim_reset_for_test() {
+    ANIM.with(|b| {
+        let mut bank = b.borrow_mut();
+        bank.entries.clear();
+        bank.springs.clear();
+        bank.active = false;
+        bank.frame = 0;
+    });
 }
 
 pub fn anim_key(tag: u64, r: Rect) -> u64 {
@@ -506,7 +632,8 @@ impl UiState {
     }
 
     pub fn wants_animation(&self) -> bool {
-        (self.lens_y - self.page.nav_y()).abs() > 0.35
+        (self.lens_y - self.page.nav_y()).abs() > 0.15
+            || self.lens_vel.abs() > 1.2
             || self.animating
             || self.drag_slider.is_some()
             || self.modal_drag_anchor.is_some()
@@ -980,7 +1107,17 @@ impl UiState {
         let scale = cv.scale();
         let (lw, lh) = (wpx as f32 / scale, hpx as f32 / scale);
 
-        // Advance Liquid Glass 2026 spring animator + elastic sidebar pill physics.
+        // Advance Liquid Glass 2026 underdamped spring animator + elastic sidebar pill physics.
+        let modal_open = self.overlay != Overlay::None;
+        if !modal_open && inp.clicked {
+            for page in Page::ALL {
+                let cy = page.nav_y();
+                if Rect::new(12.0, cy - 17.0, RAIL_W - 24.0, 34.0).contains(inp.mx, inp.my) {
+                    self.go(page);
+                    break;
+                }
+            }
+        }
         let target_y = self.page.nav_y();
         let dt = inp
             .now
@@ -988,14 +1125,18 @@ impl UiState {
             .as_secs_f32();
         self.lens_at = inp.now;
         anim_begin(dt, p.still);
-        if p.still || self.by_keyboard || (self.lens_y - target_y).abs() < 0.35 {
-            self.lens_y = target_y;
-            self.lens_vel = 0.0;
-        } else {
-            let prev = self.lens_y;
-            let step = (target_y - self.lens_y) * (1.0 - (-28.0 * dt.clamp(0.002, 0.032)).exp());
-            self.lens_y += step;
-            self.lens_vel = ((self.lens_y - prev) / dt.clamp(0.004, 0.032)).abs();
+        let lens_moving = integrate_spring(
+            &mut self.lens_y,
+            &mut self.lens_vel,
+            target_y,
+            dt,
+            300.0,
+            23.5,
+            0.15,
+            p.still,
+        );
+        if lens_moving {
+            ANIM.with(|b| b.borrow_mut().active = true);
         }
 
         // Fill base underlay & set shader uniforms.
@@ -1078,7 +1219,6 @@ impl UiState {
         cv.begin_ink_layer(!p.solid);
 
         // Register primary architectural Liquid Glass chrome (floating sidebar rail + active liquid pill).
-        let modal_open = self.overlay != Overlay::None;
         let bg_inp = if modal_open {
             InputState {
                 mx: -999.0,
@@ -1094,12 +1234,23 @@ impl UiState {
             inp
         };
 
+        let lens_speed = self.lens_vel.abs();
+        let lens_motion = (lens_speed / 900.0).clamp(0.0, 1.0);
+        let lens_stretch_y = (lens_speed * 0.014).min(15.0);
+        let lens_pinch_x = lens_motion * 2.8;
+        let blob_r = Rect::new(
+            12.0 + lens_pinch_x * 0.5,
+            self.lens_y - 17.0 - lens_stretch_y * 0.5,
+            (RAIL_W - 24.0) - lens_pinch_x,
+            34.0 + lens_stretch_y,
+        );
+
         if p.solid {
             let rail_bg = p.sidebar;
-            cv.rounded(Rect::new(-16.0, 0.0, RAIL_W + 16.0, lh), 18.0, rail_bg, 255);
+            cv.rounded(Rect::new(0.0, 0.0, RAIL_W, lh), 8.0, rail_bg, 255);
             cv.rounded(
-                Rect::new(12.0, self.lens_y - 17.0, RAIL_W - 24.0, 34.0),
-                10.0,
+                blob_r,
+                11.0,
                 theme::blend(rail_bg, p.accent, if p.dark { 0.22 } else { 0.16 }),
                 255,
             );
@@ -1126,7 +1277,7 @@ impl UiState {
             );
         } else {
             let rail_tint = p.sidebar;
-            let rail_r = Rect::new(-14.0, 0.0, RAIL_W + 14.0, lh);
+            let rail_r = Rect::new(0.0, 0.0, RAIL_W, lh);
             let rail_hov = anim_step(
                 0x51de_ba01,
                 if bg_inp.mx >= 0.0 && bg_inp.mx <= RAIL_W { 0.45 } else { 0.0 },
@@ -1134,7 +1285,7 @@ impl UiState {
             );
             cv.push_glass(
                 rail_r,
-                20.0,
+                8.0,
                 GlassCorner::Squircle,
                 GlassKind::Sidebar,
                 0,
@@ -1146,14 +1297,7 @@ impl UiState {
                 1.0,
             );
 
-            // Elastic Apple Liquid Glass 2026 pill stretches softly along travel velocity!
-            let stretch = (self.lens_vel * 0.012).min(7.5);
-            let blob_r = Rect::new(
-                12.0 + stretch * 0.28,
-                self.lens_y - 17.0 - stretch * 0.5,
-                (RAIL_W - 24.0) - stretch * 0.56,
-                34.0 + stretch,
-            );
+            // Elastic Apple Liquid Glass 2026 pill elongates & becomes crystal-clear mid-glide!
             let blob_in = blob_r.contains(bg_inp.mx, bg_inp.my);
             let blob_hov = anim_step(0x51de_b10b, if blob_in { 1.0 } else { 0.0 }, 20.0);
             let blob_prs = anim_step(0x51de_b10c, if blob_in && bg_inp.down { 1.0 } else { 0.0 }, 30.0);
@@ -1163,13 +1307,13 @@ impl UiState {
                 11.0,
                 GlassCorner::Capsule,
                 GlassKind::ActiveBlob,
-                1,
+                2,
                 blob_tint,
-                0.56,
-                blob_hov,
+                0.56 - 0.22 * lens_motion,
+                blob_hov.max(0.95 * lens_motion),
                 blob_prs,
                 1.0,
-                1.0 + 0.18 * (stretch / 7.5) + 0.15 * blob_prs,
+                1.0 + 0.55 * lens_motion + 0.16 * blob_prs,
             );
         }
 
@@ -1301,41 +1445,89 @@ impl UiState {
         cv.text(Font::Semibold, 11.5, 22.0, 68.0, muted, "MONITOR");
         cv.text(Font::Semibold, 11.5, 22.0, 218.0, muted, "SHARING");
 
-        for (idx, page) in Page::ALL.into_iter().enumerate() {
+        // Unified gliding Liquid Glass hover pill across inactive nav items
+        let mut hov_inactive_y = None;
+        for page in Page::ALL {
+            let cy = page.nav_y();
+            let r = Rect::new(12.0, cy - 17.0, RAIL_W - 24.0, 34.0);
+            if r.contains(inp.mx, inp.my) && self.page != page {
+                hov_inactive_y = Some(cy);
+                break;
+            }
+        }
+        let prev_hov_vis = ANIM.with(|b| {
+            b.borrow()
+                .entries
+                .iter()
+                .find(|e| e.0 == 0x51de_4001)
+                .map_or(0.0, |e| e.1)
+        });
+        let hov_vis = anim_step(
+            0x51de_4001,
+            if hov_inactive_y.is_some() { 1.0 } else { 0.0 },
+            22.0,
+        );
+        let hov_pt = anim_step(
+            0x51de_4003,
+            if hov_inactive_y.is_some() && inp.down { 1.0 } else { 0.0 },
+            32.0,
+        );
+        let hov_target = hov_inactive_y
+            .or_else(|| spring_peek(0x51de_4002))
+            .unwrap_or(self.page.nav_y());
+        let (hov_y, hov_vel) = spring_step_px(
+            0x51de_4002,
+            hov_target,
+            360.0,
+            27.0,
+            hov_inactive_y.is_some() && prev_hov_vis <= 0.02,
+        );
+        if hov_vis > 0.01 {
+            let h_stretch = (hov_vel.abs() * 0.008).min(7.0);
+            let hr = Rect::new(
+                12.0,
+                hov_y - 17.0 - h_stretch * 0.5,
+                RAIL_W - 24.0,
+                34.0 + h_stretch,
+            )
+            .inflate(-0.8 * hov_pt);
+            if p.solid {
+                cv.rounded(hr, 10.0, ink, ((15.0 + 17.0 * hov_pt) * hov_vis) as u8);
+            } else {
+                cv.push_glass(
+                    hr,
+                    10.0,
+                    GlassCorner::Squircle,
+                    GlassKind::Button,
+                    1,
+                    p.raised,
+                    0.34 * hov_vis,
+                    hov_vis,
+                    hov_pt,
+                    0.0,
+                    0.85 + 0.14 * hov_pt,
+                );
+            }
+        }
+
+        for page in Page::ALL {
             let cy = page.nav_y();
             let r = Rect::new(12.0, cy - 17.0, RAIL_W - 24.0, 34.0);
             cv.register(r);
             let hover = r.contains(inp.mx, inp.my);
-            let active = self.page == page;
-            let ht = anim_step(0xaa00 + idx as u64, if hover && !active { 1.0 } else { 0.0 }, 20.0);
-            let pt = anim_step(0xab00 + idx as u64, if hover && !active && inp.down { 1.0 } else { 0.0 }, 30.0);
-            if ht > 0.01 && !active {
-                if p.solid {
-                    cv.rounded(r, 10.0, ink, ((15.0 + 17.0 * pt) * ht) as u8);
-                } else {
-                    cv.push_glass(
-                        r.inflate(-0.8 * pt),
-                        10.0,
-                        GlassCorner::Squircle,
-                        GlassKind::Button,
-                        1,
-                        p.raised,
-                        0.34 * ht,
-                        ht,
-                        pt,
-                        0.0,
-                        0.85 + 0.12 * pt,
-                    );
-                }
-            }
-            let icon_col = if active {
-                theme::blend(p.accent, ink, 0.22)
-            } else {
-                theme::blend(muted, ink, 0.25)
-            };
+            let prox = 1.0 - ((cy - self.lens_y).abs() / 34.0).clamp(0.0, 1.0);
+            let icon_col = theme::blend(
+                theme::blend(muted, ink, 0.25),
+                theme::blend(p.accent, ink, 0.22),
+                prox,
+            );
             draw_nav_icon(cv, page, 24.0, cy - 8.5, icon_col);
             cv.text_clip(
-                if active { Font::Semibold } else { Font::Regular },
+                if prox > 0.5 {
+                    Font::Semibold
+                } else {
+                    Font::Regular
+                },
                 14.0,
                 Rect::new(50.0, cy - 12.0, 134.0, 24.0),
                 ink,
@@ -1569,34 +1761,53 @@ impl UiState {
         let app_r = Rect::new(toolbar_x + opt_w, 14.0, toolbar_w - opt_w, 36.0);
         cv.fill_ink(Rect::new(toolbar_x + opt_w, 22.0, 1.0, 20.0), ink, 36);
 
-        for (i, (r, label, target)) in [
-            (opt_r, "Options", Overlay::Options),
-            (app_r, "Appearance", Overlay::Appearance),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            cv.register(r);
-            let hov = r.contains(inp.mx, inp.my);
-            let ht = anim_step(0xca10 + i as u64, if hov { 1.0 } else { 0.0 }, 22.0);
-            let pt = anim_step(0xca20 + i as u64, if hov && inp.down { 1.0 } else { 0.0 }, 32.0);
-            if ht > 0.01 && p.solid {
-                cv.rounded_ink(r, 18.0, ink, ((16.0 + 18.0 * pt) * ht) as u8);
-            } else if ht > 0.01 {
+        // Unified gliding Liquid Glass hover pill between Options <-> Appearance
+        let tb_items = [(opt_r, "Options", Overlay::Options), (app_r, "Appearance", Overlay::Appearance)];
+        let hovered_half = tb_items.iter().find(|(r, _, _)| r.contains(inp.mx, inp.my)).map(|(r, _, _)| *r);
+        let prev_tb_vis = ANIM.with(|b| {
+            b.borrow()
+                .entries
+                .iter()
+                .find(|e| e.0 == 0xca10)
+                .map_or(0.0, |e| e.1)
+        });
+        let tb_vis = anim_step(0xca10, if hovered_half.is_some() { 1.0 } else { 0.0 }, 22.0);
+        let tb_prs = anim_step(0xca13, if hovered_half.is_some() && inp.down { 1.0 } else { 0.0 }, 32.0);
+        let snap_tb = hovered_half.is_some() && prev_tb_vis <= 0.02;
+        let tgt_x = hovered_half.map(|r| r.x).or_else(|| spring_peek(0xca11)).unwrap_or(opt_r.x);
+        let tgt_w = hovered_half.map(|r| r.w).or_else(|| spring_peek(0xca12)).unwrap_or(opt_r.w);
+        let (hx, hvx) = spring_step_px(0xca11, tgt_x, 380.0, 27.0, snap_tb);
+        let (hw, _) = spring_step_px(0xca12, tgt_w, 380.0, 27.0, snap_tb);
+        if tb_vis > 0.01 {
+            let stretch = (hvx.abs() * 0.008).min(8.0);
+            let min_x = toolbar_x + 2.0;
+            let max_r = toolbar_x + toolbar_w - 2.0;
+            let x0 = (hx + 2.0 - stretch * 0.5).clamp(min_x, max_r - 24.0);
+            let x1 = (hx + hw - 2.0 + stretch * 0.5).clamp(x0 + 24.0, max_r);
+            let pill_draw = Rect::new(x0, 16.0, x1 - x0, 32.0).inflate(-0.8 * tb_prs);
+            if p.solid {
+                cv.rounded_ink(pill_draw, 16.0, ink, ((16.0 + 18.0 * tb_prs) * tb_vis) as u8);
+            } else {
+                let motion = (hvx.abs() / 600.0).clamp(0.0, 1.0);
                 cv.push_glass(
-                    r.inflate(-2.0 - 0.8 * pt),
+                    pill_draw,
                     16.0,
                     GlassCorner::Capsule,
                     GlassKind::ActiveBlob,
                     2,
                     theme::blend(cap_tint, p.accent, 0.25),
-                    0.42 * ht,
-                    ht,
-                    pt,
-                    0.6 * ht,
-                    0.82 + 0.16 * pt,
+                    (0.42 - 0.10 * motion) * tb_vis,
+                    tb_vis,
+                    tb_prs,
+                    0.65 * tb_vis,
+                    0.82 + 0.30 * motion + 0.16 * tb_prs,
                 );
             }
+        }
+
+        for (r, label, target) in tb_items {
+            cv.register(r);
+            let hov = r.contains(inp.mx, inp.my);
             cv.text_clip(
                 if hov { Font::Semibold } else { Font::Regular },
                 13.5,
@@ -1795,10 +2006,18 @@ pub fn draw_toggle(
 ) -> bool {
     cv.register(r);
     let hover = r.contains(inp.mx, inp.my);
+    let clicked = hover && inp.clicked;
+    let eff_on = if clicked { !on } else { on };
     let sw_w = 40.0;
     let sw_h = 22.0;
     let sw = Rect::new(r.x + r.w - sw_w, r.y + (r.h - sw_h) * 0.5, sw_w, sw_h);
-    let tt = anim_step(anim_key(0x7001, r), if on { 1.0 } else { 0.0 }, 22.0);
+    let (tt_raw, vel) = spring_step(
+        anim_key(0x7001, r),
+        if eff_on { 1.0 } else { 0.0 },
+        380.0,
+        26.0,
+    );
+    let tt = tt_raw.clamp(0.0, 1.0);
     let ht = anim_step(anim_key(0x7002, r), if hover { 1.0 } else { 0.0 }, 20.0);
     let pt = anim_step(anim_key(0x7003, r), if hover && inp.down { 1.0 } else { 0.0 }, 34.0);
 
@@ -1808,7 +2027,7 @@ pub fn draw_toggle(
         Font::Semibold,
         13.5,
         Rect::new(r.x, r.y, (r.w - sw_w - 8.0).max(20.0), r.h),
-        if on || hover { p.fg } else { p.muted },
+        if eff_on || hover { p.fg } else { p.muted },
         label,
         false,
     );
@@ -1834,22 +2053,45 @@ pub fn draw_toggle(
             0.78 + 0.18 * pt,
         );
     }
-    // Signature Apple Liquid Glass 2026 gel-droplet thumb stretches horizontally mid-slide & on press!
+    // Signature Apple Liquid Glass 2026 crystal-droplet thumb stretches & liquefies mid-glide!
+    let speed = vel.abs();
+    let motion = (speed / 7.5).clamp(0.0, 1.0);
     let travel = sw_w - sw_h;
-    let kx = sw.x + sw_h * 0.5 + travel * tt;
+    let kx = sw.x + sw_h * 0.5 + travel * tt_raw;
     let ky = sw.y + sw_h * 0.5;
-    let mid_glide = (tt * std::f32::consts::PI).sin();
-    let stretch = 4.6 * mid_glide + 2.6 * pt;
+    let stretch = (speed * 1.15).min(8.5) + 3.2 * pt;
     let kw = 16.8 + stretch;
-    let kh = 16.8 - 0.8 * mid_glide + 0.8 * pt;
+    let kh = 16.8 + 1.2 * motion + 1.0 * pt;
     let knob = Rect::new(
-        (kx - kw * 0.5).clamp(sw.x + 2.4, sw.x + sw.w - kw - 2.4),
+        (kx - kw * 0.5).clamp(sw.x + 2.2, sw.x + sw.w - kw - 2.2),
         ky - kh * 0.5,
         kw,
         kh,
     );
-    cv.rounded_ink(knob, kh * 0.5, 0xffffff, 255);
-    hover && inp.clicked
+    let crystal = motion.max(pt);
+    if crystal > 0.08 && !p.solid {
+        let halo = knob.inflate(1.6 * crystal);
+        cv.push_glass(
+            halo,
+            halo.h * 0.5,
+            GlassCorner::Capsule,
+            GlassKind::ActiveBlob,
+            3,
+            0xff_ffff,
+            0.22 * crystal,
+            1.0,
+            pt,
+            1.0,
+            1.20 + 0.25 * motion,
+        );
+    }
+    let core_a = if p.solid {
+        255u8
+    } else {
+        (255.0 - 95.0 * motion.max(pt * 0.65)).round().clamp(145.0, 255.0) as u8
+    };
+    cv.rounded_ink(knob, kh * 0.5, 0xffffff, core_a);
+    clicked
 }
 
 pub fn draw_segment(
@@ -1861,8 +2103,27 @@ pub fn draw_segment(
     inp: InputState,
 ) -> Option<usize> {
     let count = labels.len().max(1);
+    let pad = 3.0;
+    let cell_w = (r.w - pad * 2.0) / count as f32;
+
+    // Detect click FIRST so the Liquid Glass spring accelerates on the exact click frame (0ms lag).
+    let mut picked = None;
+    for i in 0..count {
+        let item = Rect::new(r.x + pad + cell_w * i as f32, r.y + pad, cell_w, r.h - pad * 2.0);
+        cv.register(item);
+        if item.contains(inp.mx, inp.my) && inp.clicked {
+            picked = Some(i);
+        }
+    }
+    let eff_current = picked.unwrap_or(current);
+    let has_active = eff_current < count;
+
     let track = theme::blend(p.raised, p.panel, if p.dark { 0.45 } else { 0.35 });
-    let tr_ht = anim_step(anim_key(0x5e01, r), if r.contains(inp.mx, inp.my) { 0.55 } else { 0.0 }, 16.0);
+    let tr_ht = anim_step(
+        anim_key(0x5e01, r),
+        if r.contains(inp.mx, inp.my) { 0.55 } else { 0.0 },
+        16.0,
+    );
     cv.rounded(r, 10.0, track, 255);
     if !p.solid {
         cv.push_glass(
@@ -1879,61 +2140,104 @@ pub fn draw_segment(
             0.85,
         );
     }
-    let pad = 3.0;
-    let cell_w = (r.w - pad * 2.0) / count as f32;
-    let target_idx = current.min(count - 1) as f32;
-    let slide_idx = anim_step(anim_key(0x5e02, r), target_idx, 24.0);
-    let glide_stretch = ((slide_idx - target_idx).abs() * 6.0).min(6.0);
-    let active_pill = Rect::new(
-        r.x + pad + cell_w * slide_idx - glide_stretch * 0.5,
-        r.y + pad,
-        cell_w + glide_stretch,
-        r.h - pad * 2.0,
+
+    let slide_key = anim_key(0x5e02, r);
+    let vis_key = anim_key(0x5e04, r);
+    let prev_vis = ANIM.with(|b| {
+        b.borrow()
+            .entries
+            .iter()
+            .find(|e| e.0 == vis_key)
+            .map_or(if has_active { 1.0 } else { 0.0 }, |e| e.1)
+    });
+    let pill_vis = anim_step(vis_key, if has_active { 1.0 } else { 0.0 }, 24.0);
+    let target_idx = if has_active {
+        eff_current as f32
+    } else {
+        spring_peek(slide_key).unwrap_or(0.0)
+    };
+    let (slide_idx, vel) = spring_step_snap(
+        slide_key,
+        target_idx,
+        330.0,
+        24.5,
+        has_active && prev_vis <= 0.02,
     );
+
     let active_fill = if p.dark {
         theme::blend(p.raised, p.fg, 0.16)
     } else {
         0xffffff
     };
-    let ap_hov = active_pill.contains(inp.mx, inp.my);
-    let ap_pt = anim_step(anim_key(0x5e03, r), if ap_hov && inp.down { 1.0 } else { 0.0 }, 32.0);
-    let ap_draw = active_pill.inflate(-0.8 * ap_pt);
-    if p.solid {
-        cv.rounded_ink(ap_draw, 7.5, active_fill, 255);
-    } else {
-        cv.push_glass(
-            ap_draw,
-            7.5,
-            GlassCorner::Squircle,
-            GlassKind::ActiveBlob,
-            2,
-            theme::blend(active_fill, p.accent, if p.dark { 0.22 } else { 0.12 }),
-            0.62,
-            if ap_hov { 0.85 } else { 0.25 },
-            ap_pt,
-            1.0,
-            0.84 + 0.18 * (glide_stretch / 6.0) + 0.16 * ap_pt,
+
+    if pill_vis > 0.01 {
+        let speed = vel.abs();
+        let motion = (speed / 9.0).clamp(0.0, 1.0);
+        let stretch_x = (speed * 2.2).min(cell_w * 0.34);
+        let swell_y = motion * 2.2;
+        let raw_x = r.x + pad + cell_w * slide_idx - stretch_x * 0.5;
+        let raw_w = cell_w + stretch_x;
+        let min_x = r.x + 1.0;
+        let max_right = r.x + r.w - 1.0;
+        let x0 = raw_x.clamp(min_x, (max_right - 12.0).max(min_x));
+        let x1 = (raw_x + raw_w).clamp(x0 + 12.0, max_right);
+        let active_pill = Rect::new(
+            x0,
+            r.y + pad - swell_y * 0.5,
+            x1 - x0,
+            r.h - pad * 2.0 + swell_y,
+        );
+        let ap_hov = active_pill.contains(inp.mx, inp.my);
+        let ap_pt = anim_step(
+            anim_key(0x5e03, r),
+            if ap_hov && inp.down { 1.0 } else { 0.0 },
+            32.0,
+        );
+        let ap_draw = active_pill.inflate(-0.8 * ap_pt);
+        if p.solid {
+            cv.rounded_ink(ap_draw, 7.5, active_fill, (255.0 * pill_vis) as u8);
+        } else {
+            cv.push_glass(
+                ap_draw,
+                7.5,
+                GlassCorner::Squircle,
+                GlassKind::ActiveBlob,
+                2,
+                theme::blend(active_fill, p.accent, if p.dark { 0.22 } else { 0.12 }),
+                (0.62 - 0.18 * motion) * pill_vis,
+                (if ap_hov { 0.85_f32 } else { 0.25_f32 }).max(0.95 * motion) * pill_vis,
+                ap_pt,
+                pill_vis,
+                0.86 + 0.52 * motion + 0.18 * ap_pt,
+            );
+        }
+        cv.rounded_ink(
+            Rect::new(
+                ap_draw.x + ap_draw.w * 0.34,
+                ap_draw.y + ap_draw.h - 2.4,
+                ap_draw.w * 0.32,
+                1.8,
+            ),
+            0.9,
+            theme::legible(p.accent, &[active_fill]),
+            (255.0 * pill_vis) as u8,
         );
     }
-    cv.rounded_ink(
-        Rect::new(
-            ap_draw.x + ap_draw.w * 0.34,
-            ap_draw.y + ap_draw.h - 2.4,
-            ap_draw.w * 0.32,
-            1.8,
-        ),
-        0.9,
-        theme::legible(p.accent, &[active_fill]),
-        255,
-    );
 
-    let mut picked = None;
     for (i, &lbl) in labels.iter().enumerate() {
         let item = Rect::new(r.x + pad + cell_w * i as f32, r.y + pad, cell_w, r.h - pad * 2.0);
-        cv.register(item);
         let hov = item.contains(inp.mx, inp.my);
-        let active = i == current;
-        let ht = anim_step(anim_key(0x5e10 + i as u64, r), if hov && !active { 1.0 } else { 0.0 }, 22.0);
+        let active = has_active && i == eff_current;
+        let prox = if has_active {
+            (1.0 - (i as f32 - slide_idx).abs()).clamp(0.0, 1.0) * pill_vis
+        } else {
+            0.0
+        };
+        let ht = anim_step(
+            anim_key(0x5e10 + i as u64, r),
+            if hov && !active { 1.0 } else { 0.0 },
+            22.0,
+        );
         if ht > 0.01 && !active {
             let hfill = theme::blend(track, p.fg, 0.09);
             if p.solid {
@@ -1954,18 +2258,21 @@ pub fn draw_segment(
                 );
             }
         }
-        let col = theme::legible(p.fg, &[if active { active_fill } else { track }]);
+        let col_idle = theme::legible(p.fg, &[track]);
+        let col_act = theme::legible(p.fg, &[active_fill]);
+        let col = theme::blend(col_idle, col_act, prox);
         cv.text_clip(
-            if active { Font::Semibold } else { Font::Regular },
+            if prox > 0.5 {
+                Font::Semibold
+            } else {
+                Font::Regular
+            },
             if r.h <= 28.0 { 12.0 } else { 13.0 },
             item,
             col,
             lbl,
             true,
         );
-        if hov && inp.clicked {
-            picked = Some(i);
-        }
     }
     picked
 }
@@ -2927,5 +3234,103 @@ mod tests {
         assert!(ui.active_edit.is_none(), "Outside click must commit & unfocus text field");
         assert!(!ui.last_hover_ibeam, "I-beam cursor must clear when hovering outside inputs");
         assert_eq!(ui.sync_cfg.member_name, "Alex Nyades");
+    }
+
+    #[test]
+    fn liquid_glass_springs_glide_smoothly_and_settle_to_idle() {
+        anim_reset_for_test();
+        let now_utc = 1_796_700_000i64;
+        let snap = crate::tracker::demo_snapshot_with_team(now_utc);
+        let mut cv = Canvas::new().expect("Canvas::new");
+        let mut settings = Settings::default();
+        settings.theme.reduce_motion = false;
+        let mut ui = UiState::new(
+            settings,
+            SyncConfig::default(),
+            BillingStore::default(),
+            now_utc,
+            0,
+        );
+        let mut t = Instant::now();
+        ui.lens_at = t;
+
+        let make_inp = |mx: f32, my: f32, clicked: bool, now: Instant| InputState {
+            mx,
+            my,
+            pressed: false,
+            down: false,
+            clicked,
+            wheel: 0.0,
+            ctrl: false,
+            now,
+        };
+        let mut step_frame = |ui: &mut UiState, mx: f32, my: f32, clicked: bool, dt_ms: u64| {
+            t += Duration::from_millis(dt_ms);
+            let [bg, _, _, _] = ui.settings.theme.palette();
+            cv.begin(LOGICAL_W as u32, LOGICAL_H as u32, 1.0, bg);
+            let _ = ui.draw(&mut cv, &snap, make_inp(mx, my, clicked, t), true, now_utc);
+        };
+
+        // Warm up at rest -> should be completely idle (0% CPU/GPU)
+        step_frame(&mut ui, -100.0, -100.0, false, 16);
+        assert!(!ui.wants_animation(), "Initial frame at rest must not animate");
+
+        // 1. Click Claude/GPT in top segmented switcher -> glides smoothly and settles back to idle!
+        let area_x = RAIL_W + 24.0;
+        let area_y = HEADER_H + 14.0;
+        step_frame(&mut ui, area_x + 250.0, area_y + 16.0, true, 16);
+        assert_eq!(ui.settings.group, ModelGroup::ThirdParty);
+        assert!(
+            ui.wants_animation(),
+            "Clicking model group switcher must trigger Liquid Glass spring animation"
+        );
+        let mut active_frames = 0usize;
+        for _ in 0..90 {
+            step_frame(&mut ui, -100.0, -100.0, false, 16);
+            if ui.wants_animation() {
+                active_frames += 1;
+            }
+        }
+        assert!(
+            (8..=75).contains(&active_frames),
+            "Segmented + bottom pools springs should glide smoothly then settle (active_frames={active_frames})"
+        );
+        assert!(!ui.wants_animation(), "Springs must settle completely to idle");
+
+        // 2. Click Activity in sidebar -> lens_y glides with subtle underdamped liquid overshoot then settles!
+        let act_y = Page::Activity.nav_y();
+        step_frame(&mut ui, 80.0, act_y, true, 16);
+        assert_eq!(ui.page, Page::Activity);
+        assert!(ui.wants_animation(), "Sidebar click must animate lens_y");
+        let mut saw_mid = false;
+        let mut max_y = ui.lens_y;
+        for _ in 0..90 {
+            step_frame(&mut ui, -100.0, -100.0, false, 16);
+            if ui.lens_y > Page::Overview.nav_y() + 8.0 && ui.lens_y < act_y - 8.0 {
+                saw_mid = true;
+            }
+            if ui.lens_y > max_y {
+                max_y = ui.lens_y;
+            }
+        }
+        assert!(saw_mid, "Sidebar pill must visibly glide across intermediate positions");
+        assert!(
+            max_y > act_y + 0.5,
+            "Underdamped Liquid Glass spring should have subtle organic overshoot (max_y={max_y}, target={act_y})"
+        );
+        assert!(
+            (ui.lens_y - act_y).abs() < 0.01 && !ui.wants_animation(),
+            "Sidebar pill must settle cleanly to exact target & idle"
+        );
+
+        // 3. Reduce motion = true must snap instantaneously with zero extra animation frames!
+        ui.settings.theme.reduce_motion = true;
+        step_frame(&mut ui, 80.0, Page::Overview.nav_y(), true, 16);
+        assert_eq!(ui.page, Page::Overview);
+        assert!((ui.lens_y - Page::Overview.nav_y()).abs() < 0.01);
+        assert!(
+            !ui.wants_animation(),
+            "reduce_motion=true must snap instantly without animating"
+        );
     }
 }

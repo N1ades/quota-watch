@@ -1,7 +1,10 @@
 //! Activity page: chronological quota drop log with actor badges,
 //! Family-only filter, quick refresh, and summary copy.
 
-use super::{Paint, UiAction, UiState, anim_key, anim_step, draw_btn, draw_card, draw_scrollbar};
+use super::{
+    Paint, UiAction, UiState, anim_key, anim_step, draw_btn, draw_card, draw_scrollbar,
+    draw_segment,
+};
 use crate::canvas::{Canvas, Font, Rect};
 use crate::native::InputState;
 use crate::theme;
@@ -31,21 +34,16 @@ pub fn draw(
         .count();
 
     // ── Top filter & action bar ──
-    let fam_btn = Rect::new(area.x, area.y + 2.0, 118.0, 30.0);
-    if draw_btn(
+    let filter_r = Rect::new(area.x, area.y + 2.0, 138.0, 30.0);
+    if let Some(idx) = draw_segment(
         cv,
         p,
-        fam_btn,
-        if ui.settings.family_only {
-            "Family only · On"
-        } else {
-            "Family only"
-        },
-        ui.settings.family_only,
-        false,
+        filter_r,
+        &["All", "Family"],
+        usize::from(ui.settings.family_only),
         inp,
     ) {
-        ui.settings.family_only = !ui.settings.family_only;
+        ui.settings.family_only = idx == 1;
         ui.activity_scroll = 0.0;
     }
 
@@ -58,7 +56,7 @@ pub fn draw(
     cv.text(
         Font::Regular,
         13.0,
-        area.x + 132.0,
+        area.x + 152.0,
         area.y + 9.0,
         p.muted,
         &summary_txt,

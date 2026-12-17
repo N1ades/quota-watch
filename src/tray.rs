@@ -131,6 +131,9 @@ unsafe extern "system" {
     fn SendMessageW(hwnd: H, msg: u32, w: usize, l: isize) -> isize;
     fn PostQuitMessage(exit: i32);
     fn SetForegroundWindow(hwnd: H) -> i32;
+    fn BringWindowToTop(hwnd: H) -> i32;
+    fn SetWindowPos(hwnd: H, after: H, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32;
+    fn ShowWindow(hwnd: H, how: i32) -> i32;
     fn IsIconic(hwnd: H) -> i32;
     fn ShowWindowAsync(hwnd: H, how: i32) -> i32;
     fn GetWindowThreadProcessId(hwnd: H, pid: *mut u32) -> u32;
@@ -384,10 +387,13 @@ impl UiChild {
         self.process.wait()
     }
 
-    fn finished(&mut self, msg: &Msg, done: u32) -> bool {
-        (msg.message == done && msg.w == self.process.id() as usize)
-            || self.worker.as_ref().is_some_and(JoinHandle::is_finished)
+    fn is_exited(&mut self) -> bool {
+        self.worker.as_ref().is_some_and(JoinHandle::is_finished)
             || self.process.try_wait().ok().flatten().is_some()
+    }
+
+    fn finished(&mut self, msg: &Msg, done: u32) -> bool {
+        (msg.message == done && msg.w == self.process.id() as usize) || self.is_exited()
     }
 }
 
@@ -425,21 +431,57 @@ struct Tray {
 }
 
 impl Tray {
+    fn close_menu(&mut self) {
+        if let Some(menu) = self.menu.take() {
+            drop(menu);
+        }
+    }
+
+    fn reap_dead_ui(&mut self) {
+        if self.ui.as_mut().is_some_and(UiChild::is_exited) {
+            let result = self.ui.take().unwrap().finish();
+            self.saved = Settings::read().unwrap_or(self.saved);
+            self.collector.apply(self.saved);
+            crate::startup::trim_working_set();
+            if let Err(e) = result {
+                error(&e.to_string());
+            }
+        }
+    }
+
     fn open_window(&mut self) -> Result<(), String> {
+        self.close_menu();
+        self.reap_dead_ui();
         if let Some(child) = &self.ui {
             ui_pipe::startup_changed();
             if let Some(hwnd) = child.window() {
+                let pid = child.process.id();
                 unsafe {
+                    let _ = SetForegroundWindow(self.win);
+                    let _ = AllowSetForegroundWindow(pid);
                     if IsIconic(hwnd) != 0 {
-                        ShowWindowAsync(hwnd, 9);
+                        let _ = ShowWindow(hwnd, 9); // SW_RESTORE
+                        let _ = ShowWindowAsync(hwnd, 9);
+                    } else {
+                        let _ = ShowWindow(hwnd, 5); // SW_SHOW
                     }
-                    SetForegroundWindow(hwnd);
+                    // Pulse TOPMOST -> NOTOPMOST to reliably lift above any window on Windows 11
+                    let _ = SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0043);
+                    let _ = SetWindowPos(hwnd, -2, 0, 0, 0, 0, 0x0043);
+                    let _ = BringWindowToTop(hwnd);
+                    let _ = SetForegroundWindow(hwnd);
                 }
+                return Ok(());
             }
-            return Ok(());
+            // Stale child without an active window — drop and launch fresh.
+            drop(self.ui.take());
+        }
+        unsafe {
+            let _ = SetForegroundWindow(self.win);
         }
         let collector = self.collector.clone();
-        let settings = self.saved;
+        let settings = Settings::read().unwrap_or(self.saved);
+        self.saved = settings;
         let tray_hwnd = self.win;
         self.ui = Some(
             UiChild::launch(
@@ -459,9 +501,8 @@ impl Tray {
     }
 
     fn open_menu(&mut self) -> Result<(), String> {
-        if self.menu.is_some() {
-            return Ok(());
-        }
+        // Re-right-clicking replaces any stale or currently open menu cleanly.
+        self.close_menu();
         let dpi = unsafe { GetDpiForWindow(self.win) }.max(96);
         let scale = dpi as f32 / 96.;
         let mut cursor = Point::default();
@@ -592,9 +633,10 @@ impl Tray {
                     }
                     WINDOW_CLOSED | MENU_CLOSED => continue,
                     TRAY_EVENT => {
-                        if let Err(e) = match msg.l as u32 {
-                            0x202 | 0x203 | 0x400 | 0x401 => self.open_window(),
-                            0x205 | 0x007B => self.open_menu(),
+                        let code = (msg.l as u32) & 0xFFFF;
+                        if let Err(e) = match code {
+                            0x0202 | 0x0203 | 0x0400 | 0x0401 => self.open_window(),
+                            0x0205 | 0x007B => self.open_menu(),
                             _ => Ok(()),
                         } {
                             error(&e);

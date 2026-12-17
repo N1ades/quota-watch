@@ -155,6 +155,8 @@ unsafe extern "system" {
     fn SetWindowLongW(hwnd: H, index: i32, val: i32) -> i32;
     fn GetWindowLongW(hwnd: H, index: i32) -> i32;
     fn SetWindowPos(hwnd: H, after: H, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32;
+    fn BringWindowToTop(hwnd: H) -> i32;
+    fn SetForegroundWindow(hwnd: H) -> i32;
     fn PeekMessageW(msg: *mut Msg, hwnd: H, low: u32, high: u32, how: u32) -> i32;
     fn TranslateMessage(msg: *const Msg) -> i32;
     fn DispatchMessageW(msg: *const Msg) -> isize;
@@ -1020,6 +1022,10 @@ impl Surface {
                 if !self.visible {
                     unsafe {
                         let _ = ShowWindow(self.hwnd, 5);
+                        let _ = SetWindowPos(self.hwnd, -1, 0, 0, 0, 0, 0x0043);
+                        let _ = SetWindowPos(self.hwnd, -2, 0, 0, 0, 0, 0x0043);
+                        let _ = BringWindowToTop(self.hwnd);
+                        let _ = SetForegroundWindow(self.hwnd);
                     }
                     self.visible = true;
                     let _ = scene.poll_desktop_dirty(live_desktop_refraction);
@@ -1039,6 +1045,10 @@ impl Surface {
         if !self.visible {
             unsafe {
                 let _ = ShowWindow(self.hwnd, 5);
+                let _ = SetWindowPos(self.hwnd, -1, 0, 0, 0, 0, 0x0043);
+                let _ = SetWindowPos(self.hwnd, -2, 0, 0, 0, 0, 0x0043);
+                let _ = BringWindowToTop(self.hwnd);
+                let _ = SetForegroundWindow(self.hwnd);
             }
             self.visible = true;
         }
@@ -1056,12 +1066,8 @@ impl Surface {
         }
     }
 
-    /// Pumps Win32 messages and returns `(InputState, keys_pressed, chars_typed, should_close)`.
-    pub fn poll(
-        &mut self,
-        scale: f32,
-        editing_text: bool,
-    ) -> Option<(InputState, Vec<Key>, Vec<char>)> {
+    /// Pumps Win32 messages and returns `(InputState, keys_pressed, chars_typed)`.
+    pub fn poll(&mut self, editing_text: bool) -> Option<(InputState, Vec<Key>, Vec<char>)> {
         let mut msg: Msg = unsafe { zeroed() };
         {
             let _guard = SceneHookGuard::install(self.scene.as_mut());
@@ -1077,6 +1083,8 @@ impl Surface {
                 }
             }
         }
+        let (wpx, _) = self.size();
+        let scale = (wpx as f32 / LOGICAL_W).clamp(0.5, 4.0);
         let focus = self.focused();
         let mut pt = Point::default();
         unsafe {

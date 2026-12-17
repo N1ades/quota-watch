@@ -242,18 +242,18 @@ MatParams material_for(int kind, float gRefract, float gDisp, float gDepth, floa
     m.shadowRad = 12.0;
 
     if (kind == 1) {
-        // Sidebar — THICK floating Liquid Glass slab
-        m.innerAmt = 28.0 * rScale;
-        m.innerH = 20.0 * dScale;
-        m.outerAmt = 4.4 * rScale;
-        m.outerH = 4.6 * dScale;
-        m.dispersion = 0.26 * dispScale;
+        // Sidebar — THICK floating Liquid Glass slab matching outer window perimeter optics
+        m.innerAmt = 30.0 * rScale;
+        m.innerH = 23.0 * dScale;
+        m.outerAmt = 4.8 * rScale;
+        m.outerH = 4.8 * dScale;
+        m.dispersion = 0.30 * dispScale;
         m.magnify = 1.0 + 0.032 * gRefract;
         m.blurLogical = baseBlur * 0.92;
-        m.innerShadow = lerp(0.12, 0.26, gDepth);
+        m.innerShadow = lerp(0.10, 0.22, gDepth);
         m.innerGlow = lerp(0.12, 0.28, gDepth);
-        m.rimStrength = lerp(0.58, 1.02, gDepth);
-        m.rimWidth = lerp(1.15, 1.75, gDepth);
+        m.rimStrength = lerp(0.60, 1.04, gDepth);
+        m.rimWidth = lerp(1.20, 1.80, gDepth);
         m.shadowAmt = 0.28;
         m.shadowRad = 18.0;
     } else if (kind == 2) {

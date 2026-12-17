@@ -92,6 +92,7 @@ unsafe extern "system" {
 
 #[link(name = "user32")]
 unsafe extern "system" {
+    fn FindWindowW(cls: *const u16, title: *const u16) -> H;
     fn GetTopWindow(hwnd: H) -> H;
     fn GetWindow(hwnd: H, cmd: u32) -> H;
     fn GetWindowRect(hwnd: H, r: *mut ScreenRect) -> i32;
@@ -478,7 +479,7 @@ impl DesktopCapture {
         )
     }
 
-    pub fn resize(&mut self, w: u32, h: u32) -> Result<()> {
+    pub fn resize(&mut self, ctx: &ID3D11DeviceContext, w: u32, h: u32) -> Result<()> {
         let w = w.max(1);
         let h = h.max(1);
         if self.crop_size == (w, h) {
@@ -493,6 +494,35 @@ impl DesktopCapture {
                 .CreateShaderResourceView(&crop_tex, None, Some(&raw mut crop_srv))?;
             self.dev
                 .CreateRenderTargetView(&crop_tex, None, Some(&raw mut crop_rtv))?;
+        }
+        // Preserve the existing live desktop backdrop scaled cleanly into the new texture so
+        // cross-monitor DPI drops NEVER flash a blank/black frame while new WGC slots warm up!
+        if self.has_frame
+            && let Some(old_srv) = self.crop_srv.as_ref()
+            && let Some(new_rtv) = crop_rtv.as_ref()
+            && let Some(cb) = self.blitter.cb[0].as_ref()
+        {
+            let full_quad = [0.0f32, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0];
+            unsafe {
+                ctx.OMSetRenderTargets(Some(&[Some(new_rtv.clone())]), None);
+                ctx.OMSetBlendState(None, None, 0xffff_ffff);
+                ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                    Width: w as f32,
+                    Height: h as f32,
+                    MaxDepth: 1.0,
+                    ..Default::default()
+                }]));
+                ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                ctx.VSSetShader(&self.blitter.vs, None);
+                ctx.VSSetConstantBuffers(0, Some(&self.blitter.cb));
+                ctx.PSSetShader(&self.blitter.ps, None);
+                ctx.PSSetSamplers(0, Some(&self.blitter.sampler));
+                ctx.UpdateSubresource(cb, 0, None, full_quad.as_ptr().cast(), 0, 0);
+                ctx.PSSetShaderResources(0, Some(&[Some(old_srv.clone())]));
+                ctx.Draw(4, 0);
+                ctx.PSSetShaderResources(0, Some(&[None]));
+                ctx.OMSetRenderTargets(None, None);
+            }
         }
         self.crop_tex = crop_tex;
         self.crop_srv = crop_srv;
@@ -523,7 +553,7 @@ impl DesktopCapture {
         let mut cur = unsafe { GetWindow(self.host_hwnd, GW_HWNDNEXT) };
         let mut guard = 0usize;
 
-        while cur != 0 && guard < 256 && top_down.len() < MAX_ACTIVE_LAYERS {
+        while cur != 0 && guard < 4096 && top_down.len() < MAX_ACTIVE_LAYERS {
             guard += 1;
             let next = unsafe { GetWindow(cur, GW_HWNDNEXT) };
             let ok = (|| -> Option<(Layer, bool)> {
@@ -574,9 +604,11 @@ impl DesktopCapture {
                 }
 
                 let is_desktop = cls == "Progman" || cls == "WorkerW";
-                let translucent = (ex & (WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP)) != 0;
+                // Desktop shell (`Progman`/`WorkerW`) carries `WS_EX_NOREDIRECTIONBITMAP` on Windows 11
+                // but is an opaque full-wallpaper base layer (alpha=255), never translucent!
+                let translucent = !is_desktop && (ex & (WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP)) != 0;
                 let opaque_app = !is_desktop && !translucent;
-                let opaque_cover = opaque_app && rect.covers(host_rect);
+                let opaque_cover = !translucent && rect.covers(host_rect);
                 Some((
                     Layer {
                         hwnd: cur,
@@ -595,6 +627,29 @@ impl DesktopCapture {
                 }
             }
             cur = next;
+        }
+
+        // If no opaque layer fully covered `host_rect` (e.g., partial app windows or >5 layers above
+        // the desktop), guarantee `Progman` (desktop wallpaper + icons) is anchored as the bottom base!
+        let covered = top_down
+            .iter()
+            .any(|l| !l.translucent && l.rect.covers(host_rect));
+        if !covered {
+            let prog_cls: [u16; 8] = [b'P' as u16, b'r' as u16, b'o' as u16, b'g' as u16, b'm' as u16, b'a' as u16, b'n' as u16, 0];
+            let prog = unsafe { FindWindowW(prog_cls.as_ptr(), std::ptr::null()) };
+            if prog != 0
+                && prog != self.host_hwnd
+                && !top_down.iter().any(|l| l.hwnd == prog)
+                && let Some(rect) = extended_bounds(prog)
+                && rect.intersects(host_rect)
+            {
+                top_down.push(Layer {
+                    hwnd: prog,
+                    rect,
+                    opaque_app: false,
+                    translucent: false,
+                });
+            }
         }
 
         top_down.reverse(); // bottom-to-top painter's order
@@ -668,6 +723,21 @@ impl DesktopCapture {
                 }
             }
             cur = next;
+        }
+        // Also pre-warm `Progman` (desktop wallpaper) during drags if room remains so dragging off
+        // any app window straight onto the desktop wallpaper has zero first-frame black flash!
+        if self.slots.len() < MAX_CACHED_SLOTS {
+            let prog_cls: [u16; 8] = [b'P' as u16, b'r' as u16, b'o' as u16, b'g' as u16, b'm' as u16, b'a' as u16, b'n' as u16, 0];
+            let prog = unsafe { FindWindowW(prog_cls.as_ptr(), std::ptr::null()) };
+            if prog != 0
+                && !self.slots.iter().any(|s| s.hwnd == prog)
+                && !self.is_recently_failed(prog, now)
+                && let Ok(mut slot) = WindowSlot::open(prog, &self.rt_dev)
+            {
+                slot.last_used = now;
+                let _ = slot.drain_latest(&self.dev, ctx);
+                self.slots.push(slot);
+            }
         }
         self.last_layer_scan = now - Duration::from_secs(1);
     }
@@ -767,13 +837,15 @@ impl DesktopCapture {
         }
 
         // Ultra-fast 0.01ms zero-shader CopySubresourceRegion path for the 90% common case:
-        // single 1:1 native-DPI opaque window fully covering Quota Watch!
+        // single 1:1 native-DPI opaque window (or desktop wallpaper) fully covering Quota Watch!
         if layers.len() == 1
             && !layers[0].translucent
             && layers[0].rect.covers(host_rect)
             && host_rect.width() as u32 == self.crop_size.0
             && host_rect.height() as u32 == self.crop_size.1
             && let Some(slot) = self.slots.iter().find(|s| s.hwnd == layers[0].hwnd && s.has_frame)
+            && slot.cached_size.0 == layers[0].rect.width() as u32
+            && slot.cached_size.1 == layers[0].rect.height() as u32
             && let Some(src_tex) = slot.cached_tex.as_ref()
         {
             let sx = (host_rect.left - layers[0].rect.left).max(0) as u32;
@@ -853,17 +925,17 @@ impl DesktopCapture {
                     }
                     blend_on = layer.translucent;
                 }
-                let sw = slot.cached_size.0 as f32;
-                let sh = slot.cached_size.1 as f32;
+                let lw = layer.rect.width().max(1) as f32;
+                let lh = layer.rect.height().max(1) as f32;
                 let quad = [
                     (il - host_rect.left) as f32 / host_w,
                     (it - host_rect.top) as f32 / host_h,
                     (ir - host_rect.left) as f32 / host_w,
                     (ib - host_rect.top) as f32 / host_h,
-                    (il - layer.rect.left) as f32 / sw,
-                    (it - layer.rect.top) as f32 / sh,
-                    (ir - layer.rect.left) as f32 / sw,
-                    (ib - layer.rect.top) as f32 / sh,
+                    (il - layer.rect.left) as f32 / lw,
+                    (it - layer.rect.top) as f32 / lh,
+                    (ir - layer.rect.left) as f32 / lw,
+                    (ib - layer.rect.top) as f32 / lh,
                 ];
                 unsafe {
                     ctx.UpdateSubresource(cb, 0, None, quad.as_ptr().cast(), 0, 0);

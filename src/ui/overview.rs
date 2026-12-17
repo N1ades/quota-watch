@@ -3,8 +3,9 @@
 //! loupe, and compact All Quota Pools summary.
 
 use super::{
-    Paint, UiAction, UiState, anim_key, anim_step, anim_step_from, draw_btn, draw_card,
-    draw_segment, group_index, group_tabs, mode_index, range_index,
+    Paint, UiAction, UiState, anim_key, anim_peek, anim_step, anim_step_from, draw_btn, draw_card,
+    draw_segment, group_index, group_tabs, mode_index, range_index, spring_peek, spring_step,
+    spring_step_snap,
 };
 use crate::antigravity::BucketId;
 use crate::canvas::{Canvas, Font, GlassCorner, GlassKind, Rect};
@@ -16,6 +17,18 @@ use crate::time_util;
 use crate::tracker::{DashboardSnapshot, ForecastVerdict};
 
 const PLOT_RECT: Rect = Rect::new(270.0, 362.0, 848.0, 140.0);
+
+/// Returns `(elapsed_frac, elapsed_secs)` within the active 5h or 7d cycle when `reset_ts` is known.
+pub fn cycle_elapsed(bucket_id: BucketId, reset_ts: Option<i64>, now_utc: i64) -> Option<(f32, i64)> {
+    let reset = reset_ts?;
+    let window = bucket_id.window_secs();
+    if window <= 0 {
+        return None;
+    }
+    let rem = (reset - now_utc).clamp(0, window);
+    let elapsed = (window - rem).clamp(0, window);
+    Some(((elapsed as f64 / window as f64) as f32, elapsed))
+}
 
 pub fn draw_underlay(
     cv: &mut Canvas,
@@ -318,31 +331,126 @@ fn draw_gauge_card(
         }
     }
 
-    // Weekly D1..D7 day ruler ticks beneath bar
-    if bucket_id.is_weekly() {
-        for d in 1..=7 {
-            let tx = bar.x + (d as f32 / 7.0) * bar.w;
-            if d < 7 {
-                cv.fill_ink(Rect::new(tx, bar.y + bar.h + 2.0, 1.0, 4.0), p.muted, 130);
-            }
-            let lbl = format!("D{d}");
-            cv.text(
-                Font::Regular,
-                10.0,
-                bar.x + ((d as f32 - 0.5) / 7.0) * bar.w - 6.0,
-                bar.y + bar.h + 5.0,
-                p.muted,
-                &lbl,
+    // Symmetrical cycle ruler beneath both bars (H1..H5 for 5-hour window, D1..D7 for weekly window)
+    let now_cycle = cycle_elapsed(bucket_id, b.reset_ts, now_utc);
+    let now_vis_key = anim_key(0x0902, bar);
+    let prev_now_vis = anim_peek(now_vis_key).unwrap_or(if now_cycle.is_some() { 1.0 } else { 0.0 });
+    let now_vis = anim_step(
+        now_vis_key,
+        if now_cycle.is_some() { 1.0 } else { 0.0 },
+        22.0,
+    );
+    let now_pos_key = anim_key(0x0901, bar);
+    let now_target = now_cycle
+        .map(|(f, _)| f)
+        .or_else(|| spring_peek(now_pos_key))
+        .unwrap_or(0.0);
+    let (now_f, now_vel) = spring_step_snap(
+        now_pos_key,
+        now_target,
+        300.0,
+        24.5,
+        now_cycle.is_some() && prev_now_vis <= 0.02,
+    );
+    let now_frac_clamped = now_f.clamp(0.0, 1.0);
+
+    let (slots, prefix) = if bucket_id.is_weekly() {
+        (7usize, "D")
+    } else {
+        (5usize, "H")
+    };
+    let active_slot = now_cycle
+        .map(|_| ((now_frac_clamped * slots as f32).floor() as usize).min(slots - 1));
+    for s in 1..=slots {
+        let tx = bar.x + (s as f32 / slots as f32) * bar.w;
+        if s < slots {
+            cv.fill_ink(Rect::new(tx, bar.y + bar.h + 2.0, 1.0, 4.0), p.muted, 130);
+        }
+        let lbl = format!("{prefix}{s}");
+        let is_cur = active_slot == Some(s - 1);
+        cv.text(
+            if is_cur { Font::Semibold } else { Font::Regular },
+            10.0,
+            bar.x + ((s as f32 - 0.5) / slots as f32) * bar.w - 6.0,
+            bar.y + bar.h + 5.0,
+            if is_cur { p.fg } else { p.muted },
+            &lbl,
+        );
+    }
+
+    // Current-moment ("Now") Liquid Glass pace marker straddling the quota bar
+    if now_vis > 0.02 {
+        let nx = (bar.x + now_frac_clamped * bar.w).clamp(bar.x + 2.0, bar.x + bar.w - 2.0);
+        let hov_now = bar.inflate(5.0).contains(inp.mx, inp.my) && (inp.mx - nx).abs() <= 9.0;
+        let nht = anim_step(
+            anim_key(0x0903, bar),
+            if hov_now { 1.0 } else { 0.0 },
+            24.0,
+        );
+        let motion = (now_vel.abs() / 4.0).clamp(0.0, 1.0);
+
+        if !p.solid && (nht > 0.05 || motion > 0.08) {
+            let halo = Rect::new(nx - 6.0, bar.y - 4.0, 12.0, bar.h + 8.0);
+            cv.push_glass(
+                halo,
+                6.0,
+                GlassCorner::Capsule,
+                GlassKind::ActiveBlob,
+                3,
+                p.accent,
+                0.28 * nht.max(motion) * now_vis,
+                1.0,
+                0.0,
+                1.0,
+                1.2,
             );
+        }
+
+        // High-contrast casing so the current-time pill pops cleanly over both dark tracks & bright fills
+        let cw = 5.6 + 1.2 * nht;
+        let ch = bar.h + 6.0 + 1.4 * nht;
+        cv.rounded_ink(
+            Rect::new(nx - cw * 0.5, bar.y - (ch - bar.h) * 0.5, cw, ch),
+            cw * 0.5,
+            if p.dark { 0x09_0b10 } else { 0xff_ffff },
+            (210.0 * now_vis) as u8,
+        );
+        let pw = 3.0 + 0.9 * nht;
+        let ph = bar.h + 4.0 + 1.0 * nht;
+        let base_needle = if p.dark { 0xff_ffff } else { 0x16_1820 };
+        let needle_col = theme::blend(base_needle, p.accent, 0.35 * nht);
+        cv.rounded_ink(
+            Rect::new(nx - pw * 0.5, bar.y - (ph - bar.h) * 0.5, pw, ph),
+            pw * 0.5,
+            needle_col,
+            (250.0 * now_vis) as u8,
+        );
+
+        if hov_now && let Some((frac, elapsed)) = now_cycle {
+            let elapsed_s = if elapsed < 60 {
+                "0m".to_owned()
+            } else {
+                time_util::format_countdown(now_utc + elapsed, now_utc)
+            };
+            let total_lbl = if bucket_id.is_weekly() { "7d" } else { "5h" };
+            let used_pct = b.total_used();
+            let elapsed_pct = f64::from(frac) * 100.0;
+            let delta = used_pct - elapsed_pct;
+            let pace_txt = if delta <= -3.0 {
+                format!("{:.0}% under pace", -delta)
+            } else if delta >= 3.0 {
+                format!("+{:.0}% over pace", delta)
+            } else {
+                "on pace".to_owned()
+            };
+            hover_tip = Some(format!(
+                "Now · {elapsed_s} / {total_lbl} ({elapsed_pct:.0}%) · {used_pct:.1}% used ({pace_txt})"
+            ));
         }
     }
 
-    // Member breakdown line
-    let row_y = if bucket_id.is_weekly() {
-        r.y + 116.0
-    } else {
-        r.y + 106.0
-    };
+    // Member breakdown line (aligned identically across both 5h & Weekly cards)
+    let row_y = r.y + 116.0;
     if let Some(tip) = hover_tip {
         cv.text_clip(
             Font::Semibold,
@@ -625,61 +733,157 @@ fn draw_pools_strip(
     inp: InputState,
     now_utc: i64,
 ) {
-    let pad = 18.0;
-    let cw = (r.w - pad * 2.0 - 24.0) / 4.0;
-    let cy = r.y + 14.0;
-    let ch = r.h - 28.0;
+    let pad = 16.0;
+    let gap = 8.0;
+    let cw = (r.w - pad * 2.0 - gap * 3.0) / 4.0;
+    let cy = r.y + 12.0;
+    let ch = r.h - 24.0;
+    let pair_w = cw * 2.0 + gap;
+    let pair_rects = [
+        Rect::new(r.x + pad, cy, pair_w, ch),
+        Rect::new(r.x + pad + 2.0 * (cw + gap), cy, pair_w, ch),
+    ];
+
+    // Detect clicks on either pair FIRST so the unified Liquid Glass capsule starts gliding on frame 0!
     for (i, bucket_id) in BucketId::ALL.into_iter().enumerate() {
-        let cell = Rect::new(r.x + pad + i as f32 * (cw + 8.0), cy, cw, ch);
+        let cell = Rect::new(r.x + pad + i as f32 * (cw + gap), cy, cw, ch);
         cv.register(cell);
+        if cell.contains(inp.mx, inp.my) && inp.clicked {
+            ui.settings.group = if bucket_id.is_gemini() {
+                ModelGroup::Gemini
+            } else {
+                ModelGroup::ThirdParty
+            };
+        }
+    }
+
+    let active_pair = usize::from(ui.settings.group == ModelGroup::ThirdParty);
+    let inactive_pair = 1 - active_pair;
+    let hov_active = pair_rects[active_pair].contains(inp.mx, inp.my);
+    let hov_inactive = pair_rects[inactive_pair].contains(inp.mx, inp.my);
+
+    // Subtle unified hover cue on the inactive 2-pool pair so both pools clearly act as one group.
+    let inact_ht = anim_step(
+        anim_key(0x0a50_0002, r),
+        if hov_inactive { 1.0 } else { 0.0 },
+        20.0,
+    );
+    let inact_pt = anim_step(
+        anim_key(0x0a50_0003, r),
+        if hov_inactive && inp.down { 1.0 } else { 0.0 },
+        32.0,
+    );
+    if inact_ht > 0.01 {
+        let ir = pair_rects[inactive_pair].inflate(-1.1 * inact_pt + 0.35 * inact_ht * (1.0 - inact_pt));
+        let h_tint = theme::blend(p.raised, p.fg, 0.07 * inact_ht);
+        if p.solid {
+            cv.rounded(ir, 12.0, h_tint, (210.0 * inact_ht) as u8);
+            cv.ring_alpha(ir, 12.0, 1.0, p.edge, (130.0 * inact_ht) as u8);
+        } else {
+            cv.push_glass(
+                ir,
+                12.0,
+                GlassCorner::Squircle,
+                GlassKind::Button,
+                2,
+                h_tint,
+                0.32 * inact_ht,
+                inact_ht,
+                inact_pt,
+                0.0,
+                0.82 + 0.14 * inact_pt,
+            );
+        }
+    }
+
+    // ONE unified Liquid Glass 2026 capsule spanning both 5h + Weekly pools, gliding smoothly
+    // left <-> right with underdamped spring rebound & velocity-driven crystal refraction!
+    let (group_f, vel) = spring_step(
+        anim_key(0x0a50_0001, r),
+        active_pair as f32,
+        285.0,
+        23.5,
+    );
+    let act_ht = anim_step(
+        anim_key(0x0a50_0004, r),
+        if hov_active { 1.0 } else { 0.0 },
+        20.0,
+    );
+    let act_pt = anim_step(
+        anim_key(0x0a50_0005, r),
+        if hov_active && inp.down { 1.0 } else { 0.0 },
+        32.0,
+    );
+    let speed = vel.abs();
+    let motion = (speed / 8.0).clamp(0.0, 1.0);
+    let stretch_x = (speed * 2.8).min(26.0);
+    let swell_y = motion * 3.0;
+    let travel = pair_rects[1].x - pair_rects[0].x;
+    let raw_x = pair_rects[0].x + group_f * travel - stretch_x * 0.5;
+    let raw_w = pair_w + stretch_x;
+    let min_x = r.x + pad - 3.0;
+    let max_r = r.x + r.w - pad + 3.0;
+    let x0 = raw_x.clamp(min_x, (max_r - 40.0).max(min_x));
+    let x1 = (raw_x + raw_w).clamp(x0 + 40.0, max_r);
+    let unified = Rect::new(x0, cy - swell_y * 0.5, x1 - x0, ch + swell_y)
+        .inflate(-1.1 * act_pt + 0.35 * act_ht * (1.0 - act_pt));
+    let active_tint = theme::blend(p.raised, p.accent, if p.dark { 0.22 } else { 0.13 });
+    if p.solid {
+        cv.rounded(unified, 12.0, active_tint, 255);
+        cv.ring_alpha(unified, 12.0, 1.25, p.accent, 195);
+    } else {
+        cv.rounded(unified, 12.0, active_tint, 255);
+        cv.push_glass(
+            unified,
+            12.0,
+            GlassCorner::Squircle,
+            GlassKind::ActiveBlob,
+            2,
+            active_tint,
+            0.54 - 0.18 * motion,
+            (0.28 + 0.60 * act_ht).max(0.95 * motion),
+            act_pt,
+            1.0,
+            0.94 + 0.52 * motion + 0.16 * act_pt,
+        );
+    }
+    // Subtle internal glass hairline separating 5h & Weekly inside the unified liquid capsule
+    let div_a = ((if p.dark { 58.0 } else { 44.0 }) * (1.0 - 0.55 * motion)).max(12.0) as u8;
+    cv.fill_ink(
+        Rect::new(unified.x + unified.w * 0.5, unified.y + 12.0, 1.0, (unified.h - 24.0).max(8.0)),
+        p.fg,
+        div_a,
+    );
+    // Subtle gliding accent jewel bar centered on the bottom inner rim of the unified capsule
+    cv.rounded_ink(
+        Rect::new(
+            unified.x + unified.w * 0.42,
+            unified.y + unified.h - 3.0,
+            unified.w * 0.16,
+            1.8,
+        ),
+        0.9,
+        theme::legible(p.accent, &[active_tint]),
+        230,
+    );
+
+    // Draw crisp pool typography on top of the gliding Liquid Glass capsule
+    for (i, bucket_id) in BucketId::ALL.into_iter().enumerate() {
+        let cell = Rect::new(r.x + pad + i as f32 * (cw + gap), cy, cw, ch);
         let b = snap.bucket(bucket_id);
         let fc = b.forecast(now_utc);
-        let selected = (bucket_id.is_gemini() && ui.settings.group == ModelGroup::Gemini)
-            || (!bucket_id.is_gemini() && ui.settings.group == ModelGroup::ThirdParty);
-        let hov = cell.contains(inp.mx, inp.my);
-        let ht = anim_step(anim_key(0x0a01 + i as u64, cell), if hov { 1.0 } else { 0.0 }, 22.0);
-        let pt = anim_step(
-            anim_key(0x0a11 + i as u64, cell),
-            if hov && inp.down { 1.0 } else { 0.0 },
-            34.0,
-        );
-        let st = anim_step(anim_key(0x0a21 + i as u64, cell), if selected { 1.0 } else { 0.0 }, 20.0);
-        let draw_cell = cell.inflate(-1.1 * pt + 0.35 * ht * (1.0 - pt));
-        if st > 0.02 || ht > 0.02 {
-            let tint = theme::blend(p.raised, p.accent, 0.16 * st + 0.06 * ht);
-            cv.rounded(draw_cell, 11.0, tint, 255);
-            if p.solid {
-                if selected || ht > 0.05 {
-                    cv.ring_alpha(
-                        draw_cell,
-                        11.0,
-                        1.0,
-                        if selected { p.accent } else { p.edge },
-                        (140.0 * st.max(ht * 0.8)) as u8,
-                    );
-                }
-            } else {
-                cv.push_glass(
-                    draw_cell,
-                    11.0,
-                    GlassCorner::Squircle,
-                    if st > 0.5 { GlassKind::ActiveBlob } else { GlassKind::Button },
-                    2,
-                    tint,
-                    (0.52 * st).max(0.36 * ht),
-                    ht,
-                    pt,
-                    st,
-                    0.85 + 0.14 * pt,
-                );
-            }
-        }
+        let prox = if i < 2 {
+            (1.0 - group_f).clamp(0.0, 1.0)
+        } else {
+            group_f.clamp(0.0, 1.0)
+        };
+        let title_col = theme::blend(p.muted, p.fg, prox);
         cv.text(
             Font::Semibold,
             12.0,
             cell.x + 12.0,
             cell.y + 10.0,
-            if selected { p.fg } else { p.muted },
+            title_col,
             bucket_id.table_label(),
         );
         let fit_col = match fc.verdict {
@@ -698,10 +902,7 @@ fn draw_pools_strip(
         );
         let val = format!("{:.1}%", b.remaining_pct);
         cv.text(Font::Bold, 20.0, cell.x + 12.0, cell.y + 30.0, p.fg, &val);
-        let sub = format!(
-            "You {:.1}% · Fam {:.1}%",
-            b.you_pct, b.family_pct
-        );
+        let sub = format!("You {:.1}% · Fam {:.1}%", b.you_pct, b.family_pct);
         cv.text_clip(
             Font::Regular,
             11.5,
@@ -710,12 +911,5 @@ fn draw_pools_strip(
             &sub,
             false,
         );
-        if hov && inp.clicked {
-            ui.settings.group = if bucket_id.is_gemini() {
-                ModelGroup::Gemini
-            } else {
-                ModelGroup::ThirdParty
-            };
-        }
     }
 }

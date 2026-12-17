@@ -144,12 +144,13 @@ pub fn run(
     loop {
         let now = Instant::now();
         let now_utc = time_util::now_utc();
-        let (wpx, hpx) = surface.size();
-        let scale = (wpx as f32 / LOGICAL_W).clamp(0.5, 4.0);
-
-        let Some((mut inp, keys, chars)) = surface.poll(scale, ui.active_edit.is_some()) else {
+        let Some((mut inp, keys, chars)) = surface.poll(ui.active_edit.is_some()) else {
             break;
         };
+        // Read window size & DPI scale AFTER `poll()` so cross-monitor `WM_DPICHANGED` drops
+        // render immediately at the destination monitor's exact DPI with zero 1-frame zoom jump!
+        let (wpx, hpx) = surface.size();
+        let scale = (wpx as f32 / LOGICAL_W).clamp(0.5, 4.0);
 
         let focused = surface.focused();
         if focused != was_focused {
@@ -450,9 +451,9 @@ pub fn run(
             settings_save_due = None;
         }
 
-        // Sleep efficiently at ~0.1% idle CPU while keeping live desktop refraction & caret blink responsive
+        // Sleep efficiently at ~0.1% idle CPU while keeping spring animations silky (~120–144 FPS)
         let wait = if surface.dirty || ui.wants_animation() || surface.is_dragging() {
-            Duration::from_millis(8)
+            Duration::from_millis(6)
         } else if surface.minimized() {
             Duration::from_millis(250)
         } else if want_live_refract {
