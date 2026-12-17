@@ -308,8 +308,6 @@ pub fn apply_cli(args: &[String]) -> R<()> {
     let result = apply_inner(args);
     if let Err(e) = &result
         && let Ok(exe) = std::env::current_exe()
-            .map_err(err)
-            .and_then(|p| policy::private_path(&p))
         && exe.file_name().and_then(|n| n.to_str()) == Some(HELPER)
         && let (Some(stage), Some(ver)) = (exe.parent(), args.get(3))
         && valid_stage(stage, ver)

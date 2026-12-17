@@ -24,6 +24,12 @@ const DRIVE_FIXED: u32 = 3;
 const INHERIT_ONLY_ACE: u8 = 0x08;
 const WIN_LOCAL_SYSTEM_SID: u32 = 22;
 const WIN_BUILTIN_ADMINS_SID: u32 = 26;
+const ERROR_NONE_MAPPED: u32 = 1332;
+
+#[repr(C)]
+struct SidIdentifierAuthority {
+    value: [u8; 6],
+}
 
 #[repr(C)]
 struct TokenElevation {
@@ -70,6 +76,7 @@ unsafe extern "system" {
     fn CloseHandle(h: Handle) -> i32;
     fn LocalFree(mem: *mut c_void) -> *mut c_void;
     fn GetDriveTypeW(root: *const u16) -> u32;
+    fn GetLastError() -> u32;
 }
 
 #[link(name = "advapi32")]
@@ -96,6 +103,18 @@ unsafe extern "system" {
     fn EqualSid(sid1: Psid, sid2: Psid) -> i32;
     fn IsWellKnownSid(sid: Psid, well_known: u32) -> i32;
     fn GetAce(acl: *const Acl, index: u32, ace: *mut *mut c_void) -> i32;
+    fn GetSidIdentifierAuthority(sid: Psid) -> *const SidIdentifierAuthority;
+    fn GetSidSubAuthorityCount(sid: Psid) -> *const u8;
+    fn GetSidSubAuthority(sid: Psid, sub_authority: u32) -> *const u32;
+    fn LookupAccountSidW(
+        system_name: *const u16,
+        sid: Psid,
+        name: *mut u16,
+        cch_name: *mut u32,
+        domain_name: *mut u16,
+        cch_domain_name: *mut u32,
+        use_type: *mut u32,
+    ) -> i32;
 }
 
 #[link(name = "userenv")]
@@ -172,6 +191,73 @@ fn user_profile(token: &Token) -> R<PathBuf> {
         .map_err(err)
 }
 
+/// Returns `true` for specific Windows 11 AppContainer package/capability SIDs
+/// (`S-1-15-2-<specific>` / `S-1-15-3-<specific>`), while strictly rejecting the broad
+/// wildcards `S-1-15-2-1` (ALL APPLICATION PACKAGES) and `S-1-15-2-2` (ALL RESTRICTED).
+unsafe fn is_specific_app_package_sid(sid: Psid) -> bool {
+    let auth = unsafe { GetSidIdentifierAuthority(sid) };
+    let cnt_ptr = unsafe { GetSidSubAuthorityCount(sid) };
+    if auth.is_null() || cnt_ptr.is_null() {
+        return false;
+    }
+    let val = unsafe { (*auth).value };
+    if val != [0, 0, 0, 0, 0, 15] {
+        return false;
+    }
+    let cnt = unsafe { *cnt_ptr };
+    if cnt < 2 {
+        return false;
+    }
+    let sub0 = unsafe { *GetSidSubAuthority(sid, 0) };
+    if sub0 == 3 {
+        // S-1-15-3-...: specific capability SID (used by Windows 11 MSIX/Store/AppContainer)
+        return cnt >= 2;
+    }
+    if sub0 == 2 {
+        // S-1-15-2-...: reject S-1-15-2-1 (ALL APPLICATION PACKAGES) & S-1-15-2-2 (ALL RESTRICTED)
+        if cnt == 2 {
+            let sub1 = unsafe { *GetSidSubAuthority(sid, 1) };
+            return sub1 != 1 && sub1 != 2;
+        }
+        return cnt >= 3;
+    }
+    false
+}
+
+/// Returns `true` for orphaned/deleted `S-1-5-21-*` account SIDs that map to no existing
+/// Windows user or group (`LookupAccountSidW` -> `ERROR_NONE_MAPPED`), which cannot grant
+/// access to any live principal on the machine.
+unsafe fn is_orphaned_account_sid(sid: Psid) -> bool {
+    let auth = unsafe { GetSidIdentifierAuthority(sid) };
+    let cnt_ptr = unsafe { GetSidSubAuthorityCount(sid) };
+    if auth.is_null() || cnt_ptr.is_null() {
+        return false;
+    }
+    let val = unsafe { (*auth).value };
+    let cnt = unsafe { *cnt_ptr };
+    if val != [0, 0, 0, 0, 0, 5] || cnt < 5 {
+        return false;
+    }
+    if unsafe { *GetSidSubAuthority(sid, 0) } != 21 {
+        return false;
+    }
+    let mut name_len = 0u32;
+    let mut dom_len = 0u32;
+    let mut use_type = 0u32;
+    let ok = unsafe {
+        LookupAccountSidW(
+            std::ptr::null(),
+            sid,
+            null_mut(),
+            &raw mut name_len,
+            null_mut(),
+            &raw mut dom_len,
+            &raw mut use_type,
+        )
+    };
+    ok == 0 && unsafe { GetLastError() } == ERROR_NONE_MAPPED
+}
+
 fn private_acl(p: &Path, user: Psid) -> R<()> {
     let mut owner: Psid = null_mut();
     let mut dacl: *mut Acl = null_mut();
@@ -193,14 +279,17 @@ fn private_acl(p: &Path, user: Psid) -> R<()> {
         return Err("Cannot verify installation permissions".into());
     }
     let _descriptor = Descriptor(raw);
-    let trusted = |sid: Psid| unsafe {
+    let trusted_owner = |sid: Psid| unsafe {
         !sid.is_null()
             && IsValidSid(sid) != 0
             && (EqualSid(sid, user) != 0
                 || IsWellKnownSid(sid, WIN_LOCAL_SYSTEM_SID) != 0
                 || IsWellKnownSid(sid, WIN_BUILTIN_ADMINS_SID) != 0)
     };
-    if !trusted(owner) || dacl.is_null() {
+    let trusted_writer = |sid: Psid| unsafe {
+        trusted_owner(sid) || is_specific_app_package_sid(sid) || is_orphaned_account_sid(sid)
+    };
+    if !trusted_owner(owner) || dacl.is_null() {
         return Err("Install folder is not privately owned".into());
     }
     const WRITES: u32 =
@@ -222,7 +311,7 @@ fn private_acl(p: &Path, user: Psid) -> R<()> {
                 }
                 let a = unsafe { &*ace.cast::<AccessAllowedAce>() };
                 let sid = (&raw const a.sid_start).cast_mut().cast();
-                if a.mask & WRITES != 0 && !trusted(sid) {
+                if a.mask & WRITES != 0 && !trusted_writer(sid) {
                     return Err("Shared writable installation folders cannot be updated".into());
                 }
             }
@@ -308,5 +397,43 @@ mod tests {
         assert!(!identity(&make("quota-watch", "private", VERSION)));
         assert!(!identity(&make("other", "public", VERSION)));
         assert!(!identity(&make("quota-watch", "public", "999.0.0")));
+    }
+
+    #[test]
+    fn app_package_and_local_profile_acl_policy_works_on_windows_11() {
+        // Construct binary SIDs: S-1-15-2-1 (ALL APPLICATION PACKAGES -> MUST reject),
+        // S-1-15-3-1024-42 (specific Windows 11 capability SID -> MUST allow),
+        // S-1-1-0 (Everyone -> MUST reject).
+        let make_sid = |auth_last: u8, subs: &[u32]| -> Vec<u8> {
+            let mut b = vec![1u8, subs.len() as u8, 0, 0, 0, 0, 0, auth_last];
+            for &s in subs {
+                b.extend_from_slice(&s.to_le_bytes());
+            }
+            b
+        };
+        let mut all_app_pkg = make_sid(15, &[2, 1]);
+        let mut all_restricted = make_sid(15, &[2, 2]);
+        let mut specific_cap = make_sid(15, &[3, 1024, 42]);
+        let mut specific_pkg = make_sid(15, &[2, 111, 222, 333]);
+        let mut everyone = make_sid(1, &[0]);
+
+        unsafe {
+            assert!(!is_specific_app_package_sid(all_app_pkg.as_mut_ptr().cast()));
+            assert!(!is_specific_app_package_sid(all_restricted.as_mut_ptr().cast()));
+            assert!(is_specific_app_package_sid(specific_cap.as_mut_ptr().cast()));
+            assert!(is_specific_app_package_sid(specific_pkg.as_mut_ptr().cast()));
+            assert!(!is_specific_app_package_sid(everyone.as_mut_ptr().cast()));
+            assert!(!is_orphaned_account_sid(everyone.as_mut_ptr().cast()));
+        }
+
+        // In a non-elevated Windows session, a folder inside %LOCALAPPDATA% must pass private_path.
+        if token().is_ok()
+            && let Some(local) = std::env::var_os("LOCALAPPDATA")
+        {
+            let dir = PathBuf::from(local).join("Quota Watch");
+            if dir.is_dir() {
+                private_path(&dir).expect("private_path should accept %LOCALAPPDATA%\\Quota Watch");
+            }
+        }
     }
 }
