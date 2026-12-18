@@ -95,6 +95,17 @@ pub struct GlassElement {
 const TILE_SHIFT: usize = 6; // 64x64 physical pixel tiles
 pub const TILE_SIZE: usize = 1 << TILE_SHIFT;
 
+#[inline(always)]
+pub(crate) fn valid_tile_row_mask(tile_cols: usize) -> u64 {
+    if tile_cols >= 64 {
+        !0u64
+    } else if tile_cols == 0 {
+        0
+    } else {
+        (1u64 << tile_cols) - 1
+    }
+}
+
 #[derive(Clone, Copy)]
 struct CachedGlyph {
     advance: f32,
@@ -295,6 +306,8 @@ fn em<F: ab_glyph::Font>(face: &F, px: f32) -> f32 {
 pub struct Canvas {
     w: u32,
     h: u32,
+    buf_w: u32,
+    buf_h: u32,
     scale: f32,
     pub origin_x: f32,
     pub origin_y: f32,
@@ -363,6 +376,8 @@ impl Canvas {
         Ok(Self {
             w: 1,
             h: 1,
+            buf_w: 1,
+            buf_h: 1,
             scale: 1.0,
             origin_x: 0.0,
             origin_y: 0.0,
@@ -419,20 +434,25 @@ impl Canvas {
         if x0 >= x1 || y0 >= y1 {
             return;
         }
-        if self.tile_cols > 64 {
+        if self.tile_cols > 64 || self.tile_cols == 0 || self.tile_rows == 0 {
             self.ink_all_dirty = true;
             return;
         }
-        let tx0 = x0 >> TILE_SHIFT;
-        let tx1 = (x1 - 1) >> TILE_SHIFT;
-        let ty0 = y0 >> TILE_SHIFT;
-        let ty1 = ((y1 - 1) >> TILE_SHIFT).min(self.tile_rows.saturating_sub(1));
+        let max_tx = self.tile_cols - 1;
+        let max_ty = self.tile_rows - 1;
+        let tx0 = (x0 >> TILE_SHIFT).min(max_tx);
+        let tx1 = ((x1 - 1) >> TILE_SHIFT).min(max_tx);
+        let ty0 = (y0 >> TILE_SHIFT).min(max_ty);
+        let ty1 = ((y1 - 1) >> TILE_SHIFT).min(max_ty);
+        if tx0 > tx1 || ty0 > ty1 {
+            return;
+        }
         let count = tx1 - tx0 + 1;
-        let mask = if count >= 64 {
+        let mask = (if count >= 64 {
             !0u64
         } else {
             ((1u64 << count) - 1) << tx0
-        };
+        }) & valid_tile_row_mask(self.tile_cols);
         for slot in &mut self.ink_tiles[ty0..=ty1] {
             *slot |= mask;
         }
@@ -464,13 +484,21 @@ impl Canvas {
         }
     }
 
-    fn clear_tiled_plane(buf: &mut [u32], w: usize, h: usize, tiles: &[u64], all_dirty: bool) {
-        if all_dirty {
+    fn clear_tiled_plane(
+        buf: &mut [u32],
+        w: usize,
+        h: usize,
+        tile_cols: usize,
+        tiles: &[u64],
+        all_dirty: bool,
+    ) {
+        if all_dirty || tile_cols > 64 {
             buf.fill(0);
             return;
         }
+        let valid_mask = valid_tile_row_mask(tile_cols);
         for (ty, &row_bits) in tiles.iter().enumerate() {
-            let mut bits = row_bits;
+            let mut bits = row_bits & valid_mask;
             if bits == 0 {
                 continue;
             }
@@ -532,9 +560,11 @@ impl Canvas {
     ) {
         let w = w.max(1);
         let h = h.max(1);
-        let resized = self.w != w || self.h != h;
+        let resized = self.buf_w != w || self.buf_h != h;
         self.w = w;
         self.h = h;
+        self.buf_w = w;
+        self.buf_h = h;
         let sc = scale.clamp(0.5, 4.0);
         if (sc - self.scale).abs() > 0.005 {
             self.scale = sc;
@@ -577,6 +607,7 @@ impl Canvas {
                 &mut self.surfaces,
                 wu,
                 hu,
+                self.tile_cols,
                 &self.surf_tiles,
                 self.surf_all_dirty,
             );
@@ -595,16 +626,18 @@ impl Canvas {
                 &mut self.pixels,
                 wu,
                 hu,
+                self.tile_cols,
                 &self.prev_ink_tiles,
                 self.ink_all_dirty,
             );
             // Reset tile command hashes ONLY on previously drawn tiles (~0.1 us)
-            if self.ink_all_dirty {
+            if self.ink_all_dirty || self.tile_cols > 64 {
                 self.ink_tile_hashes.fill(0);
             } else {
                 let tcols = self.tile_cols;
+                let valid_mask = valid_tile_row_mask(tcols);
                 for (ty, &row_bits) in self.prev_ink_tiles.iter().enumerate() {
-                    let mut bits = row_bits;
+                    let mut bits = row_bits & valid_mask;
                     while bits != 0 {
                         let tx = bits.trailing_zeros() as usize;
                         bits &= bits - 1;
@@ -625,6 +658,7 @@ impl Canvas {
                     &mut self.surfaces,
                     wu,
                     hu,
+                    self.tile_cols,
                     &self.prev_surf_tiles,
                     self.surf_all_dirty,
                 );
@@ -667,13 +701,14 @@ impl Canvas {
         std::mem::swap(&mut self.content, &mut self.pixels);
         self.pixels.fill(0);
         self.ink_tiles.fill(0);
-        self.prev_ink_tiles.fill(!0u64);
+        self.prev_ink_tiles.fill(valid_tile_row_mask(self.tile_cols));
         self.ink_all_dirty = true;
         if self.surfaces.len() == len {
             Self::clear_tiled_plane(
                 &mut self.surfaces,
                 self.w as usize,
                 self.h as usize,
+                self.tile_cols,
                 &self.surf_tiles,
                 self.surf_all_dirty,
             );
@@ -1357,9 +1392,10 @@ impl Canvas {
                 let row = y * w;
                 if tiled_skip {
                     let ty = y >> TILE_SHIFT;
-                    let mut bits = self.ink_tiles[ty];
-                    let tx0 = x0 >> TILE_SHIFT;
-                    let tx1 = (x1 - 1) >> TILE_SHIFT;
+                    let valid_mask = valid_tile_row_mask(self.tile_cols);
+                    let mut bits = self.ink_tiles[ty] & valid_mask;
+                    let tx0 = (x0 >> TILE_SHIFT).min(self.tile_cols.saturating_sub(1));
+                    let tx1 = ((x1 - 1) >> TILE_SHIFT).min(self.tile_cols.saturating_sub(1));
                     let cnt = tx1 - tx0 + 1;
                     let rmask = if cnt >= 64 { !0u64 } else { ((1u64 << cnt) - 1) << tx0 };
                     bits &= rmask;

@@ -3,7 +3,7 @@
 
 use super::desktop_capture::{DesktopCapture, ScreenRect};
 use super::host_glass::{self, HostOptics};
-use crate::canvas::{Canvas, GlassElement, MAX_GLASS_ELEMENTS, TILE_SIZE};
+use crate::canvas::{Canvas, GlassElement, MAX_GLASS_ELEMENTS, TILE_SIZE, valid_tile_row_mask};
 use std::cell::OnceCell;
 use windows::Win32::Graphics::{
     Direct3D::{
@@ -1093,14 +1093,15 @@ impl Pass {
                 && cv.ink_tile_hashes.len() == t.ink_gpu_hashes.len();
             if can_tile_diff {
                 let tcols = t.tile_cols;
+                let valid_mask = valid_tile_row_mask(tcols);
                 let mut min_tx = usize::MAX;
                 let mut min_ty = usize::MAX;
                 let mut max_tx = 0usize;
                 let mut max_ty = 0usize;
                 let mut changed = false;
                 for ty in 0..t.tile_rows {
-                    let curr_mask = cv.ink_tiles[ty];
-                    let prev_mask = t.ink_gpu_tiles[ty];
+                    let curr_mask = cv.ink_tiles[ty] & valid_mask;
+                    let prev_mask = t.ink_gpu_tiles[ty] & valid_mask;
                     let mut bits = curr_mask | prev_mask;
                     if bits == 0 {
                         continue;
@@ -1147,7 +1148,6 @@ impl Pass {
             } else {
                 // Cold frame / resize / solid mode: single contiguous full-frame UpdateSubresource
                 ctx.UpdateSubresource(&t.ink, 0, None, cv.pixels.as_ptr().cast(), w * 4, 0);
-                t.ink_gpu_initialized = true;
                 if !cv.ink_all_dirty
                     && cv.tile_cols == t.tile_cols
                     && cv.tile_rows == t.tile_rows
@@ -1155,10 +1155,17 @@ impl Pass {
                     && cv.ink_tiles.len() == t.tile_rows
                     && cv.ink_tile_hashes.len() == t.ink_gpu_hashes.len()
                 {
-                    t.ink_gpu_tiles.copy_from_slice(&cv.ink_tiles);
+                    let valid_mask = valid_tile_row_mask(t.tile_cols);
+                    for (dst, &src) in t.ink_gpu_tiles.iter_mut().zip(&cv.ink_tiles) {
+                        *dst = src & valid_mask;
+                    }
                     t.ink_gpu_hashes.copy_from_slice(&cv.ink_tile_hashes);
+                    t.ink_gpu_initialized = true;
                 } else {
-                    t.ink_gpu_tiles.fill(!0u64);
+                    // Non-tiled frame (e.g. Frame 0 before WGC ready or solid mode): force one
+                    // clean full upload + hash snapshot on the first fast tiled frame afterward.
+                    t.ink_gpu_initialized = false;
+                    t.ink_gpu_tiles.fill(0);
                     t.ink_gpu_hashes.fill(0);
                 }
             }
@@ -2121,5 +2128,100 @@ mod tests {
         ui.draw(&mut cv, &snap, InputState { now: t, ..inp }, true, now_utc);
         assert!(!ui.modal_backdrop_reused, "Opacity change must refresh modal backdrop");
         assert_ne!(cv.overlay_gen, gen_before);
+    }
+
+    #[test]
+    fn frame0_non_tiled_to_frame1_live_tiled_and_dpi_resize_never_panics() {
+        use crate::billing::BillingStore;
+        use crate::config::Settings;
+        use crate::native::{InputState, LOGICAL_H, LOGICAL_W};
+        use crate::sync::SyncConfig;
+        use crate::ui::{Overlay, Page, UiState};
+        use std::time::{Duration, Instant};
+
+        let mut dev = None;
+        let mut ctx = None;
+        if unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&raw mut dev),
+                None,
+                Some(&raw mut ctx),
+            )
+        }
+        .is_err()
+        {
+            return;
+        }
+        let dev = dev.unwrap();
+        let ctx = ctx.unwrap();
+        let now_utc = 1_796_620_000i64;
+        let snap = crate::tracker::demo_snapshot_with_team(now_utc);
+        let mut cv = Canvas::new().unwrap();
+        let mut ui = UiState::new(
+            Settings::default(),
+            SyncConfig::default(),
+            BillingStore::default(),
+            now_utc,
+            0,
+        );
+        let mut t = Instant::now();
+
+        for scale in [1.0f32, 1.5f32, 1.25f32] {
+            let w = (LOGICAL_W * scale).round() as u32;
+            let h = (LOGICAL_H * scale).round() as u32;
+            let rt_tex = create_tex(&dev, w, h, 1, D3D11_BIND_RENDER_TARGET.0 as u32).unwrap();
+            let desk_tex = create_tex(&dev, w, h, 1, D3D11_BIND_SHADER_RESOURCE.0 as u32).unwrap();
+            let mut desk_srv = None;
+            unsafe {
+                dev.CreateShaderResourceView(&desk_tex, None, Some(&raw mut desk_srv))
+                    .unwrap();
+            }
+            let mut pass = Pass::new(dev.clone(), w, h).unwrap();
+
+            // Simulate exact real Windows startup sequence:
+            // Frame 0: live_desktop=false (WGC not yet ready), painted with desktop_tex=None
+            // Frame 1..5: live_desktop=true (WGC ready), switching pages, opening/closing Appearance, solid toggle
+            let steps: [(bool, Page, Overlay, bool); 6] = [
+                (false, Page::Overview, Overlay::None, false),
+                (true, Page::Overview, Overlay::None, false),
+                (true, Page::Chats, Overlay::None, false),
+                (true, Page::Overview, Overlay::Appearance, false),
+                (true, Page::Overview, Overlay::None, true),
+                (true, Page::Overview, Overlay::None, false),
+            ];
+            for (live, page, ov, solid) in steps {
+                t += Duration::from_millis(16);
+                ui.page = page;
+                ui.lens_y = page.nav_y();
+                ui.overlay = ov;
+                ui.settings.theme.reduce_transparency = solid;
+                cv.live_desktop = live;
+                cv.set_viewport(w, h, scale);
+                let inp = InputState {
+                    mx: 500.0,
+                    my: 300.0,
+                    pressed: false,
+                    down: false,
+                    clicked: false,
+                    wheel: 0.0,
+                    ctrl: false,
+                    now: t,
+                };
+                ui.draw(&mut cv, &snap, inp, true, now_utc);
+                let dt = if live && !solid {
+                    Some((&desk_tex, desk_srv.as_ref()))
+                } else {
+                    None
+                };
+                pass.paint(&ctx, &rt_tex, w, h, &cv, &cv.glass, dt, false)
+                    .expect("paint transition");
+            }
+        }
     }
 }
