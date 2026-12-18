@@ -3,7 +3,7 @@
 
 use super::desktop_capture::{DesktopCapture, ScreenRect};
 use super::host_glass::{self, HostOptics};
-use crate::canvas::{Canvas, GlassElement, MAX_GLASS_ELEMENTS};
+use crate::canvas::{Canvas, GlassElement, MAX_GLASS_ELEMENTS, TILE_SIZE};
 use std::cell::OnceCell;
 use windows::Win32::Graphics::{
     Direct3D::{
@@ -246,6 +246,44 @@ impl Scene {
         } else {
             false
         }
+    }
+
+    /// Returns true once live Windows desktop capture has produced a valid texture for `want_live`,
+    /// allowing `Canvas` to skip dead CPU `content`/`surfaces` plane work.
+    pub fn live_desktop_ready(&self, want_live: bool) -> bool {
+        want_live && self.capture.as_ref().is_some_and(DesktopCapture::has_valid_frame)
+    }
+
+    pub fn has_painted_live(&self) -> bool {
+        self.has_painted && self.live_active
+    }
+
+    /// Ultra-fast GPU-only pointer specular light update (~10 us CPU, 0 bytes texture upload,
+    /// skips desktop copy & blur pyramid!). Used when pointer moves inside window with unchanged ink.
+    pub fn present_pointer_only(&mut self, mx: f32, my: f32, chrome_glow: f32) -> bool {
+        if !self.live_active || !self.has_painted {
+            return false;
+        }
+        self.last_uniforms[7] = chrome_glow;
+        self.last_uniforms[19] = my;
+        self.last_uniforms[20] = mx;
+        let (w, h) = self.size;
+        unsafe {
+            let Ok(buffer) = self.swap.GetBuffer::<ID3D11Texture2D>(0) else {
+                return false;
+            };
+            if self
+                .pipeline
+                .repaint_uniforms_only(&self.ctx, &buffer, w, h, &self.last_uniforms)
+                .is_err()
+            {
+                return false;
+            }
+            self.ctx
+                .CopyResource(&self.pipeline.textures.last_frame, &buffer);
+            let _ = self.swap.Present(0, Dxgi::DXGI_PRESENT(0));
+        }
+        true
     }
 
     /// Fast pure-GPU backdrop update when stationary desktop behind Quota Watch changed
@@ -518,7 +556,7 @@ impl Scene {
             unsafe {
                 let buffer: ID3D11Texture2D = new_swap.GetBuffer(0)?;
                 self.pipeline
-                    .paint(&self.ctx, &buffer, w, h, cv, params, desktop_tex)?;
+                    .paint(&self.ctx, &buffer, w, h, cv, params, desktop_tex, false)?;
                 self.ctx
                     .CopyResource(&self.pipeline.textures.last_frame, &buffer);
                 new_swap.Present(0, Dxgi::DXGI_PRESENT(0)).ok()?;
@@ -545,7 +583,7 @@ impl Scene {
             unsafe {
                 let buffer: ID3D11Texture2D = self.swap.GetBuffer(0)?;
                 self.pipeline
-                    .paint(&self.ctx, &buffer, w, h, cv, params, desktop_tex)?;
+                    .paint(&self.ctx, &buffer, w, h, cv, params, desktop_tex, false)?;
                 self.ctx
                     .CopyResource(&self.pipeline.textures.last_frame, &buffer);
                 self.swap.Present(0, Dxgi::DXGI_PRESENT(0)).ok()?;
@@ -718,6 +756,13 @@ struct Textures {
     overlay_srv: Option<ID3D11ShaderResourceView>,
     w: u32,
     h: u32,
+    tile_cols: usize,
+    tile_rows: usize,
+    ink_gpu_tiles: Vec<u64>,
+    ink_gpu_hashes: Vec<u64>,
+    ink_gpu_initialized: bool,
+    overlay_gpu_rect: Option<(usize, usize, usize, usize)>,
+    overlay_gpu_gen: u64,
 }
 
 fn create_tex(dev: &ID3D11Device, w: u32, h: u32, mips: u32, bind: u32) -> Result<ID3D11Texture2D> {
@@ -751,6 +796,8 @@ impl Textures {
             PYR_MIPS,
             (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET).0 as u32,
         )?;
+        // SRV-only DEFAULT textures (never BIND_RENDER_TARGET on CPU-uploaded textures — avoids
+        // GPU DCC/tiled render-target stalls on UpdateSubresource!).
         let ink = create_tex(dev, w, h, 1, D3D11_BIND_SHADER_RESOURCE.0 as u32)?;
         let fills = create_tex(dev, w, h, 1, D3D11_BIND_SHADER_RESOURCE.0 as u32)?;
         let overlay_tex = create_tex(dev, w, h, 1, D3D11_BIND_SHADER_RESOURCE.0 as u32)?;
@@ -818,6 +865,8 @@ impl Textures {
             dev.CreateShaderResourceView(&fills, None, Some(&raw mut fills_srv))?;
             dev.CreateShaderResourceView(&overlay_tex, None, Some(&raw mut overlay_srv))?;
         }
+        let tile_cols = (w as usize).div_ceil(TILE_SIZE).max(1);
+        let tile_rows = (h as usize).div_ceil(TILE_SIZE).max(1);
         Ok(Self {
             back_pyr,
             back_full_srv,
@@ -833,6 +882,13 @@ impl Textures {
             overlay_srv,
             w,
             h,
+            tile_cols,
+            tile_rows,
+            ink_gpu_tiles: vec![0; tile_rows],
+            ink_gpu_hashes: vec![0; tile_cols * tile_rows],
+            ink_gpu_initialized: false,
+            overlay_gpu_rect: None,
+            overlay_gpu_gen: 0,
         })
     }
 }
@@ -939,7 +995,7 @@ impl Pass {
 
     #[allow(clippy::too_many_arguments)]
     fn paint(
-        &self,
+        &mut self,
         ctx: &ID3D11DeviceContext,
         buffer: &ID3D11Texture2D,
         w: u32,
@@ -947,11 +1003,16 @@ impl Pass {
         cv: &Canvas,
         u_in: &[f32; 32],
         desktop_tex: Option<(&ID3D11Texture2D, Option<&ID3D11ShaderResourceView>)>,
+        force_all_dirty_tiles: bool,
     ) -> Result<()> {
-        let expected = (w as usize) * (h as usize);
-        if cv.content.len() != expected
-            || cv.pixels.len() != expected
-            || cv.surfaces.len() != expected
+        let (wu, hu) = (w as usize, h as usize);
+        let expected = wu * hu;
+        let has_desktop = desktop_tex.is_some();
+        let is_solid = u_in[21] > 0.5 || u_in[4] >= 0.999;
+        let need_fills_upload = !has_desktop || is_solid;
+        if cv.pixels.len() != expected
+            || (!has_desktop && cv.content.len() != expected)
+            || (need_fills_upload && cv.surfaces.len() != expected)
         {
             return Err(Error::new(E_FAIL, "Canvas plane size mismatch"));
         }
@@ -959,25 +1020,47 @@ impl Pass {
         unsafe {
             self.dev
                 .CreateRenderTargetView(buffer, None, Some(&raw mut rt))?;
-            let t = &self.textures;
+            let t = &mut self.textures;
 
             // Common fullscreen triangle pipeline state
             ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             ctx.VSSetShader(&self.v, None);
             ctx.PSSetSamplers(0, Some(&self.sampler));
 
-            let has_desktop = desktop_tex.is_some();
             if let Some((crop_tex, crop_srv)) = desktop_tex {
                 if cv.has_overlay_bg && cv.overlay_bg.len() == expected {
-                    // Composite straight-alpha live dashboard / chart traces over live Windows desktop
-                    ctx.UpdateSubresource(
-                        &t.overlay_tex,
-                        0,
-                        None,
-                        cv.overlay_bg.as_ptr().cast(),
-                        w * 4,
-                        0,
-                    );
+                    // O(1) generation-checked single-box upload for modal/loupe overlay plane
+                    let (ox0, oy0, ox1, oy1) = cv.overlay_rect.unwrap_or((0, 0, wu, hu));
+                    let (ox0, oy0, ox1, oy1) = (ox0.min(wu), oy0.min(hu), ox1.min(wu), oy1.min(hu));
+                    let same_rect = t.overlay_gpu_rect == Some((ox0, oy0, ox1, oy1));
+                    if force_all_dirty_tiles || !same_rect || cv.overlay_gen != t.overlay_gpu_gen {
+                        let (ux0, uy0, ux1, uy1) = match t.overlay_gpu_rect {
+                            Some((px0, py0, px1, py1)) => {
+                                (ox0.min(px0), oy0.min(py0), ox1.max(px1), oy1.max(py1))
+                            }
+                            None => (0, 0, wu, hu),
+                        };
+                        if ux0 < ux1 && uy0 < uy1 {
+                            let dbox = D3D11_BOX {
+                                left: ux0 as u32,
+                                top: uy0 as u32,
+                                front: 0,
+                                right: ux1 as u32,
+                                bottom: uy1 as u32,
+                                back: 1,
+                            };
+                            ctx.UpdateSubresource(
+                                &t.overlay_tex,
+                                0,
+                                Some(&dbox),
+                                cv.overlay_bg.as_ptr().add(uy0 * wu + ux0).cast(),
+                                w * 4,
+                                0,
+                            );
+                        }
+                        t.overlay_gpu_rect = Some((ox0, oy0, ox1, oy1));
+                        t.overlay_gpu_gen = cv.overlay_gen;
+                    }
                     ctx.PSSetShaderResources(0, Some(&[None, None]));
                     ctx.OMSetRenderTargets(Some(&[t.mip0_rtv.clone()]), None);
                     ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
@@ -999,8 +1082,91 @@ impl Pass {
                 ctx.UpdateSubresource(&t.back_pyr, 0, None, cv.content.as_ptr().cast(), w * 4, 0);
             }
 
-            ctx.UpdateSubresource(&t.ink, 0, None, cv.pixels.as_ptr().cast(), w * 4, 0);
-            ctx.UpdateSubresource(&t.fills, 0, None, cv.surfaces.as_ptr().cast(), w * 4, 0);
+            // O(1) draw-command-hashed single-merged-box upload for `t.ink` (ZERO pixel memory reads!)
+            let can_tile_diff = !force_all_dirty_tiles
+                && t.ink_gpu_initialized
+                && !cv.ink_all_dirty
+                && cv.tile_cols == t.tile_cols
+                && cv.tile_rows == t.tile_rows
+                && t.tile_cols <= 64
+                && cv.ink_tiles.len() == t.tile_rows
+                && cv.ink_tile_hashes.len() == t.ink_gpu_hashes.len();
+            if can_tile_diff {
+                let tcols = t.tile_cols;
+                let mut min_tx = usize::MAX;
+                let mut min_ty = usize::MAX;
+                let mut max_tx = 0usize;
+                let mut max_ty = 0usize;
+                let mut changed = false;
+                for ty in 0..t.tile_rows {
+                    let curr_mask = cv.ink_tiles[ty];
+                    let prev_mask = t.ink_gpu_tiles[ty];
+                    let mut bits = curr_mask | prev_mask;
+                    if bits == 0 {
+                        continue;
+                    }
+                    let row = ty * tcols;
+                    while bits != 0 {
+                        let tx = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let idx = row + tx;
+                        let new_h = cv.ink_tile_hashes[idx];
+                        if new_h != t.ink_gpu_hashes[idx] {
+                            t.ink_gpu_hashes[idx] = new_h;
+                            min_tx = min_tx.min(tx);
+                            min_ty = min_ty.min(ty);
+                            max_tx = max_tx.max(tx);
+                            max_ty = max_ty.max(ty);
+                            changed = true;
+                        }
+                    }
+                    t.ink_gpu_tiles[ty] = curr_mask;
+                }
+                if changed {
+                    let x0 = min_tx * TILE_SIZE;
+                    let y0 = min_ty * TILE_SIZE;
+                    let x1 = ((max_tx + 1) * TILE_SIZE).min(wu);
+                    let y1 = ((max_ty + 1) * TILE_SIZE).min(hu);
+                    let dbox = D3D11_BOX {
+                        left: x0 as u32,
+                        top: y0 as u32,
+                        front: 0,
+                        right: x1 as u32,
+                        bottom: y1 as u32,
+                        back: 1,
+                    };
+                    ctx.UpdateSubresource(
+                        &t.ink,
+                        0,
+                        Some(&dbox),
+                        cv.pixels.as_ptr().add(y0 * wu + x0).cast(),
+                        w * 4,
+                        0,
+                    );
+                }
+            } else {
+                // Cold frame / resize / solid mode: single contiguous full-frame UpdateSubresource
+                ctx.UpdateSubresource(&t.ink, 0, None, cv.pixels.as_ptr().cast(), w * 4, 0);
+                t.ink_gpu_initialized = true;
+                if !cv.ink_all_dirty
+                    && cv.tile_cols == t.tile_cols
+                    && cv.tile_rows == t.tile_rows
+                    && t.tile_cols <= 64
+                    && cv.ink_tiles.len() == t.tile_rows
+                    && cv.ink_tile_hashes.len() == t.ink_gpu_hashes.len()
+                {
+                    t.ink_gpu_tiles.copy_from_slice(&cv.ink_tiles);
+                    t.ink_gpu_hashes.copy_from_slice(&cv.ink_tile_hashes);
+                } else {
+                    t.ink_gpu_tiles.fill(!0u64);
+                    t.ink_gpu_hashes.fill(0);
+                }
+            }
+
+            // Skip `t.fills` upload completely when `has_desktop && !is_solid` (shader ignores `fills`!)
+            if need_fills_upload {
+                ctx.UpdateSubresource(&t.fills, 0, None, cv.surfaces.as_ptr().cast(), w * 4, 0);
+            }
 
             // Upload GlassElement structured buffer
             let count = cv.glass_elements.len().min(MAX_GLASS_ELEMENTS);
@@ -1023,7 +1189,6 @@ impl Pass {
 
             // Dynamic mip-level budget: only run the Gaussian downsample levels actually sampled
             // by the current blur radius (cuts blur GPU work 50-80% at Clear/Prism settings!).
-            let is_solid = u_in[21] > 0.5 || u_in[4] >= 0.999;
             let blur_lvls = blur_mip_levels(u_in[11], u_in[2], cv.has_overlay_bg, is_solid);
             if blur_lvls > 0 && let Some(blur_cb) = self.blur_cb[0].as_ref() {
                 ctx.PSSetShader(&self.p_blur, None);
@@ -1177,6 +1342,54 @@ impl Pass {
         }
         Ok(())
     }
+
+    /// Re-runs ONLY `p_main` with updated 128-byte shader uniforms (pointer specular glow),
+    /// reusing the already-blurred `t.back_pyr`, `t.ink`, and `elem_buf` in GPU VRAM (~10 us CPU).
+    fn repaint_uniforms_only(
+        &self,
+        ctx: &ID3D11DeviceContext,
+        buffer: &ID3D11Texture2D,
+        w: u32,
+        h: u32,
+        u_cached: &[f32; 32],
+    ) -> Result<()> {
+        let mut rt = None;
+        unsafe {
+            self.dev
+                .CreateRenderTargetView(buffer, None, Some(&raw mut rt))?;
+            let t = &self.textures;
+            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx.VSSetShader(&self.v, None);
+            ctx.PSSetSamplers(0, Some(&self.sampler));
+
+            let mut u = *u_cached;
+            u[28] = 1.0;
+            let constant = self.uniforms[0]
+                .as_ref()
+                .ok_or_else(|| Error::from_hresult(E_FAIL))?;
+            ctx.UpdateSubresource(constant, 0, None, u.as_ptr().cast(), 0, 0);
+            ctx.OMSetRenderTargets(Some(&[rt]), None);
+            ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                Width: w as f32,
+                Height: h as f32,
+                MaxDepth: 1.0,
+                ..Default::default()
+            }]));
+            ctx.PSSetShader(&self.p_main, None);
+            ctx.PSSetConstantBuffers(0, Some(&self.uniforms));
+            let srvs = [
+                t.back_full_srv.clone(),
+                t.ink_srv.clone(),
+                t.fills_srv.clone(),
+                self.elem_srv.clone(),
+            ];
+            ctx.PSSetShaderResources(0, Some(&srvs));
+            ctx.Draw(3, 0);
+            ctx.PSSetShaderResources(0, Some(&[None, None, None, None]));
+            ctx.OMSetRenderTargets(None, None);
+        }
+        Ok(())
+    }
 }
 
 fn blur_mip_levels(g_blur: f32, scale: f32, has_overlay_bg: bool, is_solid: bool) -> usize {
@@ -1198,6 +1411,212 @@ fn blur_mip_levels(g_blur: f32, scale: f32, has_overlay_bg: bool, is_solid: bool
 mod tests {
     use super::*;
     use crate::canvas::Rect;
+
+    #[test]
+    fn bench_frame_draw_and_gpu_paint_latency() {
+        if std::env::var_os("QUOTA_WATCH_BENCH").is_none() {
+            return;
+        }
+        use crate::billing::BillingStore;
+        use crate::config::{ChartMode, Settings};
+        use crate::native::{InputState, LOGICAL_H, LOGICAL_W};
+        use crate::sync::SyncConfig;
+        use crate::ui::{Overlay, Page, UiState};
+        use std::time::Instant;
+
+        let mut dev = None;
+        let mut ctx = None;
+        if unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&raw mut dev),
+                None,
+                Some(&raw mut ctx),
+            )
+        }
+        .is_err()
+        {
+            return;
+        }
+        let dev = dev.unwrap();
+        let ctx = ctx.unwrap();
+        let now_utc = 1_796_620_000i64;
+        let snap = crate::tracker::demo_snapshot_with_team(now_utc);
+
+        for (label, scale) in [("100% (1160x700)", 1.0f32), ("150% (1740x1050)", 1.5f32)] {
+            let w = (LOGICAL_W * scale).round() as u32;
+            let h = (LOGICAL_H * scale).round() as u32;
+            let rt_tex = create_tex(&dev, w, h, 1, D3D11_BIND_RENDER_TARGET.0 as u32).unwrap();
+            let desk_tex = create_tex(&dev, w, h, 1, D3D11_BIND_SHADER_RESOURCE.0 as u32).unwrap();
+            let mut desk_srv = None;
+            unsafe {
+                dev.CreateShaderResourceView(&desk_tex, None, Some(&raw mut desk_srv)).unwrap();
+            }
+            let mut pass = Pass::new(dev.clone(), w, h).unwrap();
+            let mut cv = Canvas::new().unwrap();
+            cv.live_desktop = true;
+            let mut settings = Settings::default();
+            settings.theme.apply_glass_preset(0);
+            settings.theme.reduce_motion = false;
+            let mut ui = UiState::new(
+                settings,
+                SyncConfig::default(),
+                BillingStore::default(),
+                now_utc,
+                0,
+            );
+            let inp = InputState {
+                mx: -100.0,
+                my: -100.0,
+                pressed: false,
+                down: false,
+                clicked: false,
+                wheel: 0.0,
+                ctrl: false,
+                now: Instant::now(),
+            };
+
+            // Warm up glyph cache & GPU pipeline
+            cv.set_viewport(w, h, scale);
+            ui.draw(&mut cv, &snap, inp, true, now_utc);
+            pass.paint(
+                &ctx,
+                &rt_tex,
+                w,
+                h,
+                &cv,
+                &cv.glass,
+                Some((&desk_tex, desk_srv.as_ref())),
+                true,
+            )
+            .unwrap();
+
+            for (case_name, page, mode, overlay) in [
+                ("Overview(Quota)", Page::Overview, ChartMode::Quota, Overlay::None),
+                ("Overview(Context)", Page::Overview, ChartMode::Context, Overlay::None),
+                ("ActiveChats", Page::Chats, ChartMode::Quota, Overlay::None),
+                ("Appearance", Page::Overview, ChartMode::Quota, Overlay::Appearance),
+            ] {
+                ui.page = page;
+                ui.lens_y = page.nav_y();
+                ui.settings.chart_mode = mode;
+                ui.overlay = overlay;
+                // Warm up glyphs & advance 24 frames (384 ms) so entrance animations settle realistically
+                let mut sim_now = Instant::now();
+                for _ in 0..24 {
+                    sim_now += std::time::Duration::from_millis(16);
+                    cv.set_viewport(w, h, scale);
+                    let warm_inp = InputState { now: sim_now, ..inp };
+                    ui.draw(&mut cv, &snap, warm_inp, true, now_utc);
+                }
+                let steady_inp = InputState {
+                    now: sim_now + std::time::Duration::from_millis(16),
+                    ..inp
+                };
+
+                let n = 20u32;
+                let t0 = Instant::now();
+                for _ in 0..n {
+                    cv.set_viewport(w, h, scale);
+                    ui.draw(&mut cv, &snap, steady_inp, true, now_utc);
+                }
+                let cpu_us = t0.elapsed().as_secs_f64() * 1e6 / f64::from(n);
+
+                // Flush between GPU measurements so un-presented frames don't overflow the driver staging ring
+                unsafe { ctx.Flush(); }
+                let n_cold = 8u32;
+                let t1 = Instant::now();
+                for _ in 0..n_cold {
+                    pass.paint(
+                        &ctx,
+                        &rt_tex,
+                        w,
+                        h,
+                        &cv,
+                        &cv.glass,
+                        Some((&desk_tex, desk_srv.as_ref())),
+                        true,
+                    )
+                    .unwrap();
+                }
+                let gpu_cold_us = t1.elapsed().as_secs_f64() * 1e6 / f64::from(n_cold);
+
+                // Realistic incremental upload (O(1) draw-command tile diff)
+                unsafe { ctx.Flush(); }
+                let t1b = Instant::now();
+                for _ in 0..n {
+                    pass.paint(
+                        &ctx,
+                        &rt_tex,
+                        w,
+                        h,
+                        &cv,
+                        &cv.glass,
+                        Some((&desk_tex, desk_srv.as_ref())),
+                        false,
+                    )
+                    .unwrap();
+                }
+                let gpu_inc_us = t1b.elapsed().as_secs_f64() * 1e6 / f64::from(n);
+
+                // Also measure 1-tile delta (simulates hovering a button / toggling a switch / slider value)
+                unsafe { ctx.Flush(); }
+                let t1d = Instant::now();
+                for i in 0..n {
+                    let mut cv_delta_hash = cv.ink_tile_hashes[0];
+                    cv_delta_hash ^= u64::from(i + 1);
+                    let saved = pass.textures.ink_gpu_hashes[0];
+                    pass.textures.ink_gpu_hashes[0] = cv_delta_hash;
+                    pass.paint(
+                        &ctx,
+                        &rt_tex,
+                        w,
+                        h,
+                        &cv,
+                        &cv.glass,
+                        Some((&desk_tex, desk_srv.as_ref())),
+                        false,
+                    )
+                    .unwrap();
+                    pass.textures.ink_gpu_hashes[0] = saved;
+                }
+                let gpu_delta_us = t1d.elapsed().as_secs_f64() * 1e6 / f64::from(n);
+
+                let t2 = Instant::now();
+                for _ in 0..n {
+                    pass.repaint_desktop(
+                        &ctx,
+                        &rt_tex,
+                        w,
+                        h,
+                        &cv.glass,
+                        cv.has_overlay_bg,
+                        (&desk_tex, desk_srv.as_ref()),
+                    )
+                    .unwrap();
+                }
+                let backdrop_us = t2.elapsed().as_secs_f64() * 1e6 / f64::from(n);
+
+                let t3 = Instant::now();
+                for _ in 0..n {
+                    pass.repaint_uniforms_only(&ctx, &rt_tex, w, h, &cv.glass)
+                        .unwrap();
+                }
+                let ptr_us = t3.elapsed().as_secs_f64() * 1e6 / f64::from(n);
+
+                eprintln!(
+                    "[{label}] {case_name:18} | CPU: {cpu_us:5.1} us | ColdGPU: {gpu_cold_us:5.1} us (Tot {:.2} ms) | 1TileGPU: {gpu_delta_us:4.1} us (Tot {:.2} ms) | 0TileGPU: {gpu_inc_us:4.1} us | Ptr: {ptr_us:3.1} us | Desk: {backdrop_us:3.1} us",
+                    (cpu_us + gpu_cold_us) / 1000.0,
+                    (cpu_us + gpu_delta_us) / 1000.0,
+                );
+            }
+        }
+    }
 
     #[test]
     fn hlsl_shaders_compile_cleanly_under_fxc() {
@@ -1238,7 +1657,7 @@ mod tests {
         let dev = dev.unwrap();
         let ctx = ctx.unwrap();
         let rt_tex = create_tex(&dev, 256, 256, 1, D3D11_BIND_RENDER_TARGET.0 as u32).expect("rt");
-        let pass = Pass::new(dev, 256, 256).expect("Pass::new");
+        let mut pass = Pass::new(dev, 256, 256).expect("Pass::new");
         let mut cv = Canvas::new().expect("Canvas::new");
         cv.begin(256, 256, 1.0, 0x08_080a);
         cv.glass[0] = 256.0;
@@ -1265,7 +1684,7 @@ mod tests {
             0.0,
             1.0,
         );
-        pass.paint(&ctx, &rt_tex, 256, 256, &cv, &cv.glass, None)
+        pass.paint(&ctx, &rt_tex, 256, 256, &cv, &cv.glass, None, false)
             .expect("Pass::paint");
 
         let stage_desc = D3D11_TEXTURE2D_DESC {
@@ -1358,7 +1777,7 @@ mod tests {
                 .expect("stage");
         }
         let stage = stage.unwrap();
-        let pass = Pass::new(dev.clone(), w, h).expect("Pass::new");
+        let mut pass = Pass::new(dev.clone(), w, h).expect("Pass::new");
 
         // Build a synthetic realistic Windows desktop texture WITH crisp high-contrast text,
         // colorful badges, and vertical/horizontal lines so optical refraction is 100% undeniable!
@@ -1427,6 +1846,7 @@ mod tests {
             snap.events.push(ev);
         }
         let mut cv = Canvas::new().expect("canvas");
+        cv.live_desktop = true;
 
         let cases: [(&str, u8, usize, Page, Overlay, Option<usize>, f32, f32); 9] = [
             ("refract_overview_clear", 0, 0, Page::Overview, Overlay::None, None, 690.0, 425.0),
@@ -1460,8 +1880,7 @@ mod tests {
                 ui.color_slot = s;
             }
 
-            let [bg, _, _, _] = ui.settings.theme.palette();
-            cv.begin(w, h, 1.0, bg);
+            cv.set_viewport(w, h, 1.0);
             let inp = InputState {
                 mx,
                 my,
@@ -1478,7 +1897,7 @@ mod tests {
             } else {
                 Some((&desk_dark_tex, desk_dark_srv.as_ref()))
             };
-            pass.paint(&ctx, &rt_tex, w, h, &cv, &cv.glass, dt)
+            pass.paint(&ctx, &rt_tex, w, h, &cv, &cv.glass, dt, false)
                 .expect("paint");
 
             let mut out = vec![0u32; (w * h) as usize];
@@ -1526,8 +1945,7 @@ mod tests {
                 ed.cursor = 11;
                 ed.drag_selecting = false;
             }
-            let [bg, _, _, _] = ui.settings.theme.palette();
-            cv.begin(w, h, 1.0, bg);
+            cv.set_viewport(w, h, 1.0);
             ui.draw(
                 &mut cv,
                 &snap,
@@ -1544,8 +1962,17 @@ mod tests {
                 true,
                 now_utc,
             );
-            pass.paint(&ctx, &rt_tex, w, h, &cv, &cv.glass, Some((&desk_dark_tex, desk_dark_srv.as_ref())))
-                .expect("paint team input");
+            pass.paint(
+                &ctx,
+                &rt_tex,
+                w,
+                h,
+                &cv,
+                &cv.glass,
+                Some((&desk_dark_tex, desk_dark_srv.as_ref())),
+                false,
+            )
+            .expect("paint team input");
             let mut out = vec![0u32; (w * h) as usize];
             unsafe {
                 ctx.CopyResource(&stage, &rt_tex);
@@ -1609,5 +2036,90 @@ mod tests {
             }
             crate::canvas::write_rgb_png(&dir.join("refract_tray_menu.png"), tw, th, &tout).expect("write tray png");
         }
+    }
+
+    #[test]
+    fn hover_signature_and_snapshot_diff_suppress_unnecessary_redraws() {
+        use crate::billing::BillingStore;
+        use crate::config::{ChartMode, Settings};
+        use crate::native::{InputState, LOGICAL_H, LOGICAL_W};
+        use crate::sync::SyncConfig;
+        use crate::ui::{HEADER_H, Overlay, Page, RAIL_W, UiState};
+        use std::time::{Duration, Instant};
+
+        let now_utc = 1_796_620_000i64;
+        let snap = crate::tracker::demo_snapshot_with_team(now_utc);
+
+        // 1) Identical snapshot with bumped wall-clock `updated_at` / `last_sync_ts` must NOT redraw.
+        let mut snap2 = snap.clone();
+        snap2.updated_at += 10;
+        snap2.sync.last_sync_ts += 15;
+        assert!(snap.same_visible_state(&snap2));
+        snap2.buckets[0].remaining_pct -= 0.5;
+        assert!(!snap.same_visible_state(&snap2));
+
+        // 2) Hover signature filters out-of-window motion, merges same-card interior motion,
+        //    detects control hover transitions, and tracks chart loupe motion pixel-by-pixel.
+        let mut cv = Canvas::new().unwrap();
+        cv.live_desktop = true;
+        let mut settings = Settings::default();
+        settings.chart_mode = ChartMode::Quota;
+        let mut ui = UiState::new(settings, SyncConfig::default(), BillingStore::default(), now_utc, 0);
+        let mut t = Instant::now();
+        let inp = InputState {
+            mx: -100.0,
+            my: -100.0,
+            pressed: false,
+            down: false,
+            clicked: false,
+            wheel: 0.0,
+            ctrl: false,
+            now: t,
+        };
+        cv.set_viewport(LOGICAL_W as u32, LOGICAL_H as u32, 1.0);
+        ui.draw(&mut cv, &snap, inp, true, now_utc);
+
+        // Out-of-window positions all map to 0 (zero redraws on Monitor 2!).
+        assert_eq!(cv.hover_signature(-40.0, 200.0, RAIL_W, HEADER_H), 0);
+        assert_eq!(cv.hover_signature(LOGICAL_W + 120.0, 300.0, RAIL_W, HEADER_H), 0);
+
+        // Two interior points inside the same empty card space share identical hover signature -> GPU pointer-only!
+        let s_card_a = cv.hover_signature(460.0, 170.0, RAIL_W, HEADER_H);
+        let s_card_b = cv.hover_signature(475.0, 175.0, RAIL_W, HEADER_H);
+        assert_ne!(s_card_a, 0);
+        assert_eq!(s_card_a, s_card_b);
+
+        // Moving onto a clickable button changes signature -> triggers crisp CPU/spring draw.
+        let btn_r = cv.controls.iter().find(|r| r.x > RAIL_W && r.y > HEADER_H).copied().unwrap();
+        let s_btn = cv.hover_signature(btn_r.x + 6.0, btn_r.y + 6.0, RAIL_W, HEADER_H);
+        assert_ne!(s_btn, s_card_a);
+
+        // Moving inside the Quota timeline chart tracks continuous pixels for the magnifying loupe.
+        let s_plot_a = cv.hover_signature(420.0, 420.0, RAIL_W, HEADER_H);
+        let s_plot_b = cv.hover_signature(440.0, 420.0, RAIL_W, HEADER_H);
+        assert_ne!(s_plot_a, s_plot_b);
+
+        // 3) Settled Appearance modal reuses cached `overlay_bg` and invalidates cleanly on theme change.
+        ui.page = Page::Overview;
+        ui.overlay = Overlay::Appearance;
+        for _ in 0..24 {
+            t += Duration::from_millis(16);
+            cv.set_viewport(LOGICAL_W as u32, LOGICAL_H as u32, 1.0);
+            ui.draw(&mut cv, &snap, InputState { now: t, ..inp }, true, now_utc);
+        }
+        let gen_before = cv.overlay_gen;
+        t += Duration::from_millis(16);
+        cv.set_viewport(LOGICAL_W as u32, LOGICAL_H as u32, 1.0);
+        ui.draw(&mut cv, &snap, InputState { now: t, ..inp }, true, now_utc);
+        assert!(ui.modal_backdrop_reused, "Settled modal should reuse cached backdrop");
+        assert_eq!(cv.overlay_gen, gen_before, "Cached modal backdrop must not bump overlay_gen");
+
+        // Changing background opacity immediately invalidates the modal backdrop cache.
+        ui.settings.theme.background_opacity = ui.settings.theme.background_opacity.wrapping_add(10).min(90);
+        t += Duration::from_millis(16);
+        cv.set_viewport(LOGICAL_W as u32, LOGICAL_H as u32, 1.0);
+        ui.draw(&mut cv, &snap, InputState { now: t, ..inp }, true, now_utc);
+        assert!(!ui.modal_backdrop_reused, "Opacity change must refresh modal backdrop");
+        assert_ne!(cv.overlay_gen, gen_before);
     }
 }

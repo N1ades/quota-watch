@@ -210,6 +210,7 @@ pub fn draw(
         for (vi, chat) in sorted.iter().skip(start_row).take(max_rows).enumerate() {
             let ry = hdr_y + 30.0 + vi as f32 * row_h;
             let row_r = Rect::new(card.x + pad - 4.0, ry + 1.0, inner_w + 8.0, row_h - 2.0);
+            cv.register_hover_zone(row_r);
             let rhov = row_r.contains(inp.mx, inp.my);
             let rht = anim_step(anim_key(0xc4b0 + vi as u64, row_r), if rhov { 1.0 } else { 0.0 }, 24.0);
             if rht > 0.02 {

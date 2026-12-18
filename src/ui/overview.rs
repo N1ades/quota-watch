@@ -252,6 +252,7 @@ fn draw_gauge_card(
 
     // Segmented / Sliced Usage Bar
     let bar = Rect::new(r.x + pad, r.y + 78.0, inner_w, 16.0);
+    cv.register_continuous_zone(bar.inflate(5.0));
     let track_bg = theme::blend(p.panel, p.fg, if p.dark { 0.13 } else { 0.10 });
     cv.rounded_ink(bar, 8.0, track_bg, 255);
 
@@ -621,6 +622,9 @@ fn draw_timeline(
         }
 
         // Interactive Liquid Glass Magnifying Loupe on hover (MasterKPG/rust-glass Material::LENS)
+        if !p5.is_empty() {
+            cv.register_continuous_zone(plot);
+        }
         if plot.contains(inp.mx, inp.my) && !p5.is_empty() {
             if let Some(&(nx, ny, rem, ts)) = p5
                 .iter()
@@ -743,6 +747,8 @@ fn draw_pools_strip(
         Rect::new(r.x + pad, cy, pair_w, ch),
         Rect::new(r.x + pad + 2.0 * (cw + gap), cy, pair_w, ch),
     ];
+    cv.register_hover_zone(pair_rects[0]);
+    cv.register_hover_zone(pair_rects[1]);
 
     // Detect clicks on either pair FIRST so the unified Liquid Glass capsule starts gliding on frame 0!
     for (i, bucket_id) in BucketId::ALL.into_iter().enumerate() {

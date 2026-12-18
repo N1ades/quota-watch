@@ -532,6 +532,9 @@ pub struct UiState {
     pub modal_offset: (f32, f32),
     pub modal_drag_anchor: Option<(f32, f32, f32, f32)>,
     pub modal_backdrop_pressed: bool,
+    pub(crate) modal_backdrop_key: u64,
+    pub(crate) modal_backdrop_pending_key: u64,
+    pub(crate) modal_backdrop_reused: bool,
     pub last_hover_ibeam: bool,
     pub last_hover_hand: bool,
     pub hover_input_this_frame: bool,
@@ -587,6 +590,9 @@ impl UiState {
             modal_offset: (0.0, 0.0),
             modal_drag_anchor: None,
             modal_backdrop_pressed: false,
+            modal_backdrop_key: 0,
+            modal_backdrop_pending_key: 0,
+            modal_backdrop_reused: false,
             last_hover_ibeam: false,
             last_hover_hand: false,
             hover_input_this_frame: false,
@@ -1099,6 +1105,9 @@ impl UiState {
             self.modal_offset = (0.0, 0.0);
             self.modal_drag_anchor = None;
             self.modal_backdrop_pressed = false;
+            self.modal_backdrop_key = 0;
+            self.modal_backdrop_pending_key = 0;
+            self.modal_backdrop_reused = false;
             self.color_popup = None;
             self.color_popup_backdrop_pressed = false;
         }
@@ -1139,8 +1148,44 @@ impl UiState {
             ANIM.with(|b| b.borrow_mut().active = true);
         }
 
-        // Fill base underlay & set shader uniforms.
-        cv.begin(wpx as u32, hpx as u32, scale, p.bg);
+        // Fill ONLY active planes & set shader uniforms (skipping unused content/surfaces in live desktop mode).
+        let skip_desktop_planes = cv.live_desktop && !p.solid;
+        let need_content = !skip_desktop_planes;
+        let mut can_reuse_modal_bg = false;
+        self.modal_backdrop_pending_key = 0;
+        self.modal_backdrop_reused = false;
+        if modal_open
+            && skip_desktop_planes
+            && self.color_popup.is_none()
+            && self.modal_drag_anchor.is_none()
+            && !lens_moving
+            && !inp.pressed
+        {
+            let ov_tag = match self.overlay {
+                Overlay::Appearance => 1u64,
+                Overlay::Options => 2,
+                Overlay::Updates => 3,
+                Overlay::None => 0,
+            };
+            let settled = anim_peek(0x000a_1000 + ov_tag).is_some_and(|v| v >= 0.995);
+            let k = modal_bg_fingerprint(self, p, snap, wpx, hpx, scale, cv.window_active, now_utc);
+            self.modal_backdrop_pending_key = k;
+            if settled && k != 0 && k == self.modal_backdrop_key && cv.overlay_bg.len() == wpx * hpx {
+                can_reuse_modal_bg = true;
+                self.modal_backdrop_reused = true;
+            }
+        } else if modal_open {
+            self.modal_backdrop_key = 0;
+        }
+        let need_surfaces = !skip_desktop_planes || (modal_open && !can_reuse_modal_bg);
+        cv.begin_frame(
+            wpx as u32,
+            hpx as u32,
+            scale,
+            p.bg,
+            need_content,
+            need_surfaces,
+        );
         let ch = |c: u32, n: u32| ((c >> n) & 255) as f32 / 255.0;
         let over_chrome = cv.window_active
             && !p.still
@@ -1204,19 +1249,32 @@ impl UiState {
             ch(p.bg, 0),
         ];
 
-        // Pass 1: Underlay ambient light + chart wash (gives curved glass bevels internal luminance
-        // to refract alongside the real Windows 11 HostBackdropBrush desktop).
-        if !p.solid {
-            cv.ambient_wash(140.0, 120.0, 360.0, p.accent, if p.dark { 22 } else { 14 });
-            cv.ambient_wash(lw - 180.0, lh - 120.0, 420.0, p.family, if p.dark { 18 } else { 11 });
-            cv.ambient_wash(lw * 0.55, 80.0, 300.0, p.accent, if p.dark { 12 } else { 8 });
-        }
-        if self.page == Page::Overview {
-            overview::draw_underlay(cv, p, self, snap, now_utc);
+        // Pass 1: Underlay ambient light + chart wash (only needed when HostBackdrop / solid fallback
+        // renders `cv.content`; live desktop mode refracts the real Windows 11 desktop directly!).
+        if need_content {
+            if !p.solid {
+                cv.ambient_wash(140.0, 120.0, 360.0, p.accent, if p.dark { 22 } else { 14 });
+                cv.ambient_wash(
+                    lw - 180.0,
+                    lh - 120.0,
+                    420.0,
+                    p.family,
+                    if p.dark { 18 } else { 11 },
+                );
+                cv.ambient_wash(lw * 0.55, 80.0, 300.0, p.accent, if p.dark { 12 } else { 8 });
+            }
+            if self.page == Page::Overview {
+                overview::draw_underlay(cv, p, self, snap, now_utc);
+            }
         }
 
         // Switch to split surface + crisp semantic ink pass.
         cv.begin_ink_layer(!p.solid);
+        if modal_open && skip_desktop_planes && !can_reuse_modal_bg {
+            if let Some(clip) = overlays::modal_backdrop_clip(self, lw, lh) {
+                cv.set_surface_clip(clip);
+            }
+        }
 
         // Register primary architectural Liquid Glass chrome (floating sidebar rail + active liquid pill).
         let bg_inp = if modal_open {
@@ -1896,6 +1954,54 @@ impl UiState {
 }
 
 // ── Shared Liquid Glass 2026 Widgets (Spring Animations + 8 Color Groups) ────────
+
+#[allow(clippy::too_many_arguments)]
+fn modal_bg_fingerprint(
+    ui: &UiState,
+    p: Paint,
+    snap: &DashboardSnapshot,
+    wpx: usize,
+    hpx: usize,
+    scale: f32,
+    window_active: bool,
+    now_utc: i64,
+) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut mix = |v: u64| {
+        h = (h ^ v).wrapping_mul(0x94d0_49bb_1331_11eb) ^ (h >> 29);
+    };
+    mix(ui.page as u64);
+    mix(ui.overlay as u64);
+    mix((wpx as u64) | ((hpx as u64) << 32));
+    mix(u64::from(scale.to_bits()) | (u64::from(window_active) << 32));
+    mix(u64::from(p.bg) | (u64::from(p.panel) << 32));
+    mix(u64::from(p.sidebar) | (u64::from(p.raised) << 32));
+    mix(u64::from(p.fg) | (u64::from(p.muted) << 32));
+    mix(u64::from(p.accent) | (u64::from(p.family) << 32));
+    mix(u64::from(p.line) | (u64::from(p.edge) << 32));
+    mix(u64::from(p.dark) | (u64::from(p.solid) << 1) | (u64::from(ui.settings.theme.background_opacity) << 8));
+    mix(
+        (ui.settings.group as u64)
+            | ((ui.settings.chart_mode as u64) << 4)
+            | ((ui.settings.range as u64) << 8)
+            | ((ui.settings.chat_sort as u64) << 12)
+            | (u64::from(ui.settings.chat_sort_asc) << 16),
+    );
+    mix(u64::from(ui.modal_offset.0.to_bits()) | (u64::from(ui.modal_offset.1.to_bits()) << 32));
+    mix(u64::from(ui.chats_scroll.to_bits()) | (u64::from(ui.activity_scroll.to_bits()) << 32));
+    mix((ui.bill_year as u64) | ((ui.bill_month as u64) << 16) | ((ui.bill_scope as u64) << 24));
+    mix((now_utc / 60) as u64);
+    mix(snap.updated_at as u64);
+    mix(u64::from(snap.connected) | ((snap.events.len() as u64) << 8) | ((snap.timeline.len() as u64) << 32));
+    for b in &snap.buckets {
+        mix(b.remaining_pct.to_bits());
+        mix(b.you_pct.to_bits() ^ b.family_pct.to_bits().rotate_left(17));
+        mix(b.reset_ts.unwrap_or(0) as u64);
+    }
+    mix(snap.chat_telemetry.total_fresh ^ snap.chat_telemetry.total_cache.rotate_left(13));
+    mix((snap.chat_telemetry.total_misses as u64) | ((snap.sync.peers.len() as u64) << 16) | (u64::from(snap.sync.ok) << 32));
+    h | 1
+}
 
 pub fn draw_card(cv: &mut Canvas, p: Paint, r: Rect) {
     let bg = if p.dark {

@@ -315,6 +315,7 @@ pub fn draw(
         for (i, t) in month_transfers.iter().take(5).enumerate() {
             let ry = list_y + i as f32 * 30.0;
             let row_r = Rect::new(lx - 4.0, ry + 1.0, lw + 8.0, 28.0);
+            cv.register_hover_zone(row_r);
             let rhov = row_r.contains(inp.mx, inp.my);
             let rht = anim_step(anim_key(0xb110 + i as u64, row_r), if rhov { 1.0 } else { 0.0 }, 24.0);
             if rht > 0.02 {

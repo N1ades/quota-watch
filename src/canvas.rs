@@ -2,8 +2,7 @@
 //! separate scene / surface / semantic-ink planes for Liquid Glass, and anti-aliased primitives.
 
 use ab_glyph::{Font as _, FontRef, GlyphId, ScaleFont, point};
-use std::collections::HashMap;
-use tiny_skia::{LineCap, LineJoin, Paint, PathBuilder, PixmapMut, Stroke, StrokeDash, Transform};
+use std::cell::RefCell;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Font {
@@ -93,11 +92,127 @@ pub struct GlassElement {
     pub state: [f32; 4],
 }
 
-struct Glyph {
+const TILE_SHIFT: usize = 6; // 64x64 physical pixel tiles
+pub const TILE_SIZE: usize = 1 << TILE_SHIFT;
+
+#[derive(Clone, Copy)]
+struct CachedGlyph {
+    advance: f32,
     left: i32,
     top: i32,
-    w: usize,
-    alpha: Vec<u8>,
+    w: u16,
+    h: u16,
+    alpha_off: u32,
+}
+
+struct FontSizeCache {
+    font_slot: u8,
+    key_px: u32,
+    ascent_plus_descent: f32,
+    ascii: [Option<CachedGlyph>; 96],
+    extra: Vec<(char, CachedGlyph)>,
+}
+
+impl FontSizeCache {
+    fn new(font_slot: u8, key_px: u32, ascent_plus_descent: f32) -> Self {
+        Self {
+            font_slot,
+            key_px,
+            ascent_plus_descent,
+            ascii: [None; 96],
+            extra: Vec::new(),
+        }
+    }
+}
+
+struct GlyphAtlas {
+    tables: Vec<FontSizeCache>,
+    alpha_data: Vec<u8>,
+}
+
+impl GlyphAtlas {
+    fn new() -> Self {
+        Self {
+            tables: Vec::with_capacity(24),
+            alpha_data: Vec::with_capacity(64 * 1024),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.tables.clear();
+        self.alpha_data.clear();
+    }
+
+    fn table_index(&mut self, fonts: &[FontRef<'static>; 5], font_slot: u8, key_px: u32, spx: f32) -> usize {
+        if let Some(idx) = self
+            .tables
+            .iter()
+            .position(|t| t.font_slot == font_slot && t.key_px == key_px)
+        {
+            return idx;
+        }
+        let f_main = &fonts[usize::from(font_slot)];
+        let primary = f_main.as_scaled(em(f_main, spx));
+        let idx = self.tables.len();
+        self.tables.push(FontSizeCache::new(
+            font_slot,
+            key_px,
+            primary.ascent() + primary.descent(),
+        ));
+        idx
+    }
+
+    #[inline(always)]
+    fn get_or_rasterize(
+        &mut self,
+        fonts: &[FontRef<'static>; 5],
+        table_idx: usize,
+        font_slot: u8,
+        spx: f32,
+        ch: char,
+    ) -> CachedGlyph {
+        let b = ch as u32;
+        if (32..128).contains(&b) {
+            if let Some(g) = self.tables[table_idx].ascii[(b - 32) as usize] {
+                return g;
+            }
+        } else if let Some(&(_, g)) = self.tables[table_idx].extra.iter().find(|&&(c, _)| c == ch) {
+            return g;
+        }
+
+        let main = usize::from(font_slot);
+        let f_main = &fonts[main];
+        let f_sym = &fonts[3];
+        let primary = f_main.as_scaled(em(f_main, spx));
+        let gid = primary.glyph_id(ch);
+        let (fidx, fb_ref, use_gid, advance) = if gid.0 != 0 {
+            (main, None, gid, primary.h_advance(gid))
+        } else {
+            let symbols = f_sym.as_scaled(em(f_sym, spx));
+            let sg = symbols.glyph_id(ch);
+            if sg.0 != 0 {
+                (3, None, sg, symbols.h_advance(sg))
+            } else if let Some((fi, fb, fg)) = resolve_fallback(ch) {
+                (fi, Some(fb), fg, fb.as_scaled(em(fb, spx)).h_advance(fg))
+            } else {
+                let sp = primary.glyph_id(' ');
+                (main, None, sp, primary.h_advance(sp))
+            }
+        };
+
+        let cg = if let Some(fb_font) = fb_ref {
+            rasterize_glyph_into(fb_font, use_gid, spx, advance, &mut self.alpha_data)
+        } else {
+            rasterize_glyph_into(&fonts[fidx], use_gid, spx, advance, &mut self.alpha_data)
+        };
+
+        if (32..128).contains(&b) {
+            self.tables[table_idx].ascii[(b - 32) as usize] = Some(cg);
+        } else {
+            self.tables[table_idx].extra.push((ch, cg));
+        }
+        cg
+    }
 }
 
 pub const FONT_SYMBOLS: &[u8] = include_bytes!("../assets/BeyondSymbols.ttf");
@@ -190,6 +305,10 @@ pub struct Canvas {
     /// Matte surface plane for cards/controls modulated once by background opacity.
     pub surfaces: Vec<u32>,
     pub split_planes: bool,
+    /// True when D3D11 live desktop refraction is active (allows skipping unused CPU content/surfaces).
+    pub live_desktop: bool,
+    /// When true, `rounded()` on split planes skips CPU rasterization into `surfaces`.
+    pub skip_surfaces: bool,
     pub window_active: bool,
     pub accessibility: Accessibility,
     /// Shader uniform block `[f32; 32]` shared with DirectComposition + D3D11 Liquid Glass.
@@ -198,13 +317,38 @@ pub struct Canvas {
     /// before building the 5-level mipmap pyramid (used for modal refraction & chart loupe).
     pub overlay_bg: Vec<u32>,
     pub has_overlay_bg: bool,
+    /// Tight physical bounding rect `(x0, y0, x1, y1)` of `overlay_bg` written on this frame.
+    pub overlay_rect: Option<(usize, usize, usize, usize)>,
+    /// Monotonic generation bumped only when `overlay_bg` pixels actually change.
+    pub overlay_gen: u64,
     /// Minimum z-layer added to elements pushed while rendering an elevated modal sheet.
     pub glass_z_boost: u8,
     /// Optical Liquid Glass UI elements evaluated by the D3D11 `rust-glass` shader.
     pub glass_elements: Vec<GlassElement>,
     pub controls: Vec<Rect>,
+    /// Additional discrete enter/leave hover zones (table rows, pool pairs, cards in solid mode).
+    pub hover_zones: Vec<Rect>,
+    /// Continuous pixel-tracking zones (quota timeline loupe, segmented gauge bars).
+    pub continuous_zones: Vec<Rect>,
+    /// Optional physical pixel clip rect `(x0, y0, x1, y1)` restricting `surfaces` writes
+    /// strictly to an open modal's backdrop region when `live_desktop` is active.
+    pub surface_clip: Option<(usize, usize, usize, usize)>,
+    /// 64x64 tile bitmasks & per-tile draw-command hashes for O(1) GPU dirty detection.
+    pub tile_cols: usize,
+    pub tile_rows: usize,
+    pub ink_tiles: Vec<u64>,
+    pub prev_ink_tiles: Vec<u64>,
+    pub ink_tile_hashes: Vec<u64>,
+    pub ink_all_dirty: bool,
+    surf_tiles: Vec<u64>,
+    prev_surf_tiles: Vec<u64>,
+    surf_all_dirty: bool,
+    writing_surfaces: bool,
+    dirty_overlay_rect: Option<(usize, usize, usize, usize)>,
+    overlay_cleared_this_frame: bool,
+    in_fast_ink_frame: bool,
     fonts: [FontRef<'static>; 5],
-    glyphs: HashMap<(usize, u32, GlyphId), Glyph>,
+    atlas: RefCell<GlyphAtlas>,
 }
 
 impl Canvas {
@@ -226,49 +370,316 @@ impl Canvas {
             content: vec![0],
             surfaces: vec![0],
             split_planes: false,
+            live_desktop: false,
+            skip_surfaces: false,
             window_active: true,
             accessibility: Accessibility::default(),
             glass: [0.0; 32],
             overlay_bg: Vec::new(),
             has_overlay_bg: false,
+            overlay_rect: None,
+            overlay_gen: 0,
             glass_z_boost: 0,
             glass_elements: Vec::with_capacity(64),
             controls: Vec::new(),
+            hover_zones: Vec::new(),
+            continuous_zones: Vec::new(),
+            surface_clip: None,
+            tile_cols: 1,
+            tile_rows: 1,
+            ink_tiles: vec![0],
+            prev_ink_tiles: vec![1],
+            ink_tile_hashes: vec![0],
+            ink_all_dirty: true,
+            surf_tiles: vec![0],
+            prev_surf_tiles: vec![1],
+            surf_all_dirty: true,
+            writing_surfaces: false,
+            dirty_overlay_rect: None,
+            overlay_cleared_this_frame: false,
+            in_fast_ink_frame: false,
             fonts: [reg, semi, bold, sym, mono],
-            glyphs: HashMap::new(),
+            atlas: RefCell::new(GlyphAtlas::new()),
         })
     }
 
-    pub fn begin(&mut self, w: u32, h: u32, scale: f32, bg: u32) {
+    /// Updates target viewport dimensions & HiDPI scale without clearing backing pixel buffers.
+    pub fn set_viewport(&mut self, w: u32, h: u32, scale: f32) {
         self.w = w.max(1);
         self.h = h.max(1);
         let sc = scale.clamp(0.5, 4.0);
         if (sc - self.scale).abs() > 0.005 {
             self.scale = sc;
-            self.glyphs.clear();
+            self.atlas.borrow_mut().clear();
+        }
+    }
+
+    #[inline(always)]
+    fn mark_ink_rect_cmd(&mut self, x0: usize, y0: usize, x1: usize, y1: usize, cmd_hash: u64) {
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        if self.tile_cols > 64 {
+            self.ink_all_dirty = true;
+            return;
+        }
+        let tx0 = x0 >> TILE_SHIFT;
+        let tx1 = (x1 - 1) >> TILE_SHIFT;
+        let ty0 = y0 >> TILE_SHIFT;
+        let ty1 = ((y1 - 1) >> TILE_SHIFT).min(self.tile_rows.saturating_sub(1));
+        let count = tx1 - tx0 + 1;
+        let mask = if count >= 64 {
+            !0u64
+        } else {
+            ((1u64 << count) - 1) << tx0
+        };
+        for slot in &mut self.ink_tiles[ty0..=ty1] {
+            *slot |= mask;
+        }
+        if !self.writing_surfaces {
+            let tcols = self.tile_cols;
+            let mix = cmd_hash | 1;
+            for ty in ty0..=ty1 {
+                let row = ty * tcols;
+                for tx in tx0..=tx1 {
+                    let h = &mut self.ink_tile_hashes[row + tx];
+                    *h = (*h ^ mix).wrapping_mul(0x94d0_49bb_1331_11eb) ^ (*h >> 29);
+                    *h |= 1;
+                }
+            }
+        }
+    }
+
+    /// Reuses the previously snapshotted `overlay_bg` buffer without re-compositing or re-uploading
+    /// to GPU VRAM (used when an open modal's underlying dashboard has not changed).
+    pub fn reuse_cached_overlay_bg(&mut self) -> bool {
+        let len = (self.w as usize) * (self.h as usize);
+        if self.overlay_bg.len() == len && self.dirty_overlay_rect.is_some() {
+            self.overlay_rect = self.dirty_overlay_rect;
+            self.has_overlay_bg = true;
+            self.overlay_cleared_this_frame = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn clear_tiled_plane(buf: &mut [u32], w: usize, h: usize, tiles: &[u64], all_dirty: bool) {
+        if all_dirty {
+            buf.fill(0);
+            return;
+        }
+        for (ty, &row_bits) in tiles.iter().enumerate() {
+            let mut bits = row_bits;
+            if bits == 0 {
+                continue;
+            }
+            let y0 = ty << TILE_SHIFT;
+            let y1 = (y0 + TILE_SIZE).min(h);
+            while bits != 0 {
+                let tx0 = bits.trailing_zeros() as usize;
+                let run = (bits >> tx0).trailing_ones() as usize;
+                let run_mask = if run >= 64 {
+                    !0u64
+                } else {
+                    ((1u64 << run) - 1) << tx0
+                };
+                bits &= !run_mask;
+                let x0 = tx0 << TILE_SHIFT;
+                let x1 = ((tx0 + run) << TILE_SHIFT).min(w);
+                if x0 < x1 {
+                    for y in y0..y1 {
+                        let base = y * w;
+                        buf[base + x0..base + x1].fill(0);
+                    }
+                }
+            }
+        }
+    }
+
+    fn reset_tile_grid(&mut self, w: usize, h: usize) {
+        self.tile_cols = w.div_ceil(TILE_SIZE).max(1);
+        self.tile_rows = h.div_ceil(TILE_SIZE).max(1);
+        self.ink_tiles.resize(self.tile_rows, 0);
+        self.ink_tiles.fill(0);
+        self.prev_ink_tiles.resize(self.tile_rows, 0);
+        self.prev_ink_tiles.fill(0);
+        self.ink_tile_hashes.resize(self.tile_cols * self.tile_rows, 0);
+        self.ink_tile_hashes.fill(0);
+        self.surf_tiles.resize(self.tile_rows, 0);
+        self.surf_tiles.fill(0);
+        self.prev_surf_tiles.resize(self.tile_rows, 0);
+        self.prev_surf_tiles.fill(0);
+        self.ink_all_dirty = true;
+        self.surf_all_dirty = true;
+        self.dirty_overlay_rect = None;
+    }
+
+    pub fn begin(&mut self, w: u32, h: u32, scale: f32, bg: u32) {
+        self.begin_frame(w, h, scale, bg, true, true);
+    }
+
+    /// Starts a new frame, clearing ONLY the planes actually read by the active compositor mode
+    /// and ONLY the 64x64 tiles touched by the previous frame.
+    pub fn begin_frame(
+        &mut self,
+        w: u32,
+        h: u32,
+        scale: f32,
+        bg: u32,
+        need_content: bool,
+        need_surfaces: bool,
+    ) {
+        let w = w.max(1);
+        let h = h.max(1);
+        let resized = self.w != w || self.h != h;
+        self.w = w;
+        self.h = h;
+        let sc = scale.clamp(0.5, 4.0);
+        if (sc - self.scale).abs() > 0.005 {
+            self.scale = sc;
+            self.atlas.borrow_mut().clear();
         }
         self.origin_x = 0.0;
         self.origin_y = 0.0;
-        self.split_planes = false;
         self.glass = [0.0; 32];
         self.has_overlay_bg = false;
+        self.overlay_rect = None;
+        self.overlay_cleared_this_frame = false;
         self.glass_z_boost = 0;
         self.glass_elements.clear();
         self.controls.clear();
-        let len = (self.w as usize) * (self.h as usize);
-        self.pixels.resize(len, bg | 0xFF00_0000);
-        self.pixels.fill(bg | 0xFF00_0000);
-        self.content.resize(len, bg | 0xFF00_0000);
-        self.content.fill(bg | 0xFF00_0000);
-        self.surfaces.resize(len, 0);
-        self.surfaces.fill(0);
+        self.hover_zones.clear();
+        self.continuous_zones.clear();
+        self.surface_clip = None;
+
+        let (wu, hu) = (w as usize, h as usize);
+        let len = wu * hu;
+        if resized || self.pixels.len() != len {
+            self.pixels.resize(len, 0);
+            self.reset_tile_grid(wu, hu);
+        }
+
+        if need_content {
+            self.in_fast_ink_frame = false;
+            self.split_planes = false;
+            self.skip_surfaces = false;
+            self.pixels.fill(bg | 0xFF00_0000);
+            if self.content.len() != len {
+                self.content.resize(len, bg | 0xFF00_0000);
+            }
+            self.content.fill(bg | 0xFF00_0000);
+            if self.surfaces.len() != len {
+                self.surfaces.resize(len, 0);
+                self.surf_all_dirty = true;
+            }
+            Self::clear_tiled_plane(
+                &mut self.surfaces,
+                wu,
+                hu,
+                &self.surf_tiles,
+                self.surf_all_dirty,
+            );
+            self.surf_tiles.fill(0);
+            self.prev_surf_tiles.fill(0);
+            self.surf_all_dirty = false;
+            self.ink_all_dirty = true;
+        } else {
+            // Fast live-desktop path: `content` is never uploaded to GPU; clear ONLY dirty ink tiles!
+            self.in_fast_ink_frame = true;
+            self.split_planes = true;
+            self.skip_surfaces = !need_surfaces;
+
+            std::mem::swap(&mut self.prev_ink_tiles, &mut self.ink_tiles);
+            Self::clear_tiled_plane(
+                &mut self.pixels,
+                wu,
+                hu,
+                &self.prev_ink_tiles,
+                self.ink_all_dirty,
+            );
+            // Reset tile command hashes ONLY on previously drawn tiles (~0.1 us)
+            if self.ink_all_dirty {
+                self.ink_tile_hashes.fill(0);
+            } else {
+                let tcols = self.tile_cols;
+                for (ty, &row_bits) in self.prev_ink_tiles.iter().enumerate() {
+                    let mut bits = row_bits;
+                    while bits != 0 {
+                        let tx = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        self.ink_tile_hashes[ty * tcols + tx] = 0;
+                    }
+                }
+            }
+            self.ink_tiles.fill(0);
+            self.ink_all_dirty = self.tile_cols > 64;
+
+            if need_surfaces {
+                if self.surfaces.len() != len {
+                    self.surfaces.resize(len, 0);
+                    self.surf_all_dirty = true;
+                }
+                std::mem::swap(&mut self.prev_surf_tiles, &mut self.surf_tiles);
+                Self::clear_tiled_plane(
+                    &mut self.surfaces,
+                    wu,
+                    hu,
+                    &self.prev_surf_tiles,
+                    self.surf_all_dirty,
+                );
+                self.surf_tiles.fill(0);
+                self.surf_all_dirty = self.tile_cols > 64;
+            }
+        }
+    }
+
+    /// Restricts subsequent `surfaces` writes (`rounded()` on split planes) to logical rect `r`.
+    pub fn set_surface_clip(&mut self, r: Rect) {
+        let x0 = self.sx(r.x + self.origin_x).clamp(0, self.w as i32) as usize;
+        let y0 = self.sx(r.y + self.origin_y).clamp(0, self.h as i32) as usize;
+        let x1 = self
+            .sx(r.x + r.w + self.origin_x)
+            .clamp(0, self.w as i32) as usize;
+        let y1 = self
+            .sx(r.y + r.h + self.origin_y)
+            .clamp(0, self.h as i32) as usize;
+        self.surface_clip = Some((x0, y0, x1, y1));
+    }
+
+    /// Disables further CPU writes into `surfaces` for the remainder of the current frame
+    /// (called right after `snapshot_backdrop_region` when `live_desktop` is active).
+    pub fn disable_surfaces(&mut self) {
+        self.skip_surfaces = true;
+        self.surface_clip = None;
     }
 
     /// Snapshots the underlay (`pixels` -> `content`) and starts the translucent surface + crisp ink pass.
     pub fn begin_ink_layer(&mut self, split: bool) {
+        if self.in_fast_ink_frame {
+            self.split_planes = split;
+            return;
+        }
+        let len = (self.w as usize) * (self.h as usize);
+        if self.content.len() != len {
+            self.content.resize(len, 0);
+        }
         std::mem::swap(&mut self.content, &mut self.pixels);
         self.pixels.fill(0);
-        self.surfaces.fill(0);
+        self.ink_tiles.fill(0);
+        self.prev_ink_tiles.fill(!0u64);
+        self.ink_all_dirty = true;
+        if self.surfaces.len() == len {
+            Self::clear_tiled_plane(
+                &mut self.surfaces,
+                self.w as usize,
+                self.h as usize,
+                &self.surf_tiles,
+                self.surf_all_dirty,
+            );
+            self.surf_tiles.fill(0);
+            self.surf_all_dirty = false;
+        }
         self.split_planes = split;
     }
 
@@ -287,6 +698,67 @@ impl Canvas {
             r.w,
             r.h,
         ));
+    }
+
+    pub fn register_hover_zone(&mut self, r: Rect) {
+        self.hover_zones.push(Rect::new(
+            r.x + self.origin_x,
+            r.y + self.origin_y,
+            r.w,
+            r.h,
+        ));
+    }
+
+    pub fn register_continuous_zone(&mut self, r: Rect) {
+        self.continuous_zones.push(Rect::new(
+            r.x + self.origin_x,
+            r.y + self.origin_y,
+            r.w,
+            r.h,
+        ));
+    }
+
+    /// Computes a compact 64-bit fingerprint of which interactive/hoverable UI elements contain
+    /// `(mx, my)`. When two cursor positions share the exact same signature, no CPU redraw is
+    /// required (only the ~1.5 us GPU pointer-light uniform update!).
+    pub fn hover_signature(&self, mx: f32, my: f32, rail_w: f32, header_h: f32) -> u64 {
+        let lw = self.w as f32 / self.scale.max(0.5);
+        let lh = self.h as f32 / self.scale.max(0.5);
+        if mx < 0.0 || my < 0.0 || mx > lw || my > lh {
+            return 0;
+        }
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mut mix = |v: u64| {
+            h = (h ^ v).wrapping_mul(0x94d0_49bb_1331_11eb) ^ (h >> 29);
+        };
+        let in_rail = u64::from(mx <= rail_w);
+        let in_hdr = u64::from(my < header_h);
+        mix(1 | (in_rail << 1) | (in_hdr << 2));
+        for (i, r) in self.controls.iter().enumerate() {
+            if r.contains(mx, my) {
+                mix(0x1000_0000 | i as u64);
+            }
+        }
+        for (i, r) in self.hover_zones.iter().enumerate() {
+            if r.contains(mx, my) {
+                mix(0x2000_0000 | i as u64);
+            }
+        }
+        for (i, el) in self.glass_elements.iter().enumerate() {
+            let [x, y, w, hh] = el.rect;
+            if mx >= x && mx <= x + w && my >= y && my <= y + hh {
+                mix(0x3000_0000 | i as u64);
+            }
+        }
+        for (i, r) in self.continuous_zones.iter().enumerate() {
+            if r.contains(mx, my) {
+                mix(0x4000_0000
+                    | ((i as u64) << 40)
+                    | (((mx.round() as i32 as u32) as u64) << 20)
+                    | (my.round() as i32 as u32) as u64);
+            }
+        }
+        h | 1
     }
 
     /// Registers an interactive or structural UI surface for `MasterKPG/rust-glass` D3D11 optics.
@@ -327,14 +799,161 @@ impl Canvas {
         });
     }
 
+    fn prepare_overlay_bg(
+        &mut self,
+        x0: usize,
+        y0: usize,
+        x1: usize,
+        y1: usize,
+        overwrites_all: bool,
+    ) {
+        let w = self.w as usize;
+        let h = self.h as usize;
+        let len = w * h;
+        if self.overlay_bg.len() != len {
+            self.overlay_bg.resize(len, 0);
+            self.overlay_bg.fill(0);
+            self.dirty_overlay_rect = None;
+            self.overlay_cleared_this_frame = true;
+        } else if !self.overlay_cleared_this_frame {
+            if let Some((dx0, dy0, dx1, dy1)) = self.dirty_overlay_rect {
+                let fully_covered =
+                    overwrites_all && x0 <= dx0 && y0 <= dy0 && x1 >= dx1 && y1 >= dy1;
+                if !fully_covered {
+                    let cy0 = dy0.min(h);
+                    let cy1 = dy1.min(h);
+                    let cx0 = dx0.min(w);
+                    let cx1 = dx1.min(w);
+                    if cx0 < cx1 {
+                        for y in cy0..cy1 {
+                            let base = y * w;
+                            self.overlay_bg[base + cx0..base + cx1].fill(0);
+                        }
+                    }
+                }
+            }
+            self.dirty_overlay_rect = None;
+            self.overlay_cleared_this_frame = true;
+        }
+        if x0 < x1 && y0 < y1 {
+            self.overlay_rect = Some(match self.overlay_rect {
+                Some((ox0, oy0, ox1, oy1)) => (ox0.min(x0), oy0.min(y0), ox1.max(x1), oy1.max(y1)),
+                None => (x0, y0, x1, y1),
+            });
+            self.dirty_overlay_rect = self.overlay_rect;
+        }
+        self.has_overlay_bg = true;
+        self.overlay_gen = self.overlay_gen.wrapping_add(1).max(1);
+    }
+
+    /// Fused modal backdrop snapshot + rounded ink cutout in ONE single L1-cache-hot pass.
+    /// Snapshots `surfaces` + `pixels` inside `region` into `overlay_bg` (and `content` when not
+    /// in fast live-desktop mode), while simultaneously clearing `pixels` inside the rounded rect.
+    pub fn snapshot_and_cut_modal(&mut self, region: Rect, radius: f32, do_snapshot: bool) {
+        let sc = self.scale;
+        let left = (region.x + self.origin_x) * sc;
+        let right = (region.x + region.w + self.origin_x) * sc;
+        let top = (region.y + self.origin_y) * sc;
+        let bottom = (region.y + region.h + self.origin_y) * sc;
+        let rad = radius.max(0.0).min(region.h.min(region.w) * 0.5) * sc;
+        let rad_sq = rad * rad;
+        let bx0 = left.floor().clamp(0.0, self.w as f32) as usize;
+        let by0 = top.floor().clamp(0.0, self.h as f32) as usize;
+        let bx1 = right.ceil().clamp(0.0, self.w as f32) as usize;
+        let by1 = bottom.ceil().clamp(0.0, self.h as f32) as usize;
+        if do_snapshot {
+            self.prepare_overlay_bg(bx0, by0, bx1, by1, true);
+        }
+        if bx0 >= bx1 || by0 >= by1 {
+            return;
+        }
+        if !do_snapshot || !self.in_fast_ink_frame {
+            if do_snapshot {
+                self.snapshot_backdrop_region(region);
+            }
+            self.cut_ink(region, radius);
+            return;
+        }
+
+        let ch = cmd_hash4(0x01, bx0, by0, bx1, by1, radius.to_bits(), 0);
+        self.mark_ink_rect_cmd(bx0, by0, bx1, by1, ch);
+        let w = self.w as usize;
+        let len = w * (self.h as usize);
+        let has_surf = self.surfaces.len() == len;
+        let clear_surf = !self.skip_surfaces && has_surf;
+        let surf_alpha_scale = self.glass[4].clamp(0.18, 0.85);
+        let scale_q8 = (surf_alpha_scale * 256.0).round() as u32;
+
+        for y in by0..by1 {
+            let py = y as f32 + 0.5;
+            let dy = (top + rad - py).max(py - bottom + rad).max(0.0);
+            let inset = if dy > 0.0 {
+                rad - (rad_sq - dy * dy).max(0.0).sqrt()
+            } else {
+                0.0
+            };
+            let cx0 = (left + inset).floor().clamp(bx0 as f32, bx1 as f32) as usize;
+            let cx1 = (right - inset).ceil().clamp(bx0 as f32, bx1 as f32) as usize;
+            let base = y * w;
+            let ov_row = &mut self.overlay_bg[base + bx0..base + bx1];
+            let px_row = &mut self.pixels[base + bx0..base + bx1];
+
+            if has_surf {
+                let sf_row = &mut self.surfaces[base + bx0..base + bx1];
+                for ((ov, s), ink) in ov_row.iter_mut().zip(sf_row.iter()).zip(px_row.iter()) {
+                    let sv = *s;
+                    let iv = *ink;
+                    if iv == 0 {
+                        if sv == 0 {
+                            *ov = 0;
+                        } else {
+                            let sa = (((sv >> 24) * scale_q8 + 128) >> 8).min(255);
+                            *ov = if sa > 0 {
+                                (sv & 0x00FF_FFFF) | (sa << 24)
+                            } else {
+                                0
+                            };
+                        }
+                    } else {
+                        let ia = (iv >> 24) as u8;
+                        if ia == 255 {
+                            *ov = iv;
+                        } else {
+                            let base_ov = if sv != 0 {
+                                let sa = (((sv >> 24) * scale_q8 + 128) >> 8).min(255);
+                                if sa > 0 {
+                                    (sv & 0x00FF_FFFF) | (sa << 24)
+                                } else {
+                                    0
+                                }
+                            } else {
+                                0
+                            };
+                            *ov = blend_px(base_ov, iv, ia);
+                        }
+                    }
+                }
+                if cx0 < cx1 {
+                    let rx0 = cx0 - bx0;
+                    let rx1 = cx1 - bx0;
+                    px_row[rx0..rx1].fill(0);
+                    if clear_surf {
+                        sf_row[rx0..rx1].fill(0);
+                    }
+                }
+            } else {
+                ov_row.copy_from_slice(px_row);
+                if cx0 < cx1 {
+                    px_row[cx0 - bx0..cx1 - bx0].fill(0);
+                }
+            }
+        }
+    }
+
     /// Composites the currently rendered dashboard (`content` + `surfaces` + `pixels`) into `content`
     /// and into straight-alpha `overlay_bg` strictly inside `region` (the elevated modal + refraction
     /// margin) so modals refract both the live dashboard AND desktop without ghosting outside chrome.
     pub fn snapshot_backdrop_region(&mut self, region: Rect) {
-        let len = self.content.len().min(self.pixels.len()).min(self.surfaces.len());
-        self.overlay_bg.resize(len, 0);
-        self.overlay_bg.fill(0);
-        let surf_alpha_scale = self.glass[4].clamp(0.18, 0.85);
         let x0 = self.sx(region.x + self.origin_x).clamp(0, self.w as i32) as usize;
         let y0 = self.sx(region.y + self.origin_y).clamp(0, self.h as i32) as usize;
         let x1 = self
@@ -343,18 +962,80 @@ impl Canvas {
         let y1 = self
             .sx(region.y + region.h + self.origin_y)
             .clamp(0, self.h as i32) as usize;
+        self.prepare_overlay_bg(x0, y0, x1, y1, true);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
         let w = self.w as usize;
+        let len = w * (self.h as usize);
+        let has_surf = self.surfaces.len() == len;
+        let surf_alpha_scale = self.glass[4].clamp(0.18, 0.85);
+        let scale_q8 = (surf_alpha_scale * 256.0).round() as u32;
+
+        if self.in_fast_ink_frame {
+            // Live desktop mode: `content` is never read by GPU; write ONLY `overlay_bg`!
+            for y in y0..y1 {
+                let base = y * w;
+                let ov_row = &mut self.overlay_bg[base + x0..base + x1];
+                let px_row = &self.pixels[base + x0..base + x1];
+                if has_surf {
+                    let sf_row = &self.surfaces[base + x0..base + x1];
+                    for ((ov, &s), &ink) in ov_row.iter_mut().zip(sf_row).zip(px_row) {
+                        if ink == 0 {
+                            if s == 0 {
+                                *ov = 0;
+                            } else {
+                                let sa = (((s >> 24) * scale_q8 + 128) >> 8).min(255);
+                                *ov = if sa > 0 {
+                                    (s & 0x00FF_FFFF) | (sa << 24)
+                                } else {
+                                    0
+                                };
+                            }
+                        } else {
+                            let ia = (ink >> 24) as u8;
+                            if ia == 255 {
+                                *ov = ink;
+                            } else {
+                                let base_ov = if s != 0 {
+                                    let sa = (((s >> 24) * scale_q8 + 128) >> 8).min(255);
+                                    if sa > 0 {
+                                        (s & 0x00FF_FFFF) | (sa << 24)
+                                    } else {
+                                        0
+                                    }
+                                } else {
+                                    0
+                                };
+                                *ov = blend_px(base_ov, ink, ia);
+                            }
+                        }
+                    }
+                } else {
+                    ov_row.copy_from_slice(px_row);
+                }
+            }
+            return;
+        }
+
+        if self.content.len() != len {
+            return;
+        }
         for y in y0..y1 {
             let row = y * w;
             for x in x0..x1 {
                 let i = row + x;
                 let mut c = self.content[i] | 0xFF00_0000;
                 let mut ov = 0u32;
-                let s = self.surfaces[i];
-                let sa = (((s >> 24) as f32) * surf_alpha_scale).round().clamp(0.0, 255.0) as u8;
-                if sa > 0 {
-                    c = blend_px(c, s, sa);
-                    ov = (s & 0x00FF_FFFF) | (u32::from(sa) << 24);
+                if has_surf {
+                    let s = self.surfaces[i];
+                    if s != 0 {
+                        let sa = ((((s >> 24) * scale_q8 + 128) >> 8).min(255)) as u8;
+                        if sa > 0 {
+                            c = blend_px(c, s, sa);
+                            ov = (s & 0x00FF_FFFF) | (u32::from(sa) << 24);
+                        }
+                    }
                 }
                 let ink = self.pixels[i];
                 let ia = (ink >> 24) as u8;
@@ -369,23 +1050,41 @@ impl Canvas {
                 self.overlay_bg[i] = ov;
             }
         }
-        self.has_overlay_bg = true;
     }
 
     /// Composites a rectangular region of `pixels` into `content` and `overlay_bg` so the chart
     /// magnifying loupe refracts and magnifies live curves, drop bars, and grid lines over the desktop.
     pub fn snapshot_rect_to_content(&mut self, r: Rect) {
-        let len = self.content.len();
-        if !self.has_overlay_bg {
-            self.overlay_bg.resize(len, 0);
-            self.overlay_bg.fill(0);
-            self.has_overlay_bg = true;
-        }
         let x0 = self.sx(r.x + self.origin_x).clamp(0, self.w as i32) as usize;
         let y0 = self.sx(r.y + self.origin_y).clamp(0, self.h as i32) as usize;
-        let x1 = self.sx(r.x + r.w + self.origin_x).clamp(0, self.w as i32) as usize;
-        let y1 = self.sx(r.y + r.h + self.origin_y).clamp(0, self.h as i32) as usize;
+        let x1 = self
+            .sx(r.x + r.w + self.origin_x)
+            .clamp(0, self.w as i32) as usize;
+        let y1 = self
+            .sx(r.y + r.h + self.origin_y)
+            .clamp(0, self.h as i32) as usize;
+        self.prepare_overlay_bg(x0, y0, x1, y1, false);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
         let w = self.w as usize;
+        if self.in_fast_ink_frame {
+            for y in y0..y1 {
+                let base = y * w;
+                let ov_row = &mut self.overlay_bg[base + x0..base + x1];
+                let px_row = &self.pixels[base + x0..base + x1];
+                for (ov, &ink) in ov_row.iter_mut().zip(px_row) {
+                    if (ink >> 24) > 0 {
+                        *ov = ink;
+                    }
+                }
+            }
+            return;
+        }
+        let len = w * (self.h as usize);
+        if self.content.len() != len {
+            return;
+        }
         for y in y0..y1 {
             let row = y * w;
             for x in x0..x1 {
@@ -464,21 +1163,37 @@ impl Canvas {
         if x0 >= x1 || y0 >= y1 {
             return;
         }
+        let ch = cmd_hash4(0x02, x0, y0, x1, y1, rgb, u32::from(alpha));
+        self.mark_ink_rect_cmd(x0, y0, x1, y1, ch);
         let w = self.w as usize;
         if alpha == 255 {
+            let opaque = rgb | 0xFF00_0000;
             for y in y0..y1 {
-                self.pixels[y * w + x0..y * w + x1].fill(rgb | 0xFF00_0000);
+                self.pixels[y * w + x0..y * w + x1].fill(opaque);
             }
         } else {
+            let pre = (rgb & 0x00FF_FFFF) | (u32::from(alpha) << 24);
             for y in y0..y1 {
                 for px in &mut self.pixels[y * w + x0..y * w + x1] {
-                    *px = blend_px(*px, rgb, alpha);
+                    *px = if *px == 0 {
+                        pre
+                    } else {
+                        blend_px(*px, rgb, alpha)
+                    };
                 }
             }
         }
     }
 
-    fn rect_layer(&mut self, r: Rect, radius: f32, width: f32, rgb: u32, alpha: u8) {
+    fn rect_layer(
+        &mut self,
+        r: Rect,
+        radius: f32,
+        width: f32,
+        rgb: u32,
+        alpha: u8,
+        clip: Option<(usize, usize, usize, usize)>,
+    ) {
         if r.w <= 0.0 || r.h <= 0.0 || alpha == 0 {
             return;
         }
@@ -491,21 +1206,58 @@ impl Canvas {
         let stroke = (width * sc).max(0.0);
         let y0 = top.floor().clamp(0.0, self.h as f32) as usize;
         let y1 = bottom.ceil().clamp(0.0, self.h as f32) as usize;
+        let bx0 = left.floor().clamp(0.0, self.w as f32) as usize;
+        let bx1 = right.ceil().clamp(0.0, self.w as f32) as usize;
+        let (y0, y1, clip_x0, clip_x1) = if let Some((cx0, cy0, cx1, cy1)) = clip {
+            (y0.max(cy0), y1.min(cy1), cx0, cx1)
+        } else {
+            (y0, y1, 0, self.w as usize)
+        };
+        let bx0 = bx0.max(clip_x0);
+        let bx1 = bx1.min(clip_x1);
+        if y0 >= y1 || bx0 >= bx1 {
+            return;
+        }
+        let ch = cmd_hash4(
+            0x03,
+            bx0,
+            y0,
+            bx1,
+            y1,
+            rgb ^ radius.to_bits().rotate_left(7),
+            u32::from(alpha) | (width.to_bits() << 8),
+        );
+        self.mark_ink_rect_cmd(bx0, y0, bx1, y1, ch);
+        let rad_sq = rad * rad;
+        let inner = (rad - stroke).max(0.0);
+        let inner_sq = inner * inner;
+        let max_rad_stroke = rad.max(stroke);
+        let opaque = rgb | 0xFF00_0000;
+        let pre = (rgb & 0x00FF_FFFF) | (u32::from(alpha) << 24);
+        let a_f = f32::from(alpha);
+        let w = self.w as usize;
         for y in y0..y1 {
-            let row = y * self.w as usize;
+            let row = y * w;
             let py = y as f32 + 0.5;
             let dy = (top + rad - py).max(py - bottom + rad).max(0.0);
-            let inset = rad - (rad * rad - dy * dy).max(0.0).sqrt();
-            let x0 = (left + inset).floor().clamp(0.0, self.w as f32) as usize;
-            let x1 = (right - inset).ceil().clamp(0.0, self.w as f32) as usize;
+            let inset = if dy > 0.0 {
+                rad - (rad_sq - dy * dy).max(0.0).sqrt()
+            } else {
+                0.0
+            };
+            let x0 = ((left + inset).floor().clamp(0.0, self.w as f32) as usize).max(clip_x0);
+            let x1 = ((right - inset).ceil().clamp(0.0, self.w as f32) as usize).min(clip_x1);
             if x1 <= x0 {
                 continue;
             }
             let edge = (py - top).min(bottom - py);
-            let inner = (rad - stroke).max(0.0);
             let hollow = stroke > 0.0 && edge > stroke;
             let cut = if hollow {
-                rad.max(stroke) - (inner * inner - dy * dy).max(0.0).sqrt()
+                if dy > 0.0 {
+                    max_rad_stroke - (inner_sq - dy * dy).max(0.0).sqrt()
+                } else {
+                    stroke
+                }
             } else {
                 0.0
             };
@@ -515,12 +1267,14 @@ impl Canvas {
                 let last = span.len() - 1;
                 let full = &mut span[1..last];
                 if alpha == 255 {
-                    full.fill(rgb | 0xFF00_0000);
-                } else if full.iter().all(|p| *p == 0) {
-                    full.fill((rgb & 0x00FF_FFFF) | (u32::from(alpha) << 24));
+                    full.fill(opaque);
                 } else {
                     for px in full {
-                        *px = blend_px(*px, rgb, alpha);
+                        *px = if *px == 0 {
+                            pre
+                        } else {
+                            blend_px(*px, rgb, alpha)
+                        };
                     }
                 }
                 margin = 1;
@@ -538,7 +1292,12 @@ impl Canvas {
                     cov = cov.min((cut - offset + 0.5).clamp(0.0, 1.0));
                 }
                 if cov > 0.0 {
-                    span[dx] = blend_px(span[dx], rgb, (cov * f32::from(alpha)).round() as u8);
+                    let a = (cov * a_f + 0.5) as u8;
+                    if a == 255 {
+                        span[dx] = opaque;
+                    } else if a > 0 {
+                        span[dx] = blend_px(span[dx], rgb, a);
+                    }
                 }
             }
         }
@@ -546,17 +1305,25 @@ impl Canvas {
 
     pub fn rounded(&mut self, r: Rect, radius: f32, rgb: u32, alpha: u8) {
         if self.split_planes && r.w.min(r.h) > 2.5 {
+            if self.skip_surfaces {
+                return;
+            }
+            let clip = self.surface_clip;
+            self.writing_surfaces = true;
             std::mem::swap(&mut self.pixels, &mut self.surfaces);
-            self.rect_layer(r, radius, 0.0, rgb, alpha);
+            std::mem::swap(&mut self.ink_tiles, &mut self.surf_tiles);
+            self.rect_layer(r, radius, 0.0, rgb, alpha, clip);
             std::mem::swap(&mut self.pixels, &mut self.surfaces);
+            std::mem::swap(&mut self.ink_tiles, &mut self.surf_tiles);
+            self.writing_surfaces = false;
             return;
         }
-        self.rect_layer(r, radius, 0.0, rgb, alpha);
+        self.rect_layer(r, radius, 0.0, rgb, alpha, None);
     }
 
     /// Rounded fill directly onto the semantic ink layer (used for data bars, pills, status badges).
     pub fn rounded_ink(&mut self, r: Rect, radius: f32, rgb: u32, alpha: u8) {
-        self.rect_layer(r, radius, 0.0, rgb, alpha);
+        self.rect_layer(r, radius, 0.0, rgb, alpha, None);
     }
 
     /// Clears underlying ink & surface pixels inside a rounded modal rectangle so
@@ -568,20 +1335,56 @@ impl Canvas {
         let top = (r.y + self.origin_y) * sc;
         let bottom = (r.y + r.h + self.origin_y) * sc;
         let rad = radius.max(0.0).min(r.h.min(r.w) * 0.5) * sc;
+        let rad_sq = rad * rad;
         let y0 = top.floor().clamp(0.0, self.h as f32) as usize;
         let y1 = bottom.ceil().clamp(0.0, self.h as f32) as usize;
+        let bx0 = left.floor().clamp(0.0, self.w as f32) as usize;
+        let bx1 = right.ceil().clamp(0.0, self.w as f32) as usize;
         let w = self.w as usize;
+        let clear_surf = !self.skip_surfaces && self.surfaces.len() == w * (self.h as usize);
+        let tiled_skip = self.in_fast_ink_frame && !self.ink_all_dirty && self.tile_cols <= 64 && !clear_surf;
         for y in y0..y1 {
             let py = y as f32 + 0.5;
             let dy = (top + rad - py).max(py - bottom + rad).max(0.0);
-            let inset = rad - (rad * rad - dy * dy).max(0.0).sqrt();
+            let inset = if dy > 0.0 {
+                rad - (rad_sq - dy * dy).max(0.0).sqrt()
+            } else {
+                0.0
+            };
             let x0 = (left + inset).floor().clamp(0.0, self.w as f32) as usize;
             let x1 = (right - inset).ceil().clamp(0.0, self.w as f32) as usize;
             if x1 > x0 {
                 let row = y * w;
-                self.pixels[row + x0..row + x1].fill(0);
-                self.surfaces[row + x0..row + x1].fill(0);
+                if tiled_skip {
+                    let ty = y >> TILE_SHIFT;
+                    let mut bits = self.ink_tiles[ty];
+                    let tx0 = x0 >> TILE_SHIFT;
+                    let tx1 = (x1 - 1) >> TILE_SHIFT;
+                    let cnt = tx1 - tx0 + 1;
+                    let rmask = if cnt >= 64 { !0u64 } else { ((1u64 << cnt) - 1) << tx0 };
+                    bits &= rmask;
+                    while bits != 0 {
+                        let t = bits.trailing_zeros() as usize;
+                        let run = (bits >> t).trailing_ones() as usize;
+                        let m = if run >= 64 { !0u64 } else { ((1u64 << run) - 1) << t };
+                        bits &= !m;
+                        let sx0 = (t << TILE_SHIFT).max(x0);
+                        let sx1 = ((t + run) << TILE_SHIFT).min(x1);
+                        if sx0 < sx1 {
+                            self.pixels[row + sx0..row + sx1].fill(0);
+                        }
+                    }
+                } else {
+                    self.pixels[row + x0..row + x1].fill(0);
+                    if clear_surf {
+                        self.surfaces[row + x0..row + x1].fill(0);
+                    }
+                }
             }
+        }
+        if bx0 < bx1 && y0 < y1 {
+            let ch = cmd_hash4(0x04, bx0, y0, bx1, y1, radius.to_bits(), 0);
+            self.mark_ink_rect_cmd(bx0, y0, bx1, y1, ch);
         }
     }
 
@@ -595,6 +1398,10 @@ impl Canvas {
         let rad = radius.max(0.0).min(r.h.min(r.w) * 0.5) * sc;
         let y0 = top.floor().clamp(0.0, self.h as f32) as usize;
         let y1 = bottom.ceil().clamp(0.0, self.h as f32) as usize;
+        let bx0 = left.floor().clamp(0.0, self.w as f32) as usize;
+        let bx1 = right.ceil().clamp(0.0, self.w as f32) as usize;
+        let ch = cmd_hash4(0x05, bx0, y0, bx1, y1, hue_deg.to_bits(), radius.to_bits());
+        self.mark_ink_rect_cmd(bx0, y0, bx1, y1, ch);
         let w = self.w as usize;
         let span_x = (right - left).max(1.0);
         let span_y = (bottom - top).max(1.0);
@@ -638,6 +1445,10 @@ impl Canvas {
         let rad = radius.max(0.0).min(r.h.min(r.w) * 0.5) * sc;
         let y0 = top.floor().clamp(0.0, self.h as f32) as usize;
         let y1 = bottom.ceil().clamp(0.0, self.h as f32) as usize;
+        let bx0 = left.floor().clamp(0.0, self.w as f32) as usize;
+        let bx1 = right.ceil().clamp(0.0, self.w as f32) as usize;
+        let ch = cmd_hash4(0x06, bx0, y0, bx1, y1, start_deg.to_bits(), radius.to_bits());
+        self.mark_ink_rect_cmd(bx0, y0, bx1, y1, ch);
         let w = self.w as usize;
         let span_x = (right - left).max(1.0);
         for y in y0..y1 {
@@ -698,89 +1509,226 @@ impl Canvas {
     }
 
     pub fn ring(&mut self, r: Rect, radius: f32, width: f32, rgb: u32) {
-        self.rect_layer(r, radius, width, rgb, 255);
+        self.rect_layer(r, radius, width, rgb, 255, None);
     }
 
     pub fn ring_alpha(&mut self, r: Rect, radius: f32, width: f32, rgb: u32, alpha: u8) {
-        self.rect_layer(r, radius, width, rgb, alpha);
+        self.rect_layer(r, radius, width, rgb, alpha, None);
     }
 
     pub fn dot(&mut self, cx: f32, cy: f32, radius: f32, rgb: u32) {
         let r = Rect::new(cx - radius, cy - radius, 2.0 * radius, 2.0 * radius);
-        self.rect_layer(r, radius, 0.0, rgb, 255);
+        self.rect_layer(r, radius, 0.0, rgb, 255, None);
     }
 
     pub fn line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, width: f32, rgb: u32) {
         self.polyline(&[(x1, y1), (x2, y2)], width, rgb, false);
     }
 
-    pub fn polyline(&mut self, pts: &[(f32, f32)], width: f32, rgb: u32, dashed: bool) {
-        let Some(&(x0, y0)) = pts.first() else {
+    /// Zero-allocation analytical AA capsule segment rasterizer with scanline X-clamping.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_aa_segment(
+        &mut self,
+        ax: f32,
+        ay: f32,
+        bx: f32,
+        by: f32,
+        hr: f32,
+        rgb: u32,
+    ) {
+        let pad = hr + 1.0;
+        let wf = self.w as f32;
+        let hf = self.h as f32;
+        let y0 = (ay.min(by) - pad).floor().clamp(0.0, hf) as usize;
+        let y1 = (ay.max(by) + pad).ceil().clamp(0.0, hf) as usize;
+        let x_min = (ax.min(bx) - pad).floor().clamp(0.0, wf);
+        let x_max = (ax.max(bx) + pad).ceil().clamp(0.0, wf);
+        if y0 >= y1 || x_min >= x_max {
             return;
+        }
+        let ch = cmd_hash4(
+            0x07,
+            x_min as usize,
+            y0,
+            x_max as usize,
+            y1,
+            rgb ^ ax.to_bits().rotate_left(5) ^ ay.to_bits().rotate_left(13),
+            bx.to_bits() ^ by.to_bits().rotate_left(11) ^ hr.to_bits(),
+        );
+        self.mark_ink_rect_cmd(x_min as usize, y0, x_max as usize, y1, ch);
+
+        let dx = bx - ax;
+        let dy = by - ay;
+        let len_sq = dx * dx + dy * dy;
+        let fg_rgb = rgb & 0x00FF_FFFF;
+        let fg_opaque = fg_rgb | 0xFF00_0000;
+        let r_outer = hr + 0.5;
+        let r_outer_sq = r_outer * r_outer;
+        let r_inner = (hr - 0.5).max(0.0);
+        let r_inner_sq = r_inner * r_inner;
+        let max_cov = (2.0 * hr).min(1.0);
+        let w = self.w as usize;
+
+        if len_sq < 1e-4 {
+            let rx0 = x_min as usize;
+            let rx1 = x_max as usize;
+            for y in y0..y1 {
+                let vy = (y as f32 + 0.5) - ay;
+                let vy2 = vy * vy;
+                let row = &mut self.pixels[y * w..y * w + w];
+                for x in rx0..rx1 {
+                    let vx = (x as f32 + 0.5) - ax;
+                    let d2 = vx * vx + vy2;
+                    if d2 >= r_outer_sq {
+                        continue;
+                    }
+                    if d2 <= r_inner_sq {
+                        row[x] = fg_opaque;
+                    } else {
+                        let cov = (r_outer - d2.sqrt()).min(max_cov);
+                        let a = (cov * 255.0 + 0.5) as u8;
+                        if a == 255 {
+                            row[x] = fg_opaque;
+                        } else if a > 0 {
+                            let dst = &mut row[x];
+                            if *dst == 0 {
+                                *dst = fg_rgb | (u32::from(a) << 24);
+                            } else if (*dst & 0x00FF_FFFF) == fg_rgb {
+                                let old_a = (*dst >> 24) as u8;
+                                *dst = fg_rgb | (u32::from(old_a.max(a)) << 24);
+                            } else {
+                                *dst = blend_px(*dst, rgb, a);
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        let inv_len_sq = 1.0 / len_sq;
+        let abs_dy = dy.abs();
+        let has_slope = abs_dy > 1e-3;
+        let slope = if has_slope { dx / dy } else { 0.0 };
+        let hx = if has_slope {
+            (pad * len_sq.sqrt() / abs_dy).min(x_max - x_min)
+        } else {
+            x_max - x_min
         };
-        if pts.len() < 2 {
+        let min_y = ay.min(by);
+        let max_y = ay.max(by);
+
+        for y in y0..y1 {
+            let py = y as f32 + 0.5;
+            let (rx0, rx1) = if has_slope {
+                let cy = py.clamp(min_y, max_y);
+                let xc = ax + (cy - ay) * slope;
+                (
+                    (xc - hx).floor().max(x_min) as usize,
+                    (xc + hx).ceil().min(x_max) as usize,
+                )
+            } else {
+                (x_min as usize, x_max as usize)
+            };
+            if rx0 >= rx1 {
+                continue;
+            }
+            let vy = py - ay;
+            let vy_dy = vy * dy;
+            let row = &mut self.pixels[y * w..y * w + w];
+            for x in rx0..rx1 {
+                let vx = (x as f32 + 0.5) - ax;
+                let t = ((vx * dx + vy_dy) * inv_len_sq).clamp(0.0, 1.0);
+                let ex = vx - dx * t;
+                let ey = vy - dy * t;
+                let d2 = ex * ex + ey * ey;
+                if d2 >= r_outer_sq {
+                    continue;
+                }
+                if d2 <= r_inner_sq {
+                    row[x] = fg_opaque;
+                } else {
+                    let cov = (r_outer - d2.sqrt()).min(max_cov);
+                    let a = (cov * 255.0 + 0.5) as u8;
+                    if a == 255 {
+                        row[x] = fg_opaque;
+                    } else if a > 0 {
+                        let dst = &mut row[x];
+                        if *dst == 0 {
+                            *dst = fg_rgb | (u32::from(a) << 24);
+                        } else if (*dst & 0x00FF_FFFF) == fg_rgb {
+                            let old_a = (*dst >> 24) as u8;
+                            *dst = fg_rgb | (u32::from(old_a.max(a)) << 24);
+                        } else {
+                            *dst = blend_px(*dst, rgb, a);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn polyline(&mut self, pts: &[(f32, f32)], width: f32, rgb: u32, dashed: bool) {
+        if pts.len() < 2 || width <= 0.0 {
             return;
         }
         let sc = self.scale;
-        let (mut l, mut t, mut r, mut b) = (x0, y0, x0, y0);
-        for &(x, y) in pts {
-            l = l.min(x);
-            t = t.min(y);
-            r = r.max(x);
-            b = b.max(y);
-        }
-        let ox = ((l + self.origin_x - width - 2.0) * sc)
-            .floor()
-            .clamp(0.0, self.w as f32) as usize;
-        let oy = ((t + self.origin_y - width - 2.0) * sc)
-            .floor()
-            .clamp(0.0, self.h as f32) as usize;
-        let ex = ((r + self.origin_x + width + 2.0) * sc)
-            .ceil()
-            .clamp(0.0, self.w as f32) as usize;
-        let ey = ((b + self.origin_y + width + 2.0) * sc)
-            .ceil()
-            .clamp(0.0, self.h as f32) as usize;
-        let (bw, bh) = (ex.saturating_sub(ox), ey.saturating_sub(oy));
-        if bw == 0 || bh == 0 {
-            return;
-        }
-        let mut pb = PathBuilder::new();
-        pb.move_to(
-            (x0 + self.origin_x) * sc - ox as f32,
-            (y0 + self.origin_y) * sc - oy as f32,
-        );
-        for &(x, y) in &pts[1..] {
-            pb.line_to(
-                (x + self.origin_x) * sc - ox as f32,
-                (y + self.origin_y) * sc - oy as f32,
-            );
-        }
-        let Some(path) = pb.finish() else {
-            return;
-        };
-        let mut rgba = vec![0u8; bw * bh * 4];
-        if let Some(mut pm) = PixmapMut::from_bytes(&mut rgba, bw as u32, bh as u32) {
-            let mut paint = Paint::default();
-            paint.set_color_rgba8(255, 255, 255, 255);
-            paint.anti_alias = true;
-            let mut stroke = Stroke {
-                width: width * sc,
-                line_cap: LineCap::Round,
-                line_join: LineJoin::Round,
-                ..Stroke::default()
-            };
-            if dashed {
-                stroke.dash = StrokeDash::new(vec![4.0 * sc, 3.0 * sc], 0.0);
+        let ox = self.origin_x;
+        let oy = self.origin_y;
+        let hr = (width * sc * 0.5).max(0.35);
+
+        if !dashed {
+            for pair in pts.windows(2) {
+                let (x0, y0) = pair[0];
+                let (x1, y1) = pair[1];
+                self.draw_aa_segment(
+                    (x0 + ox) * sc,
+                    (y0 + oy) * sc,
+                    (x1 + ox) * sc,
+                    (y1 + oy) * sc,
+                    hr,
+                    rgb,
+                );
             }
-            pm.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+            return;
         }
-        for (i, row_px) in rgba.chunks_exact(bw * 4).enumerate() {
-            let dst_start = (oy + i) * self.w as usize + ox;
-            let dst = &mut self.pixels[dst_start..dst_start + bw];
-            for (d, &[_, _, _, a]) in dst.iter_mut().zip(row_px.as_chunks::<4>().0.iter()) {
-                if a != 0 {
-                    *d = blend_px(*d, rgb, a);
+
+        let dash_len = 4.0 * sc;
+        let period = 7.0 * sc;
+        let mut phase = 0.0f32;
+        for pair in pts.windows(2) {
+            let ax = (pair[0].0 + ox) * sc;
+            let ay = (pair[0].1 + oy) * sc;
+            let bx = (pair[1].0 + ox) * sc;
+            let by = (pair[1].1 + oy) * sc;
+            let dx = bx - ax;
+            let dy = by - ay;
+            let seg_len = dx.hypot(dy);
+            if seg_len < 1e-4 {
+                continue;
+            }
+            let inv_len = 1.0 / seg_len;
+            let mut pos = 0.0f32;
+            while pos < seg_len {
+                let in_cycle = phase % period;
+                if in_cycle < dash_len {
+                    let take = (dash_len - in_cycle).min(seg_len - pos);
+                    let t0 = pos * inv_len;
+                    let t1 = (pos + take) * inv_len;
+                    self.draw_aa_segment(
+                        ax + dx * t0,
+                        ay + dy * t0,
+                        ax + dx * t1,
+                        ay + dy * t1,
+                        hr,
+                        rgb,
+                    );
+                    pos += take;
+                    phase += take;
+                } else {
+                    let skip = (period - in_cycle).min(seg_len - pos);
+                    pos += skip;
+                    phase += skip;
                 }
             }
         }
@@ -794,6 +1742,9 @@ impl Canvas {
             .round()
             .clamp(0.0, self.h as f32) as usize;
         let fade = (s * 180.0).max(1.0);
+        let mut bx0 = usize::MAX;
+        let mut bx1 = 0usize;
+        let mut by0 = usize::MAX;
         for pair in pts.windows(2) {
             let (x0, y0) = pair[0];
             let (x1, y1) = pair[1];
@@ -801,17 +1752,28 @@ impl Canvas {
             let r = (x1 + self.origin_x) * s;
             let start = l.round().clamp(0.0, self.w as f32) as usize;
             let end = r.round().clamp(0.0, self.w as f32) as usize;
+            if start < end {
+                bx0 = bx0.min(start);
+                bx1 = bx1.max(end);
+            }
             for x in start..end {
                 let t = ((x as f32 + 0.5 - l) / (r - l).max(0.001)).clamp(0.0, 1.0);
                 let top = (((y0 + (y1 - y0) * t) + self.origin_y) * s)
                     .round()
                     .clamp(0.0, bottom as f32) as usize;
+                if top < bottom {
+                    by0 = by0.min(top);
+                }
                 for y in top..bottom {
                     let p = &mut self.pixels[y * width + x];
                     let a = ((bottom - y) as f32 / fade * 62.0).min(74.0) as u8;
                     *p = blend_px(*p, rgb, a);
                 }
             }
+        }
+        if bx0 < bx1 && by0 < bottom {
+            let ch = cmd_hash4(0x08, bx0, by0, bx1, bottom, rgb, pts.len() as u32);
+            self.mark_ink_rect_cmd(bx0, by0, bx1, bottom, ch);
         }
     }
 
@@ -840,59 +1802,41 @@ impl Canvas {
         }
         let font = self.typeface(font, px);
         let spx = px * self.scale;
-        let f_main = &self.fonts[font as usize];
-        let f_sym = &self.fonts[3];
-        let primary = f_main.as_scaled(em(f_main, spx));
-        let symbols = f_sym.as_scaled(em(f_sym, spx));
+        let key_px = (spx * 16.0).round() as u32;
+        let font_slot = font as u8;
+        let mut atlas = self.atlas.borrow_mut();
+        let tidx = atlas.table_index(&self.fonts, font_slot, key_px, spx);
         let target_px = local_x * self.scale;
         let mut cx = 0.0f32;
         for (byte_idx, ch) in text.char_indices() {
-            let gid = primary.glyph_id(ch);
-            let adv = if gid.0 != 0 {
-                primary.h_advance(gid)
-            } else {
-                let sg = symbols.glyph_id(ch);
-                if sg.0 != 0 {
-                    symbols.h_advance(sg)
-                } else if let Some((_, fb, fg)) = resolve_fallback(ch) {
-                    fb.as_scaled(em(fb, spx)).h_advance(fg)
-                } else {
-                    primary.h_advance(primary.glyph_id(' '))
-                }
-            };
-            if target_px < cx + adv * 0.5 {
+            let g = atlas.get_or_rasterize(&self.fonts, tidx, font_slot, spx, ch);
+            if target_px < cx + g.advance * 0.5 {
                 return byte_idx;
             }
-            cx += adv;
+            cx += g.advance;
         }
         text.len()
     }
 
     fn run_span(&self, font: Font, px: f32, text: &str, width: f32, tail: bool) -> (usize, f32) {
+        if text.is_empty() {
+            return (0, 0.0);
+        }
         let font = self.typeface(font, px);
         let spx = px * self.scale;
-        let f_main = &self.fonts[font as usize];
-        let f_sym = &self.fonts[3];
-        let primary = f_main.as_scaled(em(f_main, spx));
-        let symbols = f_sym.as_scaled(em(f_sym, spx));
+        let key_px = (spx * 16.0).round() as u32;
+        let font_slot = font as u8;
+        let mut atlas = self.atlas.borrow_mut();
+        let tidx = atlas.table_index(&self.fonts, font_slot, key_px, spx);
+        let max_px = width * self.scale;
         let mut cursor = 0.0f32;
         let mut bytes = 0;
         let mut chars = text.chars();
         while let Some(ch) = if tail { chars.next_back() } else { chars.next() } {
-            let gid = primary.glyph_id(ch);
-            let adv = if gid.0 != 0 {
-                primary.h_advance(gid)
-            } else {
-                let sg = symbols.glyph_id(ch);
-                if sg.0 != 0 {
-                    symbols.h_advance(sg)
-                } else if let Some((_, fb, fg)) = resolve_fallback(ch) {
-                    fb.as_scaled(em(fb, spx)).h_advance(fg)
-                } else {
-                    primary.h_advance(primary.glyph_id(' '))
-                }
-            };
-            if (cursor + adv) / self.scale > width {
+            let adv = atlas
+                .get_or_rasterize(&self.fonts, tidx, font_slot, spx, ch)
+                .advance;
+            if cursor + adv > max_px {
                 break;
             }
             cursor += adv;
@@ -947,71 +1891,85 @@ impl Canvas {
         rgb: u32,
         text: &str,
     ) {
+        if text.is_empty() || clip_x0 >= clip_x1 || clip_y0 >= clip_y1 {
+            return;
+        }
         let font = self.typeface(font, px);
         let spx = px * self.scale;
         let key_px = (spx * 16.0).round() as u32;
-        let main = font as usize;
-        let f_main = &self.fonts[main];
-        let f_sym = &self.fonts[3];
-        let primary = f_main.as_scaled(em(f_main, spx));
-        let symbols = f_sym.as_scaled(em(f_sym, spx));
-        let baseline = ((y + self.origin_y) * self.scale
-            + (spx + primary.ascent() + primary.descent()) * 0.5)
-            .round() as i32;
+        let font_slot = font as u8;
+        let mut atlas = self.atlas.borrow_mut();
+        let tidx = atlas.table_index(&self.fonts, font_slot, key_px, spx);
+        let asc_desc = atlas.tables[tidx].ascent_plus_descent;
+        let baseline = ((y + self.origin_y) * self.scale + (spx + asc_desc) * 0.5).round() as i32;
         let mut cx = (x + self.origin_x) * self.scale;
+        let w = self.w as usize;
+        let fg_rgb = rgb & 0x00FF_FFFF;
+        let fg_opaque = fg_rgb | 0xFF00_0000;
+        let mut dirty_x0 = usize::MAX;
+        let mut dirty_y0 = usize::MAX;
+        let mut dirty_x1 = 0usize;
+        let mut dirty_y1 = 0usize;
 
         for ch in text.chars() {
-            let gid = primary.glyph_id(ch);
-            let (fidx, fb_ref, use_gid, adv) = if gid.0 != 0 {
-                (main, None, gid, primary.h_advance(gid))
-            } else {
-                let sg = symbols.glyph_id(ch);
-                if sg.0 != 0 {
-                    (3, None, sg, symbols.h_advance(sg))
-                } else if let Some((fi, fb, fg)) = resolve_fallback(ch) {
-                    (fi, Some(fb), fg, fb.as_scaled(em(fb, spx)).h_advance(fg))
-                } else {
-                    let sp = primary.glyph_id(' ');
-                    (main, None, sp, primary.h_advance(sp))
-                }
-            };
-            let g = self.glyphs.entry((fidx, key_px, use_gid)).or_insert_with(|| {
-                if let Some(fb_font) = fb_ref {
-                    rasterize_glyph(fb_font, use_gid, spx)
-                } else {
-                    rasterize_glyph(&self.fonts[fidx], use_gid, spx)
-                }
-            });
-            if let Some(gh) = g.alpha.len().checked_div(g.w) {
+            let g = atlas.get_or_rasterize(&self.fonts, tidx, font_slot, spx, ch);
+            let gw = usize::from(g.w);
+            let gh = usize::from(g.h);
+            if gw > 0 && gh > 0 {
                 let gx0 = cx.round() as i32 + g.left;
                 let gy0 = baseline + g.top;
-                if gx0 + g.w as i32 > clip_x0 && gx0 < clip_x1 {
-                    for row in 0..gh {
-                        let py = gy0 + row as i32;
-                        if py < clip_y0 || py >= clip_y1 {
-                            continue;
-                        }
-                        let dst_row = (py as usize) * (self.w as usize);
-                        let src_row = row * g.w;
-                        for col in 0..g.w {
-                            let px_i = gx0 + col as i32;
-                            if px_i < clip_x0 || px_i >= clip_x1 {
+                let r0 = (clip_y0 - gy0).max(0) as usize;
+                let r1 = (clip_y1 - gy0).min(gh as i32).max(0) as usize;
+                let c0 = (clip_x0 - gx0).max(0) as usize;
+                let c1 = (clip_x1 - gx0).min(gw as i32).max(0) as usize;
+                if r0 < r1 && c0 < c1 {
+                    let dx0 = (gx0 + c0 as i32) as usize;
+                    let dx1 = (gx0 + c1 as i32) as usize;
+                    let dy0 = (gy0 + r0 as i32) as usize;
+                    let dy1 = (gy0 + r1 as i32) as usize;
+                    dirty_x0 = dirty_x0.min(dx0);
+                    dirty_y0 = dirty_y0.min(dy0);
+                    dirty_x1 = dirty_x1.max(dx1);
+                    dirty_y1 = dirty_y1.max(dy1);
+                    let alpha_base = g.alpha_off as usize;
+                    let alpha_buf = &atlas.alpha_data;
+                    for row in r0..r1 {
+                        let py = (gy0 + row as i32) as usize;
+                        let dst_slice = &mut self.pixels[py * w + dx0..py * w + dx1];
+                        let src_start = alpha_base + row * gw + c0;
+                        let src_slice = &alpha_buf[src_start..src_start + (c1 - c0)];
+                        for (dst, &a) in dst_slice.iter_mut().zip(src_slice) {
+                            if a == 0 {
                                 continue;
                             }
-                            let a = g.alpha[src_row + col];
-                            if a > 0 {
-                                let dst = &mut self.pixels[dst_row + px_i as usize];
-                                *dst = if a == 255 {
-                                    rgb | 0xFF00_0000
-                                } else {
-                                    blend_px(*dst, rgb, a)
-                                };
+                            if a == 255 {
+                                *dst = fg_opaque;
+                            } else if *dst == 0 {
+                                *dst = fg_rgb | (u32::from(a) << 24);
+                            } else {
+                                *dst = blend_px(*dst, rgb, a);
                             }
                         }
                     }
                 }
             }
-            cx += adv;
+            cx += g.advance;
+        }
+        drop(atlas);
+        if dirty_x0 < dirty_x1 && dirty_y0 < dirty_y1 {
+            let mut th = cmd_hash4(
+                0x09,
+                dirty_x0,
+                dirty_y0,
+                dirty_x1,
+                dirty_y1,
+                rgb ^ (u32::from(font_slot) << 24) ^ key_px,
+                baseline as u32,
+            );
+            for b in text.as_bytes() {
+                th = (th ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            self.mark_ink_rect_cmd(dirty_x0, dirty_y0, dirty_x1, dirty_y1, th);
         }
     }
 
@@ -1160,56 +2118,90 @@ pub fn write_rgb_png(path: &std::path::Path, width: u32, height: u32, pixels: &[
     std::fs::write(path, png).map_err(|e| e.to_string())
 }
 
-fn rasterize_glyph<F: ab_glyph::Font>(fref: &F, use_gid: GlyphId, spx: f32) -> Glyph {
+fn rasterize_glyph_into<F: ab_glyph::Font>(
+    fref: &F,
+    use_gid: GlyphId,
+    spx: f32,
+    advance: f32,
+    atlas_buf: &mut Vec<u8>,
+) -> CachedGlyph {
     let face = fref.as_scaled(em(fref, spx));
     let glyph = use_gid.with_scale_and_position(face.scale(), point(0.0, 0.0));
     if let Some(og) = fref.outline_glyph(glyph) {
         let bb = og.px_bounds();
         let gw = (bb.width().ceil() as usize).max(1);
         let gh = (bb.height().ceil() as usize).max(1);
-        let mut alpha = vec![0u8; gw * gh];
+        let off = atlas_buf.len();
+        atlas_buf.resize(off + gw * gh, 0);
+        let dst = &mut atlas_buf[off..off + gw * gh];
         og.draw(|gx, gy, cov| {
-            if let Some(slot) = alpha.get_mut((gy as usize) * gw + (gx as usize)) {
+            if let Some(slot) = dst.get_mut((gy as usize) * gw + (gx as usize)) {
                 *slot = (cov * 255.0).round().clamp(0.0, 255.0) as u8;
             }
         });
-        Glyph {
+        CachedGlyph {
+            advance,
             left: bb.min.x.floor() as i32,
             top: bb.min.y.floor() as i32,
-            w: gw,
-            alpha,
+            w: gw.min(u16::MAX as usize) as u16,
+            h: gh.min(u16::MAX as usize) as u16,
+            alpha_off: off as u32,
         }
     } else {
-        Glyph {
+        CachedGlyph {
+            advance,
             left: 0,
             top: 0,
             w: 0,
-            alpha: Vec::new(),
+            h: 0,
+            alpha_off: 0,
         }
     }
 }
 
+#[inline(always)]
+fn cmd_hash4(tag: u64, x0: usize, y0: usize, x1: usize, y1: usize, a: u32, b: u32) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ tag;
+    h = (h ^ ((x0 as u64) | ((y0 as u64) << 16) | ((x1 as u64) << 32) | ((y1 as u64) << 48)))
+        .wrapping_mul(0x94d0_49bb_1331_11eb);
+    h = (h ^ (u64::from(a) | (u64::from(b) << 32))).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^ (h >> 31)
+}
+
+#[inline(always)]
 pub fn blend_px(bg: u32, fg: u32, alpha: u8) -> u32 {
-    let ba = bg >> 24;
-    if ba == 0 && alpha > 0 {
-        return (fg & 0x00FF_FFFF) | (u32::from(alpha) << 24);
-    }
-    if ba < 255 {
-        let a = u32::from(alpha);
-        let b = ba * (255 - a);
-        let weight = a * 255 + b;
-        if weight == 0 {
-            return 0;
-        }
-        let ch = |n: u32| ((((fg >> n) & 255) * a * 255 + ((bg >> n) & 255) * b + weight / 2) / weight) << n;
-        return (((weight + 127) / 255) << 24) | ch(16) | ch(8) | ch(0);
-    }
     let a = u32::from(alpha);
-    let inv = 255 - a;
-    let r = (((bg >> 16) & 0xFF) * inv + ((fg >> 16) & 0xFF) * a) / 255;
-    let g = (((bg >> 8) & 0xFF) * inv + ((fg >> 8) & 0xFF) * a) / 255;
-    let b = ((bg & 0xFF) * inv + ((fg & 0xFF) * a)) / 255;
-    0xFF00_0000 | (r << 16) | (g << 8) | b
+    if a == 0 {
+        return bg;
+    }
+    if a == 255 {
+        return fg | 0xFF00_0000;
+    }
+    let ba = bg >> 24;
+    if ba == 0 {
+        return (fg & 0x00FF_FFFF) | (a << 24);
+    }
+    if ba == 255 {
+        let inv = 255 - a;
+        let rb = ((bg & 0x00FF_00FF) * inv + (fg & 0x00FF_00FF) * a) + 0x0080_0080;
+        let rb = ((rb + ((rb >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+        let g = (((bg >> 8) & 0xFF) * inv + ((fg >> 8) & 0xFF) * a) + 128;
+        let g = (g + (g >> 8)) >> 8;
+        return 0xFF00_0000 | rb | (g << 8);
+    }
+    let b = ba * (255 - a);
+    let a255 = a * 255;
+    let weight = a255 + b;
+    if weight == 0 {
+        return 0;
+    }
+    let half = weight >> 1;
+    let r = ((((fg >> 16) & 255) * a255 + ((bg >> 16) & 255) * b + half) / weight) << 16;
+    let g = ((((fg >> 8) & 255) * a255 + ((bg >> 8) & 255) * b + half) / weight) << 8;
+    let bl = ((fg & 255) * a255 + (bg & 255) * b + half) / weight;
+    let w128 = weight + 128;
+    let out_a = (w128 + (w128 >> 8)) >> 8;
+    (out_a << 24) | r | g | bl
 }
 
 #[cfg(test)]

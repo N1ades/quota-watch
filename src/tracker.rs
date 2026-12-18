@@ -328,6 +328,27 @@ impl DashboardSnapshot {
         &self.buckets[id.index()]
     }
 
+    /// Returns true when two snapshots would render identically (ignoring wall-clock `updated_at`
+    /// and sub-minute `sync.last_sync_ts` drift) so idle background polls never trigger redraws.
+    pub fn same_visible_state(&self, other: &Self) -> bool {
+        self.connected == other.connected
+            && self.status == other.status
+            && self.hub_port == other.hub_port
+            && self.ls_version == other.ls_version
+            && self.buckets == other.buckets
+            && self.weekly_slices == other.weekly_slices
+            && self.token_pricing == other.token_pricing
+            && self.chat_telemetry == other.chat_telemetry
+            && self.completed_cycles == other.completed_cycles
+            && self.timeline == other.timeline
+            && self.events == other.events
+            && self.update == other.update
+            && self.sync.enabled == other.sync.enabled
+            && self.sync.ok == other.sync.ok
+            && self.sync.status == other.sync.status
+            && self.sync.peers == other.sync.peers
+    }
+
     pub fn pricing_for(&self, group: ModelGroup) -> TokenPricing {
         self.token_pricing[group as usize]
     }

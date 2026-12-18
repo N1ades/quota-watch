@@ -378,6 +378,7 @@ pub fn draw(
     for (i, m) in shares_wk.iter().take(6).enumerate() {
         let ry = th_y + 24.0 + i as f32 * row_h;
         let row_r = Rect::new(mx - 4.0, ry + 1.0, mw + 8.0, row_h - 2.0);
+        cv.register_hover_zone(row_r);
         let rhov = row_r.contains(inp.mx, inp.my);
         let rht = anim_step(anim_key(0x7eb0 + i as u64, row_r), if rhov { 1.0 } else { 0.0 }, 24.0);
         if rht > 0.02 {

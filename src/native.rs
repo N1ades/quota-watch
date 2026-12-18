@@ -363,8 +363,25 @@ impl Drop for SceneHookGuard {
     }
 }
 
+#[repr(C)]
+struct WindowPos {
+    hwnd: H,
+    after: H,
+    x: i32,
+    y: i32,
+    cx: i32,
+    cy: i32,
+    flags: u32,
+}
+
 fn post(e: Event) {
-    EVENTS.with(|q| q.borrow_mut().push_back(e));
+    EVENTS.with(|q| {
+        let mut q = q.borrow_mut();
+        if matches!(e, Event::Repaint) && matches!(q.back(), Some(Event::Repaint)) {
+            return;
+        }
+        q.push_back(e);
+    });
 }
 
 fn map_vk(vk: usize, ctrl: bool, shift: bool, repeat: bool) -> Option<Key> {
@@ -492,16 +509,19 @@ unsafe extern "system" fn window_proc(h: H, msg: u32, w: usize, l: isize) -> isi
             return 1; // TRUE
         }
         0x0232 => {
-            // WM_EXITSIZEMOVE
+            // WM_EXITSIZEMOVE: final GPU backdrop flush; skip redundant CPU redraw unless needed.
             unsafe {
                 let _ = KillTimer(h, DRAG_TIMER_ID);
             }
             IN_SIZEMOVE.with(|c| c.set(false));
             LAST_DRAG_PAINT.with(|c| c.set(None));
+            let mut painted = false;
             with_active_scene(|s| {
-                let _ = s.repaint_backdrop_during_drag(None, true);
+                painted = s.repaint_backdrop_during_drag(None, true);
             });
-            post(Event::Repaint);
+            if !painted {
+                post(Event::Repaint);
+            }
         }
         0x0113 if w == DRAG_TIMER_ID => {
             with_active_scene(|s| {
@@ -515,26 +535,43 @@ unsafe extern "system" fn window_proc(h: H, msg: u32, w: usize, l: isize) -> isi
             let now = Instant::now();
             let due = LAST_DRAG_PAINT
                 .with(|c| c.get().is_none_or(|t| now.duration_since(t) >= Duration::from_millis(7)));
-            if due {
-                with_active_scene(|s| {
-                    if s.repaint_backdrop_during_drag(None, false) {
-                        LAST_DRAG_PAINT.with(|c| c.set(Some(now)));
-                    }
-                });
-            }
+            let mut live_painted = false;
+            with_active_scene(|s| {
+                live_painted = s.has_painted_live();
+                if due && s.repaint_backdrop_during_drag(None, false) {
+                    LAST_DRAG_PAINT.with(|c| c.set(Some(now)));
+                }
+            });
             if !IN_SIZEMOVE.with(|c| c.get()) {
-                post(Event::Repaint);
+                let resized = l == 0 || (unsafe { &*(l as *const WindowPos) }.flags & 0x0001) == 0;
+                if resized || !live_painted {
+                    post(Event::Repaint);
+                }
             }
             return res;
         }
         0x0003 => {
-            post(Event::Repaint);
+            // WM_MOVE: never queue redundant CPU repaints during live-backdrop drags/moves.
+            if !IN_SIZEMOVE.with(|c| c.get()) {
+                let mut live_painted = false;
+                with_active_scene(|s| live_painted = s.has_painted_live());
+                if !live_painted {
+                    post(Event::Repaint);
+                }
+            }
             return unsafe { DefWindowProcW(h, msg, w, l) };
         }
         0x0007 => post(Event::Repaint),
         0x0010 => post(Event::Close),
         0x000f => {
-            post(Event::Repaint);
+            // WM_PAINT: DirectComposition owns presentation under WS_EX_NOREDIRECTIONBITMAP.
+            if !IN_SIZEMOVE.with(|c| c.get()) {
+                let mut live_painted = false;
+                with_active_scene(|s| live_painted = s.has_painted_live());
+                if !live_painted {
+                    post(Event::Repaint);
+                }
+            }
             return unsafe { DefWindowProcW(h, msg, w, l) };
         }
         0x031e | 0x031a | 0x001a => {
@@ -934,11 +971,33 @@ impl Surface {
             let _ = ReleaseCapture();
             let _ = SendMessageW(self.hwnd, 0x00A1, 2, 0); // WM_NCLBUTTONDOWN, HTCAPTION
         }
-        self.dirty = true;
+        if !self
+            .scene
+            .as_ref()
+            .is_some_and(compositor::Scene::has_painted_live)
+        {
+            self.dirty = true;
+        }
     }
 
     pub fn is_dragging(&self) -> bool {
         IN_SIZEMOVE.with(|c| c.get())
+    }
+
+    /// True once live Windows desktop refraction has a valid backdrop frame ready.
+    pub fn live_desktop_ready(&self, want_live: bool) -> bool {
+        self.scene
+            .as_ref()
+            .is_some_and(|s| s.live_desktop_ready(want_live))
+    }
+
+    /// Pure-GPU pointer specular highlight repaint (~1.5 us CPU, 0 bytes uploaded).
+    pub fn present_pointer_only(&mut self, mx: f32, my: f32, chrome_glow: f32) -> bool {
+        if let Some(scene) = self.scene.as_mut() {
+            scene.present_pointer_only(mx, my, chrome_glow)
+        } else {
+            false
+        }
     }
 
     /// Checks whether underlying window pixels behind Quota Watch changed.

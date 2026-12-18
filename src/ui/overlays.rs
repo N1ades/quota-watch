@@ -87,6 +87,33 @@ fn rect_union(a: Rect, b: Rect) -> Rect {
     Rect::new(x0, y0, x1 - x0, y1 - y0)
 }
 
+/// Conservative bounding rect for any open modal sheet (plus popover & entrance animation margin)
+/// so `Canvas` skips rasterizing `surfaces` outside the modal when `live_desktop` is active.
+pub fn modal_backdrop_clip(ui: &UiState, lw: f32, lh: f32) -> Option<Rect> {
+    if ui.modal_drag_anchor.is_some() {
+        return None;
+    }
+    let (mw, mh) = match ui.overlay {
+        Overlay::Appearance => (760.0, 520.0),
+        Overlay::Options => (496.0, 488.0),
+        Overlay::Updates => (496.0, 336.0),
+        Overlay::None => return None,
+    };
+    let base_x = (lw - mw) * 0.5;
+    let base_y = (lh - mh) * 0.5;
+    let ox = ui.modal_offset.0.clamp(160.0 - mw - base_x, lw - 160.0 - base_x);
+    let oy = ui.modal_offset.1.clamp(8.0 - base_y, lh - 64.0 - base_y);
+    let modal = Rect::new(base_x + ox, base_y + oy, mw, mh);
+    let union = if ui.overlay == Overlay::Appearance
+        && let Some(s) = ui.color_popup
+    {
+        rect_union(modal, color_popover_rect(modal, s.min(COLOR_SLOT_COUNT - 1), lw, lh))
+    } else {
+        modal
+    };
+    Some(union.inflate(10.0))
+}
+
 pub fn draw(
     cv: &mut Canvas,
     p: Paint,
@@ -209,10 +236,25 @@ pub fn draw(
         modal.h + sheet_inset * 2.0,
     );
 
-    if !p.solid {
-        cv.snapshot_backdrop_region(vis_modal);
+    if cv.live_desktop && !p.solid && active_pop.is_none() {
+        cv.disable_surfaces();
+        if ui.modal_backdrop_reused && enter_t >= 0.995 && ui.modal_drag_anchor.is_none() && cv.reuse_cached_overlay_bg() {
+            cv.cut_ink(vis_modal, 18.0);
+        } else {
+            cv.snapshot_and_cut_modal(vis_modal, 18.0, true);
+            if enter_t >= 0.995 && ui.modal_drag_anchor.is_none() {
+                ui.modal_backdrop_key = ui.modal_backdrop_pending_key;
+            } else {
+                ui.modal_backdrop_key = 0;
+            }
+        }
+    } else {
+        ui.modal_backdrop_key = 0;
+        if !p.solid {
+            cv.snapshot_backdrop_region(vis_modal);
+        }
+        cv.cut_ink(vis_modal, 18.0);
     }
-    cv.cut_ink(vis_modal, 18.0);
     let sheet_bg = if p.dark {
         theme::blend(p.panel, p.bg, 0.18)
     } else {
@@ -1040,10 +1082,15 @@ fn draw_color_popover(
         pop.h + inset * 2.0,
     );
 
-    if !p.solid {
-        cv.snapshot_backdrop_region(vis_pop);
+    if cv.live_desktop && !p.solid {
+        cv.disable_surfaces();
+        cv.snapshot_and_cut_modal(vis_pop, 16.0, true);
+    } else {
+        if !p.solid {
+            cv.snapshot_backdrop_region(vis_pop);
+        }
+        cv.cut_ink(vis_pop, 16.0);
     }
-    cv.cut_ink(vis_pop, 16.0);
     let pop_bg = if p.dark {
         theme::blend(p.panel, p.bg, 0.10)
     } else {

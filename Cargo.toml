@@ -1,6 +1,6 @@
 [package]
 name = "quota-watch"
-version = "0.3.7"
+version = "0.3.8"
 edition = "2024"
 description = "Native Windows Liquid Glass tray monitor, peer sync, and billing split for Google Antigravity quotas"
 license = "MIT"

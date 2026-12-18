@@ -362,6 +362,7 @@ fn run_loop(shared: Arc<(Mutex<Shared>, Condvar)>, notify_tip: impl Fn()) {
 
             let (lock, _) = &*shared;
             let mut guard = lock.lock().unwrap();
+            let prev_snap = (!do_reset).then(|| guard.tracker.snapshot());
             if do_reset {
                 guard.tracker.reset_stats();
             }
@@ -375,7 +376,12 @@ fn run_loop(shared: Arc<(Mutex<Shared>, Condvar)>, notify_tip: impl Fn()) {
                     guard.tracker.set_disconnected(err);
                 }
             }
-            guard.generation = guard.generation.wrapping_add(1).max(1);
+            let visible_changed = prev_snap
+                .as_ref()
+                .is_none_or(|prev| !prev.same_visible_state(&guard.tracker.snapshot()));
+            if visible_changed {
+                guard.generation = guard.generation.wrapping_add(1).max(1);
+            }
             let new_tip = guard.tracker.tray_tip();
             if new_tip != guard.tray_tip {
                 guard.tray_tip = new_tip;
@@ -395,15 +401,29 @@ fn run_loop(shared: Arc<(Mutex<Shared>, Condvar)>, notify_tip: impl Fn()) {
             };
             let result = sync::sync_now(&sync_cfg, &snap_for_sync, time_util::now_utc());
             let mut guard = shared.0.lock().unwrap();
-            match result {
-                Ok(next_sync) => guard.sync_snap = next_sync,
+            let sync_changed = match result {
+                Ok(next_sync) => {
+                    let changed = guard.sync_snap.enabled != next_sync.enabled
+                        || guard.sync_snap.ok != next_sync.ok
+                        || guard.sync_snap.status != next_sync.status
+                        || guard.sync_snap.peers != next_sync.peers
+                        || (guard.sync_snap.last_sync_ts == 0 && next_sync.last_sync_ts > 0);
+                    guard.sync_snap = next_sync;
+                    changed
+                }
                 Err(err) => {
+                    let changed = !guard.sync_snap.enabled
+                        || guard.sync_snap.ok
+                        || guard.sync_snap.status != err;
                     guard.sync_snap.enabled = true;
                     guard.sync_snap.ok = false;
                     guard.sync_snap.status = err;
+                    changed
                 }
+            };
+            if sync_changed {
+                guard.generation = guard.generation.wrapping_add(1).max(1);
             }
-            guard.generation = guard.generation.wrapping_add(1).max(1);
         }
 
         if tip_changed {

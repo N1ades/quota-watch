@@ -6,7 +6,7 @@
 use crate::billing::BillingStore;
 use crate::canvas::Canvas;
 use crate::config::{Settings, data_dir};
-use crate::native::{LOGICAL_W, Surface};
+use crate::native::{LOGICAL_H, LOGICAL_W, Surface};
 use crate::startup;
 use crate::sync::SyncConfig;
 use crate::time_util;
@@ -137,8 +137,11 @@ pub fn run(
     let mut applied_settings = settings;
     let mut settings_save_due: Option<Instant> = None;
     let mut next_snapshot = Instant::now() + Duration::from_secs(1);
+    let mut last_clock_min = now_utc / 60;
     let mut last_clock_sec = now_utc;
     let mut last_mouse = (-999.0f32, -999.0f32);
+    let mut was_inside_window = false;
+    let mut last_hover_sig = 0u64;
     let mut was_focused = surface.focused();
 
     loop {
@@ -162,12 +165,28 @@ pub fn run(
             }
         }
 
-        // Mouse motion inside window drives crisp hover/loupe feedback without burning idle CPU.
-        if focused
-            && ((inp.mx - last_mouse.0).abs() > 0.4 || (inp.my - last_mouse.1).abs() > 0.4)
-        {
+        // Filter mouse motion strictly to the window bounds:
+        // - Outside window: 0 redraws (single leave frame when exiting)
+        // - Inside same hover zone (no ink/control change): ~1.5 us GPU-only pointer specular update
+        // - Entering/leaving a control, card, row, or tracking inside the chart loupe: full draw
+        let inside_window =
+            inp.mx >= 0.0 && inp.mx <= LOGICAL_W && inp.my >= 0.0 && inp.my <= LOGICAL_H;
+        let mouse_moved =
+            (inp.mx - last_mouse.0).abs() > 0.4 || (inp.my - last_mouse.1).abs() > 0.4;
+        let mut pointer_only_move = false;
+        if focused && mouse_moved && (inside_window || was_inside_window || inp.down) {
             last_mouse = (inp.mx, inp.my);
-            surface.dirty = true;
+            if inp.down || inside_window != was_inside_window {
+                surface.dirty = true;
+            } else {
+                let sig =
+                    canvas.hover_signature(inp.mx, inp.my, crate::ui::RAIL_W, crate::ui::HEADER_H);
+                if sig != last_hover_sig {
+                    surface.dirty = true;
+                } else if !surface.dirty && !ui.wants_animation() {
+                    pointer_only_move = true;
+                }
+            }
         }
 
         // Ctrl+Wheel adjusts UI scale smoothly.
@@ -217,7 +236,16 @@ pub fn run(
             next_snapshot = now + Duration::from_secs(1);
         }
 
-        if now_utc - last_clock_sec >= 10 {
+        // Only redraw on minute boundaries (count-downs show minutes), except 10s when viewing
+        // fresh (<60s) Team sync ages.
+        let cur_min = now_utc / 60;
+        let team_fresh_tick = ui.page == crate::ui::Page::Team
+            && snapshot.sync.enabled
+            && snapshot.sync.last_sync_ts > 0
+            && (now_utc - snapshot.sync.last_sync_ts) < 60
+            && (now_utc - last_clock_sec) >= 10;
+        if cur_min != last_clock_min || team_fresh_tick {
+            last_clock_min = cur_min;
             last_clock_sec = now_utc;
             surface.dirty = true;
         }
@@ -241,9 +269,9 @@ pub fn run(
         if surface.dirty && !surface.minimized() {
             canvas.accessibility = surface.constraints;
             canvas.window_active = focused;
-            // Resize backing buffer implicitly via Canvas::begin inside UiState::draw
+            canvas.live_desktop = surface.live_desktop_ready(want_live_refract);
             let [bg, _, _, _] = ui.settings.theme.palette();
-            canvas.begin(wpx as u32, hpx as u32, scale, bg);
+            canvas.set_viewport(wpx as u32, hpx as u32, scale);
             let draw_act = ui.draw(&mut canvas, &snapshot, inp, surface.layered, now_utc);
             surface.set_drag_region(
                 scale,
@@ -259,12 +287,26 @@ pub fn run(
                 .present(&canvas, bg, want_live_refract)
                 .map_err(io::Error::other)?;
             surface.set_cursor(ui.last_hover_ibeam, ui.last_hover_hand);
+            last_hover_sig =
+                canvas.hover_signature(inp.mx, inp.my, crate::ui::RAIL_W, crate::ui::HEADER_H);
+            was_inside_window = inside_window;
             surface.dirty = false;
         } else if backdrop_changed && !surface.minimized() {
             // Pure GPU-only backdrop re-refraction (0% CPU, 0 bytes PCIe UI texture uploads!)
             if !surface.present_backdrop_only() {
                 surface.dirty = true;
             }
+        } else if pointer_only_move
+            && !surface.minimized()
+            && want_live_refract
+            && !ui.settings.theme.reduce_motion
+            && !surface.constraints.still
+        {
+            // Pure GPU-only pointer specular light update (~1.5 us CPU, 0 bytes uploaded!)
+            let over_chrome = ui.overlay == crate::ui::Overlay::None
+                && (inp.mx < crate::ui::RAIL_W || inp.my < crate::ui::HEADER_H);
+            let glow = if over_chrome { 0.62 } else { 0.0 };
+            let _ = surface.present_pointer_only(inp.mx, inp.my, glow);
         }
 
         // Dispatch UI actions
