@@ -187,7 +187,7 @@ pub fn discover_hub_in(
             .map_or(0, |d| d.as_secs());
         candidates.push((mtime, path));
     }
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
     for (_, path) in candidates {
         let Ok(raw) = fs::read_to_string(&path) else {
             continue;
@@ -413,10 +413,7 @@ fn parse_http_response(raw: &[u8]) -> Result<String, String> {
 
 fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
-    loop {
-        let Some(pos) = data.windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
+    while let Some(pos) = data.windows(2).position(|w| w == b"\r\n") {
         let size_str = std::str::from_utf8(&data[..pos])
             .map_err(|_| "Bad chunk size")?
             .split(';')

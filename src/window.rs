@@ -1,6 +1,6 @@
 //! Liquid Glass desktop window controller (`--window-child`).
 //! Connects the Win32 DirectComposition/D3D11 host (`native::Surface`),
-//! 3-plane software rasterizer (`canvas::Canvas`), UI shell (`ui::UiState`),
+//! 4-plane software rasterizer (`canvas::Canvas`), UI shell (`ui::UiState`),
 //! and background collector IPC (`ui_pipe::WindowClient`).
 
 use crate::billing::BillingStore;
@@ -113,7 +113,7 @@ pub fn run(
     let offset_secs = startup::local_utc_offset_secs();
     let now_utc = time_util::now_utc();
     let mut surface = Surface::new(settings.ui_scale).map_err(io::Error::other)?;
-    surface.apply_frame_chrome(settings.theme);
+    surface.apply_frame_chrome(&settings.theme);
 
     let mut canvas = Canvas::new().map_err(io::Error::other)?;
     let mut ui = UiState::new(
@@ -147,9 +147,14 @@ pub fn run(
     loop {
         let now = Instant::now();
         let now_utc = time_util::now_utc();
-        let Some((mut inp, keys, chars)) = surface.poll(ui.active_edit.is_some()) else {
+        let Some(frame) = surface.poll(ui.is_editing()) else {
             break;
         };
+        let mut inp = frame.input;
+        ui.ime_preedit = frame.ime_preedit;
+        if frame.blurred {
+            ui.on_blur();
+        }
         // Read window size & DPI scale AFTER `poll()` so cross-monitor `WM_DPICHANGED` drops
         // render immediately at the destination monitor's exact DPI with zero 1-frame zoom jump!
         let (wpx, hpx) = surface.size();
@@ -190,7 +195,7 @@ pub fn run(
         }
 
         // Ctrl+Wheel adjusts UI scale smoothly.
-        if inp.wheel != 0.0 && inp.ctrl && ui.active_edit.is_none() {
+        if inp.wheel != 0.0 && inp.ctrl && !ui.is_editing() {
             if ui.step_scale(if inp.wheel > 0.0 { 1 } else { -1 }, now) {
                 surface.dirty = true;
             }
@@ -198,11 +203,11 @@ pub fn run(
         }
 
         let mut action = UiAction::None;
-        for ch in chars {
+        for ch in frame.chars {
             ui.on_char(ch, now);
             surface.dirty = true;
         }
-        for key in keys {
+        for key in frame.keys {
             let clip = if key == crate::native::Key::Paste {
                 arboard::Clipboard::new()
                     .ok()
@@ -303,10 +308,7 @@ pub fn run(
             && !surface.constraints.still
         {
             // Pure GPU-only pointer specular light update (~1.5 us CPU, 0 bytes uploaded!)
-            let over_chrome = ui.overlay == crate::ui::Overlay::None
-                && (inp.mx < crate::ui::RAIL_W || inp.my < crate::ui::HEADER_H);
-            let glow = if over_chrome { 0.62 } else { 0.0 };
-            let _ = surface.present_pointer_only(inp.mx, inp.my, glow);
+            let _ = surface.present_pointer_only(inp.mx, inp.my);
         }
 
         // Dispatch UI actions
@@ -452,7 +454,9 @@ pub fn run(
             }
             UiAction::CopyScreenshot => {
                 match surface.copy_screenshot_to_clipboard() {
-                    Ok(()) => ui.set_notice("Copied refracted Liquid Glass screenshot to clipboard.", now),
+                    Ok(()) => {
+                        ui.set_notice("Copied refracted Liquid Glass screenshot to clipboard.", now)
+                    }
                     Err(e) => ui.set_notice(format!("Screenshot failed: {e}"), now),
                 }
                 surface.dirty = true;
@@ -474,7 +478,7 @@ pub fn run(
                 || applied_settings.group != ui.settings.group;
 
             if theme_changed {
-                surface.apply_frame_chrome(ui.settings.theme);
+                surface.apply_frame_chrome(&ui.settings.theme);
             }
             if scale_changed {
                 surface.resize_for_scale(ui.settings.ui_scale);
@@ -500,7 +504,7 @@ pub fn run(
             Duration::from_millis(250)
         } else if want_live_refract {
             Duration::from_millis(if focused { 33 } else { 66 })
-        } else if focused && ui.active_edit.is_some() && !ui.settings.theme.reduce_motion {
+        } else if focused && ui.is_editing() && !ui.settings.theme.reduce_motion {
             Duration::from_millis(90)
         } else if !focused {
             Duration::from_millis(250)

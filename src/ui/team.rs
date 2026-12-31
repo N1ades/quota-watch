@@ -2,8 +2,8 @@
 //! and multi-member quota pool breakdown bars.
 
 use super::{
-    EditField, Paint, UiAction, UiState, anim_key, anim_step, draw_btn, draw_card, draw_input,
-    draw_segment, draw_toggle, group_index, group_tabs, spring_step,
+    EditField, Paint, UiAction, UiState, anim_key, draw_btn, draw_card, draw_input, draw_segment,
+    draw_toggle, group_index, group_tabs,
 };
 use crate::antigravity::BucketId;
 use crate::canvas::{Canvas, Font, GlassCorner, GlassKind, Rect};
@@ -28,7 +28,7 @@ pub fn draw(
 
     // ── Top status bar ──
     let sw_r = Rect::new(area.x, area.y + 3.0, 142.0, 28.0);
-    if draw_toggle(cv, p, sw_r, "Team sync", ui.sync_cfg.enabled, inp) {
+    if draw_toggle(ui, cv, p, sw_r, "Team sync", ui.sync_cfg.enabled, inp) {
         ui.commit_edit();
         ui.sync_cfg.enabled = !ui.sync_cfg.enabled;
         if ui.sync_cfg.enabled && ui.sync_cfg.group_code.trim().len() < 8 {
@@ -64,6 +64,7 @@ pub fn draw(
     let tabs = group_tabs(snap);
     let grp_r = Rect::new(area.x + area.w - 280.0, area.y + 2.0, 280.0, 30.0);
     if let Some(idx) = draw_segment(
+        ui,
         cv,
         p,
         grp_r,
@@ -87,7 +88,7 @@ pub fn draw(
 
     // ── Left Card: Group Setup & Identity ──
     let left_card = Rect::new(area.x, top_y, left_w, body_h);
-    draw_card(cv, p, left_card);
+    draw_card(ui, cv, p, left_card, inp);
     let lx = left_card.x + 18.0;
     let lw = left_card.w - 36.0;
     let mut y = left_card.y + 18.0;
@@ -126,7 +127,7 @@ pub fn draw(
         }
     }
     let cur_col_idx = ui.sync_cfg.color_idx % 6;
-    let (sel_f, sel_vel) = spring_step(0x7e20_0001, f32::from(cur_col_idx), 340.0, 25.0);
+    let (sel_f, sel_vel) = ui.kit.anim.spring(0x7e20_0001, f32::from(cur_col_idx), 340.0, 25.0);
     let sel_cx = lx + 14.0 + sel_f * 34.0;
     let sel_speed = sel_vel.abs();
     let sel_motion = (sel_speed / 12.0).clamp(0.0, 1.0);
@@ -159,8 +160,8 @@ pub fn draw(
         let col = sync::peer_color(i, p.dark);
         let selected = cur_col_idx == i;
         let hov = hit.contains(inp.mx, inp.my);
-        let ht = anim_step(0x7e00 + u64::from(i), if hov { 1.0 } else { 0.0 }, 24.0);
-        let pt = anim_step(
+        let ht = ui.kit.anim.step(0x7e00 + u64::from(i), if hov { 1.0 } else { 0.0 }, 24.0);
+        let pt = ui.kit.anim.step(
             0x7e10 + u64::from(i),
             if hov && inp.down { 1.0 } else { 0.0 },
             34.0,
@@ -204,6 +205,7 @@ pub fn draw(
 
     let half_w = (lw - 10.0) * 0.5;
     if draw_btn(
+        ui,
         cv,
         p,
         Rect::new(lx, y, half_w, 30.0),
@@ -220,6 +222,7 @@ pub fn draw(
         act = UiAction::ApplySync;
     }
     if draw_btn(
+        ui,
         cv,
         p,
         Rect::new(lx + half_w + 10.0, y, half_w, 30.0),
@@ -249,6 +252,7 @@ pub fn draw(
 
     let save_w = lw - 104.0;
     if draw_btn(
+        ui,
         cv,
         p,
         Rect::new(lx, y, save_w, 34.0),
@@ -272,6 +276,7 @@ pub fn draw(
     }
     let confirming_leave = ui.confirm_leave_until.is_some_and(|t| inp.now < t);
     if draw_btn(
+        ui,
         cv,
         p,
         Rect::new(lx + save_w + 10.0, y, 94.0, 34.0),
@@ -296,7 +301,7 @@ pub fn draw(
     let rx = area.x + left_w + gap;
     let members_h = 286.0;
     let members_card = Rect::new(rx, top_y, right_w, members_h);
-    draw_card(cv, p, members_card);
+    draw_card(ui, cv, p, members_card, inp);
 
     let (b5, bwk) = match ui.settings.group {
         ModelGroup::Gemini => (BucketId::Gemini5h, BucketId::GeminiWeekly),
@@ -380,7 +385,7 @@ pub fn draw(
         let row_r = Rect::new(mx - 4.0, ry + 1.0, mw + 8.0, row_h - 2.0);
         cv.register_hover_zone(row_r);
         let rhov = row_r.contains(inp.mx, inp.my);
-        let rht = anim_step(anim_key(0x7eb0 + i as u64, row_r), if rhov { 1.0 } else { 0.0 }, 24.0);
+        let rht = ui.kit.anim.step(anim_key(0x7eb0 + i as u64, row_r), if rhov { 1.0 } else { 0.0 }, 24.0);
         if rht > 0.02 {
             cv.rounded_ink(row_r, 7.0, p.fg, (13.0 * rht) as u8);
         }
@@ -390,7 +395,7 @@ pub fn draw(
         let col = if m.is_self {
             p.accent
         } else if m.is_other {
-            p.family
+            p.secondary
         } else {
             sync::peer_color(m.color_idx, p.dark)
         };
@@ -477,7 +482,7 @@ pub fn draw(
     let bars_y = top_y + members_h + 16.0;
     let bars_h = body_h - members_h - 16.0;
     let bars_card = Rect::new(rx, bars_y, right_w, bars_h);
-    draw_card(cv, p, bars_card);
+    draw_card(ui, cv, p, bars_card, inp);
 
     let bx = bars_card.x + 18.0;
     let bw = bars_card.w - 36.0;
@@ -539,7 +544,7 @@ pub fn draw(
                 let col = if m.is_self {
                     p.accent
                 } else if m.is_other {
-                    p.family
+                    p.secondary
                 } else {
                     sync::peer_color(m.color_idx, p.dark)
                 };
@@ -552,6 +557,7 @@ pub fn draw(
             if pw >= 1.5 {
                 cv.hatched_ink(
                     Rect::new(cursor, bar.y, pw, bar.h),
+                    3.0,
                     theme::blend(p.panel, p.fg, 0.34),
                     p.panel,
                 );

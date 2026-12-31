@@ -2,8 +2,8 @@
 //! empirical token pricing, actionable cache-miss alert banner, and context growth chart.
 
 use super::{
-    Paint, UiAction, UiState, anim_key, anim_step, draw_card, draw_scrollbar, draw_segment,
-    range_index, sort_chats, spring_step_px,
+    Paint, UiAction, UiState, anim_key, draw_card, draw_scrollbar, draw_segment, range_index,
+    sort_chats,
 };
 use crate::canvas::{Canvas, Font, GlassCorner, GlassKind, Rect};
 use crate::config::{ChartRange, ChatSort};
@@ -71,7 +71,7 @@ pub fn draw(
     let tbl_y = area.y + top_h + 10.0;
     let tbl_h = 310.0;
     let card = Rect::new(area.x, tbl_y, area.w, tbl_h);
-    draw_card(cv, p, card);
+    draw_card(ui, cv, p, card, inp);
 
     let sorted = sort_chats(&ct.chats, ui.settings.chat_sort, ui.settings.chat_sort_asc);
     let row_h = 30.0;
@@ -123,8 +123,8 @@ pub fn draw(
     } else {
         (act_x0 - 4.0, act_w)
     };
-    let (sx, svx) = spring_step_px(0xc4a9_0001, pill_tgt_x, 340.0, 25.0, false);
-    let (sw, _) = spring_step_px(0xc4a9_0002, pill_tgt_w, 340.0, 25.0, false);
+    let (sx, svx) = ui.kit.anim.spring_px(0xc4a9_0001, pill_tgt_x, 340.0, 25.0, false);
+    let (sw, _) = ui.kit.anim.spring_px(0xc4a9_0002, pill_tgt_w, 340.0, 25.0, false);
     let smotion = (svx.abs() / 900.0).clamp(0.0, 1.0);
     let sort_pill = Rect::new(sx, hdr_y - 1.0, sw, 22.0);
     if p.solid {
@@ -152,7 +152,7 @@ pub fn draw(
         let hr = Rect::new(x0, hdr_y, w.max(36.0), 22.0);
         let active = ui.settings.chat_sort == sort_key;
         let hov = hr.contains(inp.mx, inp.my);
-        let ht = anim_step(0xc4a0 + idx as u64, if hov && !active { 1.0 } else { 0.0 }, 24.0);
+        let ht = ui.kit.anim.step(0xc4a0 + idx as u64, if hov && !active { 1.0 } else { 0.0 }, 24.0);
         if ht > 0.02 && !active {
             cv.rounded_ink(hr.inflate(2.0), 6.0, p.fg, (16.0 * ht) as u8);
         }
@@ -212,7 +212,7 @@ pub fn draw(
             let row_r = Rect::new(card.x + pad - 4.0, ry + 1.0, inner_w + 8.0, row_h - 2.0);
             cv.register_hover_zone(row_r);
             let rhov = row_r.contains(inp.mx, inp.my);
-            let rht = anim_step(anim_key(0xc4b0 + vi as u64, row_r), if rhov { 1.0 } else { 0.0 }, 24.0);
+            let rht = ui.kit.anim.step(anim_key(0xc4b0 + vi as u64, row_r), if rhov { 1.0 } else { 0.0 }, 24.0);
             if rht > 0.02 {
                 cv.rounded_ink(row_r, 7.0, p.fg, (13.0 * rht) as u8);
             }
@@ -317,7 +317,7 @@ pub fn draw(
     let cy = tbl_y + tbl_h + 14.0;
     let ch = (area.y + area.h - cy).max(156.0);
     let c_card = Rect::new(area.x, cy, area.w, ch);
-    draw_card(cv, p, c_card);
+    draw_card(ui, cv, p, c_card, inp);
     cv.text(
         Font::Semibold,
         14.0,
@@ -328,6 +328,7 @@ pub fn draw(
     );
     let range_r = Rect::new(c_card.x + c_card.w - 146.0, c_card.y + 9.0, 130.0, 26.0);
     if let Some(idx) = draw_segment(
+        ui,
         cv,
         p,
         range_r,

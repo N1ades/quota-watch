@@ -154,8 +154,7 @@ pub fn parse_release(raw: &[u8], current: &str) -> R<Option<Offer>> {
         .and_then(Value::as_str)
         .unwrap_or("");
     if state != "uploaded"
-        || size < MIN_EXE
-        || size > MAX_EXE
+        || !(MIN_EXE..=MAX_EXE).contains(&size)
         || url != format!("{REPO_WEB}/releases/download/{tag_name}/{ASSET}")
     {
         return Err("Invalid Quota Watch Windows release asset".into());

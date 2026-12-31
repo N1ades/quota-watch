@@ -786,6 +786,7 @@ fn extract_user_title(line: &[u8]) -> Option<String> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_transcript_file(
     path: &Path,
     start_offset: u64,

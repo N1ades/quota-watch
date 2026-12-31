@@ -2,8 +2,7 @@
 //! Family-only filter, quick refresh, and summary copy.
 
 use super::{
-    Paint, UiAction, UiState, anim_key, anim_step, draw_btn, draw_card, draw_scrollbar,
-    draw_segment,
+    Paint, UiAction, UiState, anim_key, draw_btn, draw_card, draw_scrollbar, draw_segment,
 };
 use crate::canvas::{Canvas, Font, Rect};
 use crate::native::InputState;
@@ -36,6 +35,7 @@ pub fn draw(
     // ── Top filter & action bar ──
     let filter_r = Rect::new(area.x, area.y + 2.0, 138.0, 30.0);
     if let Some(idx) = draw_segment(
+        ui,
         cv,
         p,
         filter_r,
@@ -64,16 +64,16 @@ pub fn draw(
 
     let copy_r = Rect::new(area.x + area.w - 120.0, area.y + 2.0, 120.0, 30.0);
     let ref_r = Rect::new(copy_r.x - 114.0, area.y + 2.0, 104.0, 30.0);
-    if draw_btn(cv, p, ref_r, "Refresh now", false, false, inp) {
+    if draw_btn(ui, cv, p, ref_r, "Refresh now", false, false, inp) {
         act = UiAction::RefreshNow;
     }
-    if draw_btn(cv, p, copy_r, "Copy summary", false, false, inp) {
+    if draw_btn(ui, cv, p, copy_r, "Copy summary", false, false, inp) {
         act = UiAction::CopySummary;
     }
 
     // ── Drops Table Card ──
     let card = Rect::new(area.x, area.y + 44.0, area.w, area.h - 44.0);
-    draw_card(cv, p, card);
+    draw_card(ui, cv, p, card, inp);
 
     let filtered: Vec<_> = snap
         .events
@@ -181,7 +181,7 @@ pub fn draw(
             let row_r = Rect::new(card.x + pad - 4.0, ry + 1.0, inner_w + 8.0, row_h - 2.0);
             cv.register_hover_zone(row_r);
             let rhov = row_r.contains(inp.mx, inp.my);
-            let rht = anim_step(anim_key(0xac10 + vi as u64, row_r), if rhov { 1.0 } else { 0.0 }, 24.0);
+            let rht = ui.kit.anim.step(anim_key(0xac10 + vi as u64, row_r), if rhov { 1.0 } else { 0.0 }, 24.0);
             if rht > 0.02 {
                 cv.rounded_ink(row_r, 7.0, p.fg, (13.0 * rht) as u8);
             }
@@ -190,7 +190,7 @@ pub fn draw(
             }
             let badge_col = match ev.actor {
                 Actor::You => p.accent,
-                Actor::Family => p.family,
+                Actor::Family => p.secondary,
                 Actor::Mixed => p.warn,
                 Actor::Prior => p.muted,
                 Actor::Reset => p.ok,

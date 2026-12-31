@@ -3,8 +3,8 @@
 //! and weekly cycle breakdown.
 
 use super::{
-    EditField, Paint, UiAction, UiState, anim_key, anim_step, draw_btn, draw_card, draw_input,
-    draw_segment, draw_slider,
+    EditField, Paint, UiAction, UiState, anim_key, draw_btn, draw_card, draw_input, draw_segment,
+    draw_slider,
 };
 use crate::antigravity::BucketId;
 use crate::billing::{self, BillingScope, Currency};
@@ -41,7 +41,7 @@ pub fn draw(
     let lbl_r = Rect::new(area.x + 38.0, area.y + 2.0, 112.0, 30.0);
     let next_r = Rect::new(area.x + 156.0, area.y + 2.0, 32.0, 30.0);
 
-    if draw_btn(cv, p, prev_r, "‹", false, false, inp) {
+    if draw_btn(ui, cv, p, prev_r, "‹", false, false, inp) {
         let (y, m) = billing::shift_ym(ui.bill_year, ui.bill_month, -1);
         ui.bill_year = y;
         ui.bill_month = m;
@@ -72,7 +72,7 @@ pub fn draw(
         &time_util::format_month_label(ui.bill_year, ui.bill_month),
         true,
     );
-    if draw_btn(cv, p, next_r, "›", false, false, inp) {
+    if draw_btn(ui, cv, p, next_r, "›", false, false, inp) {
         let (y, m) = billing::shift_ym(ui.bill_year, ui.bill_month, 1);
         ui.bill_year = y;
         ui.bill_month = m;
@@ -88,6 +88,7 @@ pub fn draw(
     let copy_r = Rect::new(area.x + area.w - 114.0, area.y + 2.0, 114.0, 30.0);
     let scope_r = Rect::new(copy_r.x - 224.0, area.y + 2.0, 212.0, 30.0);
     if let Some(idx) = draw_segment(
+        ui,
         cv,
         p,
         scope_r,
@@ -101,7 +102,7 @@ pub fn draw(
             BillingScope::FullMonth
         };
     }
-    if draw_btn(cv, p, copy_r, "Copy receipt", false, false, inp) {
+    if draw_btn(ui, cv, p, copy_r, "Copy receipt", false, false, inp) {
         act = UiAction::CopyBill;
     }
 
@@ -115,7 +116,7 @@ pub fn draw(
     // ── Left Top Card: Plan Configuration ──
     let plan_h = 282.0;
     let plan_card = Rect::new(area.x, top_y, left_w, plan_h);
-    draw_card(cv, p, plan_card);
+    draw_card(ui, cv, p, plan_card, inp);
     let lx = plan_card.x + 18.0;
     let lw = plan_card.w - 36.0;
     let mut y = plan_card.y + 16.0;
@@ -142,6 +143,7 @@ pub fn draw(
         .position(|&c| c == ui.billing.currency)
         .unwrap_or(0);
     if let Some(idx) = draw_segment(
+        ui,
         cv,
         p,
         Rect::new(lx + 148.0, y, lw - 148.0, 32.0),
@@ -237,7 +239,7 @@ pub fn draw(
     let tr_y = top_y + plan_h + 16.0;
     let tr_h = body_h - plan_h - 16.0;
     let tr_card = Rect::new(area.x, tr_y, left_w, tr_h);
-    draw_card(cv, p, tr_card);
+    draw_card(ui, cv, p, tr_card, inp);
 
     cv.text(
         Font::Semibold,
@@ -280,6 +282,7 @@ pub fn draw(
         inp,
     );
     if draw_btn(
+        ui,
         cv,
         p,
         Rect::new(lx + lw - 64.0, add_y, 64.0, 30.0),
@@ -317,7 +320,7 @@ pub fn draw(
             let row_r = Rect::new(lx - 4.0, ry + 1.0, lw + 8.0, 28.0);
             cv.register_hover_zone(row_r);
             let rhov = row_r.contains(inp.mx, inp.my);
-            let rht = anim_step(anim_key(0xb110 + i as u64, row_r), if rhov { 1.0 } else { 0.0 }, 24.0);
+            let rht = ui.kit.anim.step(anim_key(0xb110 + i as u64, row_r), if rhov { 1.0 } else { 0.0 }, 24.0);
             if rht > 0.02 {
                 cv.rounded_ink(row_r, 7.0, p.fg, (13.0 * rht) as u8);
             }
@@ -350,8 +353,8 @@ pub fn draw(
             let del_r = Rect::new(lx + lw - 22.0, ry + 4.0, 22.0, 22.0);
             cv.register(del_r);
             let hov = del_r.contains(inp.mx, inp.my);
-            let dht = anim_step(anim_key(0xb120 + i as u64, del_r), if hov { 1.0 } else { 0.0 }, 24.0);
-            let dpt = anim_step(
+            let dht = ui.kit.anim.step(anim_key(0xb120 + i as u64, del_r), if hov { 1.0 } else { 0.0 }, 24.0);
+            let dpt = ui.kit.anim.step(
                 anim_key(0xb130 + i as u64, del_r),
                 if hov && inp.down { 1.0 } else { 0.0 },
                 34.0,
@@ -382,7 +385,7 @@ pub fn draw(
     let rx = area.x + left_w + gap;
     let kpi_h = 264.0;
     let kpi_card = Rect::new(rx, top_y, right_w, kpi_h);
-    draw_card(cv, p, kpi_card);
+    draw_card(ui, cv, p, kpi_card, inp);
     let kx = kpi_card.x + 18.0;
     let kw = kpi_card.w - 36.0;
 
@@ -482,7 +485,7 @@ pub fn draw(
     // Family KPI box
     let fam_box = Rect::new(kx + box_w + 14.0, box_y, box_w, box_h);
     let (bal_title, bal_col) = if balance > 0.005 {
-        ("FAMILY OWES", p.family)
+        ("FAMILY OWES", p.secondary)
     } else if balance < -0.005 {
         ("FAMILY OVERPAID", p.ok)
     } else {
@@ -548,7 +551,7 @@ pub fn draw(
     let mut cx = bar.x;
     for (frac, col) in [
         (you_u, p.accent),
-        (fam_u, p.family),
+        (fam_u, p.secondary),
         (shared_u, theme::blend(p.panel, p.fg, 0.36)),
     ] {
         let w = (bar.w * frac).clamp(0.0, bar.x + bar.w - cx);
@@ -561,7 +564,7 @@ pub fn draw(
     let leg_y = bar_y + 22.0;
     cv.dot(kx + 5.0, leg_y + 6.0, 3.5, p.accent);
     cv.text(Font::Regular, 11.5, kx + 14.0, leg_y, p.muted, "You");
-    cv.dot(kx + 60.0, leg_y + 6.0, 3.5, p.family);
+    cv.dot(kx + 60.0, leg_y + 6.0, 3.5, p.secondary);
     cv.text(Font::Regular, 11.5, kx + 69.0, leg_y, p.muted, "Family");
     cv.dot(kx + 132.0, leg_y + 6.0, 3.5, theme::blend(p.panel, p.fg, 0.38));
     cv.text(Font::Regular, 11.5, kx + 141.0, leg_y, p.muted, "50/50 unused");
@@ -604,7 +607,7 @@ pub fn draw(
     let cyc_y = top_y + kpi_h + 16.0;
     let cyc_h = body_h - kpi_h - 16.0;
     let cyc_card = Rect::new(rx, cyc_y, right_w, cyc_h);
-    draw_card(cv, p, cyc_card);
+    draw_card(ui, cv, p, cyc_card, inp);
 
     cv.text(
         Font::Semibold,
@@ -684,7 +687,7 @@ pub fn draw(
                 11.5,
                 kx + kw * 0.72,
                 ry + 9.0,
-                theme::legible(p.family, &[p.panel]),
+                theme::legible(p.secondary, &[p.panel]),
                 &format!("{:.0}%", row.family_pct),
             );
             let (rcost, rfam) = if is_to_date {

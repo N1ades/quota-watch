@@ -3,9 +3,8 @@
 //! loupe, and compact All Quota Pools summary.
 
 use super::{
-    Paint, UiAction, UiState, anim_key, anim_peek, anim_step, anim_step_from, draw_btn, draw_card,
-    draw_segment, group_index, group_tabs, mode_index, range_index, spring_peek, spring_step,
-    spring_step_snap,
+    Paint, UiAction, UiState, anim_key, draw_btn, draw_card, draw_segment, group_index, group_tabs,
+    mode_index, range_index,
 };
 use crate::antigravity::BucketId;
 use crate::canvas::{Canvas, Font, GlassCorner, GlassKind, Rect};
@@ -77,6 +76,7 @@ pub fn draw(
     let tabs = group_tabs(snap);
     let tab_refs = [tabs[0].as_str(), tabs[1].as_str()];
     if let Some(idx) = draw_segment(
+        ui,
         cv,
         p,
         Rect::new(area.x, area.y, 336.0, 34.0),
@@ -113,16 +113,16 @@ pub fn draw(
             cur_x += w + 22.0;
         }
     } else {
-        cv.dot(cur_x, ly, 4.0, p.family);
+        cv.dot(cur_x, ly, 4.0, p.secondary);
         cv.text(Font::Regular, 12.0, cur_x + 9.0, ly - 7.0, p.muted, "Family");
     }
 
     let copy_r = Rect::new(area.x + area.w - 112.0, area.y, 112.0, 34.0);
     let ref_r = Rect::new(copy_r.x - 94.0, area.y, 86.0, 34.0);
-    if draw_btn(cv, p, ref_r, "Refresh", false, false, inp) {
+    if draw_btn(ui, cv, p, ref_r, "Refresh", false, false, inp) {
         act = UiAction::RefreshNow;
     }
-    if draw_btn(cv, p, copy_r, "Copy summary", false, false, inp) {
+    if draw_btn(ui, cv, p, copy_r, "Copy summary", false, false, inp) {
         act = UiAction::CopySummary;
     }
 
@@ -144,7 +144,7 @@ pub fn draw(
     let ty = gy + gh + 16.0;
     let th = 228.0;
     let t_card = Rect::new(area.x, ty, area.w, th);
-    draw_card(cv, p, t_card);
+    draw_card(ui, cv, p, t_card, inp);
 
     cv.text(
         Font::Semibold,
@@ -161,6 +161,7 @@ pub fn draw(
 
     let range_r = Rect::new(t_card.x + t_card.w - 146.0, t_card.y + 10.0, 130.0, 28.0);
     if let Some(idx) = draw_segment(
+        ui,
         cv,
         p,
         range_r,
@@ -172,6 +173,7 @@ pub fn draw(
     }
     let mode_r = Rect::new(range_r.x - 142.0, t_card.y + 10.0, 132.0, 28.0);
     if let Some(idx) = draw_segment(
+        ui,
         cv,
         p,
         mode_r,
@@ -189,7 +191,7 @@ pub fn draw(
     let py = ty + th + 14.0;
     let ph = (area.y + area.h - py).max(118.0);
     let p_card = Rect::new(area.x, py, area.w, ph);
-    draw_card(cv, p, p_card);
+    draw_card(ui, cv, p, p_card, inp);
     draw_pools_strip(cv, p, ui, snap, p_card, inp, now_utc);
 
     act
@@ -199,14 +201,14 @@ pub fn draw(
 fn draw_gauge_card(
     cv: &mut Canvas,
     p: Paint,
-    ui: &UiState,
+    ui: &mut UiState,
     snap: &DashboardSnapshot,
     bucket_id: BucketId,
     r: Rect,
     inp: InputState,
     now_utc: i64,
 ) {
-    draw_card(cv, p, r);
+    draw_card(ui, cv, p, r, inp);
     let b = snap.bucket(bucket_id);
     let fc = b.forecast(now_utc);
     let pad = 18.0;
@@ -283,7 +285,7 @@ fn draw_gauge_card(
             }
             let fw = ((sl.family_pct / 100.0) as f32 * bar.w).min(bar.x + bar.w - cursor);
             if fw >= 0.6 {
-                cv.rounded_ink(Rect::new(cursor, bar.y, fw, bar.h), 3.0, p.family, 255);
+                cv.rounded_ink(Rect::new(cursor, bar.y, fw, bar.h), 3.0, p.secondary, 255);
                 cursor += fw;
             }
             // Subtle 1px slice divider without inflating bar width
@@ -308,7 +310,7 @@ fn draw_gauge_card(
             let col = if sh.is_self {
                 p.accent
             } else if sh.is_other {
-                p.family
+                p.secondary
             } else {
                 sync::peer_color(sh.color_idx, p.dark)
             };
@@ -326,6 +328,7 @@ fn draw_gauge_card(
         if pw >= 1.5 {
             cv.hatched_ink(
                 Rect::new(cursor, bar.y + 1.0, pw, bar.h - 2.0),
+                3.0,
                 theme::blend(p.panel, p.fg, 0.22),
                 theme::blend(p.panel, p.fg, 0.42),
             );
@@ -335,8 +338,12 @@ fn draw_gauge_card(
     // Symmetrical cycle ruler beneath both bars (H1..H5 for 5-hour window, D1..D7 for weekly window)
     let now_cycle = cycle_elapsed(bucket_id, b.reset_ts, now_utc);
     let now_vis_key = anim_key(0x0902, bar);
-    let prev_now_vis = anim_peek(now_vis_key).unwrap_or(if now_cycle.is_some() { 1.0 } else { 0.0 });
-    let now_vis = anim_step(
+    let prev_now_vis = ui
+        .kit
+        .anim
+        .peek(now_vis_key)
+        .unwrap_or(if now_cycle.is_some() { 1.0 } else { 0.0 });
+    let now_vis = ui.kit.anim.step(
         now_vis_key,
         if now_cycle.is_some() { 1.0 } else { 0.0 },
         22.0,
@@ -344,9 +351,9 @@ fn draw_gauge_card(
     let now_pos_key = anim_key(0x0901, bar);
     let now_target = now_cycle
         .map(|(f, _)| f)
-        .or_else(|| spring_peek(now_pos_key))
+        .or_else(|| ui.kit.anim.spring_peek(now_pos_key))
         .unwrap_or(0.0);
-    let (now_f, now_vel) = spring_step_snap(
+    let (now_f, now_vel) = ui.kit.anim.spring_snap(
         now_pos_key,
         now_target,
         300.0,
@@ -383,7 +390,7 @@ fn draw_gauge_card(
     if now_vis > 0.02 {
         let nx = (bar.x + now_frac_clamped * bar.w).clamp(bar.x + 2.0, bar.x + bar.w - 2.0);
         let hov_now = bar.inflate(5.0).contains(inp.mx, inp.my) && (inp.mx - nx).abs() <= 9.0;
-        let nht = anim_step(
+        let nht = ui.kit.anim.step(
             anim_key(0x0903, bar),
             if hov_now { 1.0 } else { 0.0 },
             24.0,
@@ -470,7 +477,7 @@ fn draw_gauge_card(
             let col = if sh.is_self {
                 p.accent
             } else if sh.is_other {
-                p.family
+                p.secondary
             } else {
                 sync::peer_color(sh.color_idx, p.dark)
             };
@@ -517,7 +524,7 @@ fn draw_gauge_card(
 fn draw_timeline(
     cv: &mut Canvas,
     p: Paint,
-    ui: &UiState,
+    ui: &mut UiState,
     snap: &DashboardSnapshot,
     plot: Rect,
     inp: InputState,
@@ -575,7 +582,7 @@ fn draw_timeline(
             let x = plot.x + u * plot.w;
             let h = ((ev.delta_pct as f32 / 25.0).clamp(0.05, 0.55)) * plot.h;
             let col = if ev.family_delta > ev.you_delta {
-                p.family
+                p.secondary
             } else {
                 p.accent
             };
@@ -625,63 +632,63 @@ fn draw_timeline(
         if !p5.is_empty() {
             cv.register_continuous_zone(plot);
         }
-        if plot.contains(inp.mx, inp.my) && !p5.is_empty() {
-            if let Some(&(nx, ny, rem, ts)) = p5
+        if plot.contains(inp.mx, inp.my)
+            && !p5.is_empty()
+            && let Some(&(nx, ny, rem, ts)) = p5
                 .iter()
                 .min_by(|a, b| (a.0 - inp.mx).abs().total_cmp(&(b.0 - inp.mx).abs()))
-            {
-                cv.fill_ink(Rect::new(nx, plot.y, 1.0, plot.h), p.fg, 70);
-                cv.dot(nx, ny, 5.0, p.accent);
-                if !p.still && !p.solid {
-                    let lt = anim_step_from(0x100b_0001, 0.55, 1.0, 26.0);
-                    let lr = 28.0 * lt;
-                    cv.snapshot_rect_to_content(Rect::new(nx - 42.0, ny - 42.0, 84.0, 84.0));
-                    cv.push_glass(
-                        Rect::new(nx - lr, ny - lr, lr * 2.0, lr * 2.0),
-                        lr,
-                        GlassCorner::Circle,
-                        GlassKind::Loupe,
-                        4,
-                        p.fg,
-                        0.04,
-                        1.0,
-                        if inp.down { 1.0 } else { 0.0 },
-                        1.0,
-                        1.0,
-                    );
-                }
-                let tip = format!(
-                    "{} · 5h {:.1}%",
-                    time_util::format_local_short(ts, now_utc, ui.offset_secs),
-                    rem
+        {
+            cv.fill_ink(Rect::new(nx, plot.y, 1.0, plot.h), p.fg, 70);
+            cv.dot(nx, ny, 5.0, p.accent);
+            if !p.still && !p.solid {
+                let lt = ui.kit.anim.step_from(0x100b_0001, 0.55, 1.0, 26.0);
+                let lr = 28.0 * lt;
+                cv.snapshot_rect_to_content(Rect::new(nx - 42.0, ny - 42.0, 84.0, 84.0));
+                cv.push_glass(
+                    Rect::new(nx - lr, ny - lr, lr * 2.0, lr * 2.0),
+                    lr,
+                    GlassCorner::Circle,
+                    GlassKind::Loupe,
+                    4,
+                    p.fg,
+                    0.04,
+                    1.0,
+                    if inp.down { 1.0 } else { 0.0 },
+                    1.0,
+                    1.0,
                 );
-                let tw = cv.measure(Font::Semibold, 11.5, &tip) + 16.0;
-                let tx = if nx + 34.0 + tw <= plot.x + plot.w - 4.0 {
-                    nx + 34.0
-                } else {
-                    (nx - tw - 34.0).max(plot.x + 4.0)
-                };
-                let tr = Rect::new(tx, (ny - 11.0).clamp(plot.y + 4.0, plot.y + plot.h - 26.0), tw, 22.0);
-                if p.solid {
-                    cv.rounded_ink(tr, 11.0, p.panel, 235);
-                    cv.ring_alpha(tr, 11.0, 1.0, p.accent, 170);
-                } else {
-                    cv.push_glass(
-                        tr,
-                        11.0,
-                        GlassCorner::Capsule,
-                        GlassKind::Capsule,
-                        4,
-                        p.panel,
-                        0.68,
-                        0.0,
-                        0.0,
-                        1.0,
-                        0.85,
-                    );
-                }
-                cv.text_clip(Font::Semibold, 11.5, tr, p.fg, &tip, true);
             }
+            let tip = format!(
+                "{} · 5h {:.1}%",
+                time_util::format_local_short(ts, now_utc, ui.offset_secs),
+                rem
+            );
+            let tw = cv.measure(Font::Semibold, 11.5, &tip) + 16.0;
+            let tx = if nx + 34.0 + tw <= plot.x + plot.w - 4.0 {
+                nx + 34.0
+            } else {
+                (nx - tw - 34.0).max(plot.x + 4.0)
+            };
+            let tr = Rect::new(tx, (ny - 11.0).clamp(plot.y + 4.0, plot.y + plot.h - 26.0), tw, 22.0);
+            if p.solid {
+                cv.rounded_ink(tr, 11.0, p.panel, 235);
+                cv.ring_alpha(tr, 11.0, 1.0, p.accent, 170);
+            } else {
+                cv.push_glass(
+                    tr,
+                    11.0,
+                    GlassCorner::Capsule,
+                    GlassKind::Capsule,
+                    4,
+                    p.panel,
+                    0.68,
+                    0.0,
+                    0.0,
+                    1.0,
+                    0.85,
+                );
+            }
+            cv.text_clip(Font::Semibold, 11.5, tr, p.fg, &tip, true);
         }
     } else {
         // Context growth mode (top 4 chats + 200k compact guide)
@@ -769,12 +776,12 @@ fn draw_pools_strip(
     let hov_inactive = pair_rects[inactive_pair].contains(inp.mx, inp.my);
 
     // Subtle unified hover cue on the inactive 2-pool pair so both pools clearly act as one group.
-    let inact_ht = anim_step(
+    let inact_ht = ui.kit.anim.step(
         anim_key(0x0a50_0002, r),
         if hov_inactive { 1.0 } else { 0.0 },
         20.0,
     );
-    let inact_pt = anim_step(
+    let inact_pt = ui.kit.anim.step(
         anim_key(0x0a50_0003, r),
         if hov_inactive && inp.down { 1.0 } else { 0.0 },
         32.0,
@@ -804,18 +811,18 @@ fn draw_pools_strip(
 
     // ONE unified Liquid Glass 2026 capsule spanning both 5h + Weekly pools, gliding smoothly
     // left <-> right with underdamped spring rebound & velocity-driven crystal refraction!
-    let (group_f, vel) = spring_step(
+    let (group_f, vel) = ui.kit.anim.spring(
         anim_key(0x0a50_0001, r),
         active_pair as f32,
         285.0,
         23.5,
     );
-    let act_ht = anim_step(
+    let act_ht = ui.kit.anim.step(
         anim_key(0x0a50_0004, r),
         if hov_active { 1.0 } else { 0.0 },
         20.0,
     );
-    let act_pt = anim_step(
+    let act_pt = ui.kit.anim.step(
         anim_key(0x0a50_0005, r),
         if hov_active && inp.down { 1.0 } else { 0.0 },
         32.0,

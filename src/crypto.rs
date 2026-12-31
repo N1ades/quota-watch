@@ -444,7 +444,7 @@ pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = Vec::with_capacity(clean.len() * 3 / 4);
-    for ch in clean.chunks_exact(4) {
+    for ch in clean.as_chunks::<4>().0 {
         let a = val(ch[0])? as u32;
         let b = val(ch[1])? as u32;
         let pad2 = ch[2] == b'=';

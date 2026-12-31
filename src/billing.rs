@@ -119,7 +119,7 @@ pub fn parse_amount(raw: &str) -> Option<f64> {
         .filter(|c| c.is_ascii_digit() || *c == '.')
         .collect();
     let v = cleaned.parse::<f64>().ok()?;
-    if v.is_finite() && v >= 0.0 && v <= 1_000_000.0 {
+    if v.is_finite() && (0.0..=1_000_000.0).contains(&v) {
         Some((v * 100.0).round() / 100.0)
     } else {
         None

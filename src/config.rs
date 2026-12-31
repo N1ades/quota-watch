@@ -1,5 +1,7 @@
-use crate::theme::Theme;
+use crate::theme::{IniKeyStyle, Theme, persist};
 use std::{fs, io, path::PathBuf};
+
+pub use liquid_glass_win::theme::{UI_SCALE_MAX, UI_SCALE_MIN, step_ui_scale};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModelGroup {
@@ -68,30 +70,6 @@ impl ChartRange {
             "7d" => Some(Self::Week),
             _ => None,
         }
-    }
-}
-
-pub const UI_SCALE_MIN: u16 = 75;
-pub const UI_SCALE_MAX: u16 = 150;
-pub const UI_SCALE_STOPS: [u16; 7] = [75, 85, 95, 100, 110, 125, 150];
-
-pub fn step_ui_scale(current: u16, delta: i32) -> u16 {
-    let cur = current.clamp(UI_SCALE_MIN, UI_SCALE_MAX);
-    if delta > 0 {
-        UI_SCALE_STOPS
-            .iter()
-            .copied()
-            .find(|&s| s > cur)
-            .unwrap_or(UI_SCALE_MAX)
-    } else if delta < 0 {
-        UI_SCALE_STOPS
-            .iter()
-            .rev()
-            .copied()
-            .find(|&s| s < cur)
-            .unwrap_or(UI_SCALE_MIN)
-    } else {
-        cur
     }
 }
 
@@ -226,75 +204,12 @@ impl Settings {
             let Some((key, val)) = line.split_once('=') else {
                 continue;
             };
+            let k = key.trim();
             let v = val.trim();
-            match key.trim() {
-                "theme" => {
-                    if let Some(i) = v.parse::<u8>().ok().filter(|n| *n <= 6) {
-                        s.theme.index = i;
-                    }
-                }
-                "custom" => {
-                    let mut parts = val.split_whitespace();
-                    let parsed = [(); 4].map(|_| {
-                        parts
-                            .next()
-                            .filter(|t| t.len() == 6)
-                            .and_then(|t| u32::from_str_radix(t, 16).ok())
-                    });
-                    if let [Some(a), Some(b), Some(c), Some(d)] = parsed
-                        && parts.next().is_none()
-                    {
-                        s.theme.custom = [a, b, c, d];
-                    }
-                }
-                "custom_ext" => {
-                    let mut parts = val.split_whitespace();
-                    let parsed = [(); 4].map(|_| {
-                        parts
-                            .next()
-                            .filter(|t| t.len() == 6)
-                            .and_then(|t| u32::from_str_radix(t, 16).ok())
-                    });
-                    if let [Some(a), Some(b), Some(c), Some(d)] = parsed {
-                        s.theme.custom_ext = [a, b, c, d];
-                        if let Some(m) = parts.next().and_then(|t| t.parse::<u8>().ok()) {
-                            s.theme.custom_ext_mask = m & 0x0f;
-                        }
-                    }
-                }
-                "hue_shift" => {
-                    if let Ok(d) = v.parse::<i16>() {
-                        s.theme.hue_shift = d.clamp(-180, 180);
-                    }
-                }
-                "bg_opacity" => {
-                    if let Ok(n) = v.parse::<u8>() {
-                        s.theme.background_opacity = n.min(100);
-                    }
-                }
-                "bg_blur" => {
-                    if let Ok(n) = v.parse::<u8>() {
-                        s.theme.background_blur = n.min(100);
-                    }
-                }
-                "glass_refraction" => {
-                    if let Ok(n) = v.parse::<u8>() {
-                        s.theme.glass_refraction = n.min(100);
-                    }
-                }
-                "glass_dispersion" => {
-                    if let Ok(n) = v.parse::<u8>() {
-                        s.theme.glass_dispersion = n.min(100);
-                    }
-                }
-                "glass_depth" => {
-                    if let Ok(n) = v.parse::<u8>() {
-                        s.theme.glass_depth = n.min(100);
-                    }
-                }
-                "live_refraction" => s.theme.live_desktop_refraction = v == "true" || v == "1",
-                "reduce_motion" => s.theme.reduce_motion = v == "true" || v == "1",
-                "reduce_transparency" => s.theme.reduce_transparency = v == "true" || v == "1",
+            if persist::parse_ini_key(&mut s.theme, k, val) {
+                continue;
+            }
+            match k {
                 "poll_secs" => {
                     if let Ok(n) = v.parse::<u16>() {
                         s.poll_secs = n.clamp(5, 120);
@@ -351,38 +266,28 @@ impl Settings {
     }
 
     pub fn encode(&self) -> String {
-        let [a, b, c, d] = self.theme.custom;
-        let [e0, e1, e2, e3] = self.theme.custom_ext;
-        format!(
-            "theme={}\ncustom={a:06X} {b:06X} {c:06X} {d:06X}\ncustom_ext={e0:06X} {e1:06X} {e2:06X} {e3:06X} {}\nhue_shift={}\nbg_opacity={}\nbg_blur={}\nglass_refraction={}\nglass_dispersion={}\nglass_depth={}\nlive_refraction={}\nreduce_motion={}\nreduce_transparency={}\npoll_secs={}\ngrace_secs={}\ngroup={}\nrange={}\nchart_mode={}\nchat_sort={}\nchat_sort_asc={}\nfamily_only={}\nui_scale={}\nclose_to_tray={}\nstart_minimized={}\n",
-            self.theme.index,
-            self.theme.custom_ext_mask,
-            self.theme.hue_shift,
-            self.theme.background_opacity,
-            self.theme.background_blur,
-            self.theme.glass_refraction,
-            self.theme.glass_dispersion,
-            self.theme.glass_depth,
-            self.theme.live_desktop_refraction,
-            self.theme.reduce_motion,
-            self.theme.reduce_transparency,
-            self.poll_secs,
-            self.grace_secs,
-            self.group.key(),
-            self.range.key(),
-            self.chart_mode.key(),
-            self.chat_sort.key(),
-            self.chat_sort_asc,
-            self.family_only,
-            self.ui_scale,
-            self.close_to_tray,
-            self.start_minimized,
-        )
+        let mut lines = persist::encode_ini_lines(&self.theme, IniKeyStyle::Standard);
+        lines.push(format!("poll_secs={}", self.poll_secs));
+        lines.push(format!("grace_secs={}", self.grace_secs));
+        lines.push(format!("group={}", self.group.key()));
+        lines.push(format!("range={}", self.range.key()));
+        lines.push(format!("chart_mode={}", self.chart_mode.key()));
+        lines.push(format!("chat_sort={}", self.chat_sort.key()));
+        lines.push(format!("chat_sort_asc={}", self.chat_sort_asc));
+        lines.push(format!("family_only={}", self.family_only));
+        lines.push(format!("ui_scale={}", self.ui_scale));
+        lines.push(format!("close_to_tray={}", self.close_to_tray));
+        lines.push(format!("start_minimized={}", self.start_minimized));
+        let mut out = lines.join("\n");
+        out.push('\n');
+        out
     }
 
     pub fn save(&self) -> io::Result<()> {
         let dest = settings_path()?;
-        fs::create_dir_all(dest.parent().unwrap())?;
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
         let tmp = dest.with_extension("tmp");
         fs::write(&tmp, self.encode())?;
         fs::rename(tmp, dest)
